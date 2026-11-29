@@ -229,7 +229,7 @@ antes de fechar.
 
 ## Rascunhos de resposta
 
-Postados em 29/11 (os 15, e os dois comentários nos PRs #100 e #80), com #99, #103 e #102 fechadas. No #98 o caminho virou "Settings > Driver compatibility"; no #50, o overlay "Detailed shows the temperatures".
+Postados em 29/11 (os 15, e os dois comentários nos PRs #100 e #80), com #99, #103 e #102 fechadas. A #91 foi fechada depois, com uma linha ("reopen if it still looks wrong on 0.5.0"). No #98 o caminho virou "Settings > Driver compatibility"; no #50, o overlay "Detailed shows the temperatures".
 
 ### #98 - inglês
 
