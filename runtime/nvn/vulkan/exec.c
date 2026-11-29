@@ -3872,6 +3872,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (!g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL) f |= MW_TF_NO_INT64;
     if (gcopy_mode || gwin_mode) f |= MW_TF_GMEM_MAP_ALL;
     if (gmem_bda != 0) f |= MW_TF_GMEM_BDA;
+    if (gmem_bda != 0 && g_vk.host_import) f |= MW_TF_GMEM_BDA_COMPUTE;  // (Mali only: Turnip keeps the gfast_ copy)
     if (gmem_bda != 0 && hch_size) f |= MW_TF_GMEM_CHUNKS | (uint32_t)(__builtin_ctzll(hch_size) - 2) << 16;
     if (gcopy_mode && !getenv("LARECOMP_NO_GMISS")) f |= MW_TF_GMEM_MISS_LOG;
     if (!getenv("LARECOMP_BRX_ALL_LABELS")) f |= MW_TF_BRX_WINDOW;
@@ -3912,6 +3913,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_subgroup_stages = c->subgroup_stages;
     maxwell_gmem_map_all = (c->flags & MW_TF_GMEM_MAP_ALL) != 0;
     maxwell_gmem_bda = (c->flags & MW_TF_GMEM_BDA) != 0;
+    maxwell_gmem_bda_compute = (c->flags & MW_TF_GMEM_BDA_COMPUTE) != 0;
     maxwell_gmem_chunk_shift = c->flags & MW_TF_GMEM_CHUNKS ? (int)(c->flags >> 16 & 31) : 0;
     maxwell_gmem_miss_log = (c->flags & MW_TF_GMEM_MISS_LOG) != 0;
     maxwell_gmem_miss_stages = c->miss_stages;
@@ -5342,9 +5344,13 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                 extern int vk_ab(const char *what);
                 // Depth sampled without this draw writing depth/stencil, after an earlier draw in the same pass wrote it:
                 // ending the pass flushes those depth writes behind begin_pass's barrier, and the new pass has no depth
-                // writer (no feedback loop, and no full-screen D32S8 copy on tile GPUs). LARECOMP_FEEDBACK_DEPTH_COPY=1: off.
+                // writer (no feedback loop, and no full-screen D32S8 copy on tile GPUs). Mali only by default (Turnip's
+                // in-place reads are measured without it); LARECOMP_FEEDBACK_DEPTH_COPY=1: off, LARECOMP_FEEDBACK_DEPTH_BREAK=1:
+                // on any GPU.
                 static int dcopy = -1;
-                if (dcopy < 0) dcopy = getenv("LARECOMP_FEEDBACK_DEPTH_COPY") != NULL;
+                if (dcopy < 0)
+                    dcopy = getenv("LARECOMP_FEEDBACK_DEPTH_COPY") != NULL ||
+                            (g_vk.props.vendorID != 0x13B5 && !getenv("LARECOMP_FEEDBACK_DEPTH_BREAK"));
                 if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1) {
                     if (in_pass && !st.rt_dirty && (pass_written & bit)) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
                     stat_feedback_reads++;
@@ -7095,14 +7101,16 @@ static void gfast_prepare(VkCommandBuffer cb) {
     // copy of the ranges and back, with full barriers around each dispatch, only cost time (~3 ms a frame of the
     // overworld's light lists). Only its descriptor's reach is limited (maxStorageBufferRange, 2 GB on Adreno, the
     // heap is larger): the table points into a window of the heap that starts at the first range instead.
-    if (gmem_buf && (hch_size || gmem_bda)) {  // (the heap in blocks or reached by BDA: no table - every access by pointer; a window bound)
+    // (the heap in blocks, or imported and reached by BDA - Mali, maxwell_gmem_bda_compute: no table - every access by
+    // pointer; a window bound. Turnip's placed heap with gmem_bda keeps the table: its compute shaders use gfast_.)
+    if (gmem_buf && (hch_size || (gmem_bda && g_vk.host_import))) {
         gmap_tab[GMAP_MAX * 4] = 0;
         uint64_t whole = hch_size ? hch[0].size : gmem_size;
         uint64_t reach = g_vk.props.limits.maxStorageBufferRange & ~3ull;
         gfast_win = (VkDescriptorBufferInfo){hch_size ? hch[0].buf : gmem_buf, 0, whole < reach ? whole : reach};
         return;
     }
-    if (gmem_buf && m && m <= GMAP_MAX) {
+    if (gmem_buf && !g_vk.host_import && m && m <= GMAP_MAX) {
         uint64_t al = g_vk.props.limits.minStorageBufferOffsetAlignment ? g_vk.props.limits.minStorageBufferOffsetAlignment : 256;
         uint64_t base = r[0].lo / al * al;
         uint64_t reach = g_vk.props.limits.maxStorageBufferRange & ~3ull;
@@ -8902,6 +8910,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_subgroup_stages = g_vk.subgroup_stages;
     maxwell_gmem_map_all = gcopy_mode || gwin_mode;
     maxwell_gmem_bda = gmem_bda != 0;
+    maxwell_gmem_bda_compute = gmem_bda != 0 && g_vk.host_import;
     maxwell_gmem_chunk_shift = gmem_bda && hch_size ? __builtin_ctzll(hch_size) - 2 : 0;
     maxwell_gmem_miss_log = gcopy_mode && !getenv("LARECOMP_NO_GMISS");
     if (getenv("LARECOMP_GMISS_STAGES"))  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
@@ -9049,7 +9058,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     rpCmdDispatch(cb, gx, gy, gz);
     vtx_hazard = true;  // (a later pass's vertex stage may read what it wrote: begin_pass)
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
-    else if (cp->si->uses_gmem_store) {
+    else if (cp->si->uses_gmem_store && g_vk.host_import) {  // (the imported heap, by BDA: no gfast_finish's barrier)
         if (dchain_ok()) dchain_after = true;
         else vk_full_barrier(cb);
     }
