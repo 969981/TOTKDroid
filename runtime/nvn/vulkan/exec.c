@@ -5928,12 +5928,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
                 // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
                 // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
-                uint8_t stack_buf[1024];
+                float stack_buf[256];  // (1 KB, float-typed: no aliasing or alignment cast)
                 VkSpan c = {0};
                 float *m = NULL;
                 if (size <= sizeof stack_buf) {
                     memcpy(stack_buf, f, (size_t)size);
-                    m = (float *)stack_buf;
+                    m = stack_buf;
                 } else {
                     c = vk_transient_copy(f, size, 256);
                     m = (float *)c.ptr;
