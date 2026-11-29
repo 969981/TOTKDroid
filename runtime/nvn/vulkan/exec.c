@@ -1798,6 +1798,7 @@ static int g_gate_workers = 1;     // (the worker count; the gate off when 1)
 static bool g_gate_off = true;     // (set before the workers start)
 static int g_gate_active;          // (jobs running; jobs_lock)
 static _Atomic int g_gate_slots = 1 << 20;  // (compiles allowed at once)
+static _Atomic int g_gate_maps_tight;       // (1 when /proc/self/maps is >= 60% of vm.max_map_count)
 static _Atomic uint64_t g_gate_t;  // (when the limits were last read)
 static _Atomic int g_urgent;       // (waited-on builds: wait_built)
 
@@ -1852,11 +1853,13 @@ static void gate_refresh(void) {
     // behind a single cold shaderc compile in Lookout Landing while MemAvailable sat at ~500-580 MB on a 16 GB phone)
     uint64_t one_mb = g_vk.props.vendorID == 0x13B5 ? 300 : 600;
     if (av) n = av < one_mb ? 1 : av < 1200 && n > 2 ? 2 : n;
-    if (mx > 0 && maps >= 0) {
+    bool maps_tight = mx > 0 && maps >= 0 && maps * 100 >= mx * 60;
+    if (maps_tight) {
         if (maps * 100 >= mx * 75) n = 1;
-        else if (maps * 100 >= mx * 60 && n > 2) n = 2;
+        else if (n > 2) n = 2;
     }
     if (n < 1) n = 1;
+    atomic_store(&g_gate_maps_tight, maps_tight);
     int was = atomic_exchange(&g_gate_slots, n);
     static int logged;  // (only this thread, one at a time: the exchange above)
     if (n != was && (n < g_gate_workers || logged) && logged++ < 12)
@@ -1866,12 +1869,11 @@ static void gate_refresh(void) {
 static void gate_refresh(void) {}
 #endif
 
-// A compile that has run past LARECOMP_GATE_LONG_MS (Mali default 1000; 0: off) stops counting against the gate. One
-// pathological shader (Mali's compiler ~10 s in isOnDiscardPath for one pipeline of the lake below the Great Sky
-// Island) held the only slot left at < 300 MB MemAvailable and nothing else compiled meanwhile: on a cold cache the
-// water surface stayed missing for minutes. Cold route replay with the gate held to 1: draws still skipped at the
-// end of an 88 s window -> backlog cleared within 18-28 s. The long compile still runs; its slot lets one more compile
-// start. g_job_t0: jobs_lock.
+// At most one compile past LARECOMP_GATE_LONG_MS (Mali default 1000; 0: off) stops counting against the gate (active
+// compiles <= g_gate_slots + 1), unless /proc/self/maps is >= 60% of vm.max_map_count. One lake shader (~10 s in
+// Mali's isOnDiscardPath) held the sole slot at < 300 MB MemAvailable and blocked the rest: on a cold cache the water
+// surface stayed missing for minutes. Cold route replay with the gate held to 1: backlog cleared in 18-28 s vs. still
+// skipping at 88 s. g_job_t0: jobs_lock.
 enum { GATE_MAX_WORKERS = 16 };
 static uint64_t g_job_t0[GATE_MAX_WORKERS];  // (when each worker's running job began; 0: idle)
 static int g_nworker_ids;
@@ -1881,12 +1883,12 @@ static int gate_counted(void) {
         const char *e = getenv("LARECOMP_GATE_LONG_MS");
         long_ns = (e ? atoll(e) : g_vk.props.vendorID == 0x13B5 ? 1000 : 0) * 1000000ll;
     }
-    if (!long_ns) return g_gate_active;
+    if (!long_ns || atomic_load(&g_gate_maps_tight)) return g_gate_active;
     uint64_t now = SDL_GetTicksNS();
-    int n = 0;
     for (int i = 0; i < g_nworker_ids; i++)
-        if (g_job_t0[i] && now - g_job_t0[i] < (uint64_t)long_ns) n++;
-    return n < g_gate_active ? n : g_gate_active;
+        if (g_job_t0[i] && now - g_job_t0[i] >= (uint64_t)long_ns)
+            return g_gate_active > 0 ? g_gate_active - 1 : 0;
+    return g_gate_active;
 }
 static void *worker(void *a) {
     (void)a;
