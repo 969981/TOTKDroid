@@ -194,14 +194,34 @@ static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
 // BC1 (most of BOTW's textures: ~150 MB of them around a village, ~1.1 GB as RGBA8 - the Mali phones' "low memory"
 // kills and 1-5 fps after a few minutes, #143 #155 #162) into ASTC 4x4 instead where the GPU samples it (every Mali):
 // the same block, 2x BC1's size, the colours within a step or two (bc1_astc.c). LARECOMP_BC1_ASTC=0: RGBA8 as before.
+static bool astc_4x4_supported(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        ok = format_supports(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, need) &&
+             format_supports(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, need);
+    }
+    return ok;
+}
+
 static bool bc1_astc(void) {
     static int ok = -1;
     if (ok < 0) {
         const char *e = getenv("LARECOMP_BC1_ASTC");
-        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        ok = (!e || atoi(e)) && format_supports(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, need) &&
-             format_supports(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, need);
+        ok = (!e || atoi(e)) && astc_4x4_supported();
         if (ok) LOG("[vk] BC1 textures as ASTC 4x4\n");
+    }
+    return ok;
+}
+
+// BC3 / BC4 UNORM / BC5 UNORM -> ASTC 4x4 on Mali when ASTC 4x4 is supported (LARECOMP_BCN_ASTC=0: RGBA8/R8/RG8).
+static bool bcn_astc(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        const char *e = getenv("LARECOMP_BCN_ASTC");
+        bool on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        ok = on && astc_4x4_supported();
+        if (ok) LOG("[vk] BC3/BC4/BC5 textures as ASTC 4x4\n");
     }
     return ok;
 }
@@ -215,14 +235,34 @@ static VkFormat bc_target(VkFormat bc, uint32_t *bpp) {
     case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
         if (bc1_astc()) { *bpp = 0; return VK_FORMAT_ASTC_4x4_SRGB_BLOCK; }
         *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
-    case VK_FORMAT_BC4_UNORM_BLOCK: *bpp = 1; return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+        if (bcn_astc()) { *bpp = 0; return VK_FORMAT_ASTC_4x4_UNORM_BLOCK; }
+        *bpp = 4; return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+        if (bcn_astc()) { *bpp = 0; return VK_FORMAT_ASTC_4x4_SRGB_BLOCK; }
+        *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+        if (bcn_astc()) { *bpp = 0; return VK_FORMAT_ASTC_4x4_UNORM_BLOCK; }
+        *bpp = 1; return VK_FORMAT_R8_UNORM;
     case VK_FORMAT_BC4_SNORM_BLOCK: *bpp = 1; return VK_FORMAT_R8_SNORM;
-    case VK_FORMAT_BC5_UNORM_BLOCK: *bpp = 2; return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+        if (bcn_astc()) { *bpp = 0; return VK_FORMAT_ASTC_4x4_UNORM_BLOCK; }
+        *bpp = 2; return VK_FORMAT_R8G8_UNORM;
     case VK_FORMAT_BC5_SNORM_BLOCK: *bpp = 2; return VK_FORMAT_R8G8_SNORM;
     case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK: *bpp = 8; return VK_FORMAT_R16G16B16A16_SFLOAT;
     case VK_FORMAT_BC2_SRGB_BLOCK:
-    case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_BC7_SRGB_BLOCK: *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
     default: *bpp = 4; return VK_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
+static void bc_to_astc_dispatch(VkFormat bc, const uint8_t *blocks, uint8_t *out, uint64_t n) {
+    switch (bc) {
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK: bc3_to_astc(blocks, out, n); break;
+    case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_astc(blocks, out, n); break;
+    case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_astc(blocks, out, n); break;
+    default: bc1_to_astc(blocks, out, n); break;
     }
 }
 
@@ -253,12 +293,12 @@ static void *bc_worker(void *arg) {
     for (;;) {
         sem_wait(&bc_job[i].go);
         if (bc_job[i].bpp) bc_decode_rows(bc_job[i].bc, bc_job[i].blocks, bc_job[i].wb, bc_job[i].hb, bc_job[i].bsize, bc_job[i].out, bc_job[i].bpp);
-        else bc1_to_astc(bc_job[i].blocks, bc_job[i].out, (uint64_t)bc_job[i].wb * bc_job[i].hb);
+        else bc_to_astc_dispatch(bc_job[i].bc, bc_job[i].blocks, bc_job[i].out, (uint64_t)bc_job[i].wb * bc_job[i].hb);
         sem_post(&bc_done);
     }
     return NULL;
 }
-// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: BC1 -> ASTC 4x4 blocks, 16 bytes each), split by rows
+// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: BC1/BC3/BC4/BC5 -> ASTC 4x4 blocks, 16 bytes each), split by rows
 static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp) {
     if (bc_par < 0) {
         const char *e = getenv("LARECOMP_BC_THREADS");
@@ -276,7 +316,7 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
     uint64_t row_out = bpp ? (uint64_t)wb * 4 * bpp * 4 : (uint64_t)wb * 16;  // (one row of blocks, decoded)
     if (!bc_par || (uint64_t)wb * hb < BC_PAR_MIN || hb < BC_PARTS || pthread_mutex_trylock(&mu)) {
         if (bpp) bc_decode_rows(bc, blocks, wb, hb, bsize, out, bpp);
-        else bc1_to_astc(blocks, out, (uint64_t)wb * hb);
+        else bc_to_astc_dispatch(bc, blocks, out, (uint64_t)wb * hb);
         return;
     }
     uint32_t part = hb / BC_PARTS;
@@ -288,7 +328,7 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
         sem_post(&bc_job[i].go);
     }
     if (bpp) bc_decode_rows(bc, blocks, wb, part, bsize, out, bpp);
-    else bc1_to_astc(blocks, out, (uint64_t)wb * part);
+    else bc_to_astc_dispatch(bc, blocks, out, (uint64_t)wb * part);
     for (int i = 0; i < BC_PARTS - 1; i++) sem_wait(&bc_done);
     pthread_mutex_unlock(&mu);
 }
@@ -1906,6 +1946,14 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     prof_views_created++;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = b->image, .viewType = type,
                                 .format = fmt, .components = sw, .subresourceRange = {aspect, lv0, nlv, ly0, nly}};
+#ifdef __ANDROID__
+    VkImageViewASTCDecodeModeEXT astc_mode = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT,
+        .decodeMode = VK_FORMAT_R8G8B8A8_UNORM,
+    };
+    if (g_vk.astc_decode_mode && fmt >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+        vi.pNext = &astc_mode;
+#endif
     VkImageView v;
     if (vkCreateImageView(g_vk.dev, &vi, NULL, &v) != VK_SUCCESS) {
         static int nfail;
@@ -2021,6 +2069,12 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
         uint8_t c[4];
         for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
         if (!(c[0] || c[1] || c[2] || c[3])) { c[0] = 2; c[1] = 3; c[2] = 4; c[3] = 5; }
+#ifdef __ANDROID__
+        if (b->format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && !mf.chan[0]) {
+            if (b->bc_vf == VK_FORMAT_BC4_UNORM_BLOCK) { mf.chan[0] = 2; mf.chan[1] = 0; mf.chan[2] = 0; mf.chan[3] = 1; }
+            else if (b->bc_vf == VK_FORMAT_BC5_UNORM_BLOCK) { mf.chan[0] = 2; mf.chan[1] = 5; mf.chan[2] = 0; mf.chan[3] = 1; }
+        }
+#endif
         for (int i = 0; i < 4; i++) {
             if (mf.alpha_one && c[i] == 5) c[i] = 1;
             else if (mf.chan[0] && c[i] >= 2 && c[i] <= 5) c[i] = mf.chan[c[i] - 2];

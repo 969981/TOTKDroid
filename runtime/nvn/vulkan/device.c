@@ -658,6 +658,14 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
+    {
+        const char *am = getenv("LARECOMP_ASTC_DECODE_MODE");
+        bool want_am = am ? atoi(am) != 0 : (g_vk.props.vendorID == 0x13B5);
+        if (want_am && has_ext(ep, ne, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME) && !env_on("LARECOMP_VK_NO_ASTC_UNORM")) {
+            g_vk.astc_decode_mode = true;
+            ext[n_ext++] = VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME;
+        }
+    }
 #endif
     free(ep);
 
