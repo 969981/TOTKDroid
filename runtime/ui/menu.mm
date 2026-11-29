@@ -1288,6 +1288,10 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         ImGui::PopStyleColor(4);
         ImGui::PopStyleVar(3);  // (ItemSpacing stays 0 for the page)
         ui_touch_scroll();
+        {   // (one child for every page: another tab starts at its top, not where the last one was scrolled to)
+            static int scrolled_tab = -99;
+            if (scrolled_tab != g_tab) ImGui::SetScrollY(0), scrolled_tab = g_tab;
+        }
         ImGui::PushFont(font(F_VALUE));  // (pages not yet made of option rows: the menu's text face)
         ImGui::PushID(g_tab);
         settings_page(g_tab, scale, in_game, prelaunch);
