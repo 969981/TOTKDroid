@@ -3726,6 +3726,7 @@ typedef struct {
                         // (set when the program is made: from the GLSL, or from its .smeta file - which has no GLSL)
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     _Atomic int urgent; // 1: a draw waits on this program (its jobs go to the head of the queues; BOTWRecomp e8fac0f)
+    uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
     uint64_t meta_h1[2], meta_h2[2];  // (.smeta keys of its stages: vertex, fragment; BOTWRecomp b4e80e7)
     bool meta_key_ok[2];
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
@@ -4462,6 +4463,7 @@ typedef struct {
     uint32_t used_s;     // when it was last bound (g_exec_s: no clock read per draw, BOTWRecomp fd7ec98)
     uint64_t seq;        // and that submission (pipe_evict)
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
+    uint32_t bump_frame; // (build_bump) the frame its queued build last moved to the queue head
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
 #ifdef __ANDROID__
     bool prewarmed;      // built ahead by pipeline_prewarm.inc, no draw has used it yet
@@ -4843,6 +4845,46 @@ static void build_pipeline(void *arg) {
     signal_build_done(&pp->state, r == VK_SUCCESS ? 1 : 2);
 }
 
+// A draw skipped because its pipeline or program is still queued moves that job to the head of its queue (at most
+// once every 15 frames per object; a program is also marked urgent, so its later stages queue at the head). The
+// queues are FIFO otherwise: on a cold cache a burst of new pipelines (~540 walking off the Great Sky Island into the
+// lake) left what is on screen now - the water surface - behind builds for things already passed. Builds no draw
+// asks for again drift to the back. Mali by default (where measured); LARECOMP_BUILD_BUMP=1 / 0: on / off on any GPU;
+// LARECOMP_AB=<n>:bump.
+static bool build_bump_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_BUILD_BUMP");
+        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+    }
+    int ab = AB("bump");
+    return ab >= 0 ? ab == 1 : on;
+}
+static bool bump_due(uint32_t *bump_frame) {
+    uint32_t f = (uint32_t)renderer_present_count();
+    if (*bump_frame && f - *bump_frame < 15) return false;
+    *bump_frame = f ? f : 1;
+    return true;
+}
+static bool bump_queue(pthread_mutex_t *lock, Job **head, Job **tail, void *arg) {
+    Job *j = mw_job_steal(lock, head, tail, arg);
+    if (!j) return false;  // (running, done, or never queued)
+    pthread_mutex_lock(lock);
+    j->next = *head;
+    *head = j;
+    if (!*tail) *tail = j;
+    pthread_mutex_unlock(lock);
+    return true;
+}
+static void build_bump(Pipe *pp) {
+    if (!build_bump_on() || !bump_due(&pp->bump_frame)) return;
+    bump_queue(&jobs_lock, &jobs_head, &jobs_tail, pp);
+}
+static void prog_bump(Prog *p) {
+    if (!p || !build_bump_on() || !bump_due(&p->bump_frame)) return;
+    atomic_store_explicit(&p->urgent, 1, memory_order_relaxed);
+    if (!bump_queue(&jobs_lock, &jobs_head, &jobs_tail, p)) bump_queue(&tjobs_lock, &tjobs_head, &tjobs_tail, p);
+}
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     if (keep && !sync_shaders() && urgent_builds_on()) {
@@ -9347,7 +9389,12 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_builds_on());  // (after keep: a waited-on program's jobs go first)
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
-    if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; skip_note("shader"); return; }
+    if (!pr || atomic_load(&pr->state) != 1) {
+        stat_skipped++;
+        skip_note("shader");
+        if (pr && !atomic_load(&pr->state)) prog_bump(pr);
+        return;
+    }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
         static uint64_t last_fs, last_hash;
         uint64_t fs = st.program->stages[1].code_addr;
@@ -9866,6 +9913,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
         skip_note("pipeline");
+        if (!atomic_load(&pp->state)) build_bump(pp);
         return;
     }
     ss_enabled();
