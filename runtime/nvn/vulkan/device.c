@@ -519,7 +519,7 @@ static void create_device(void) {
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
-    const char *ext[48];
+    const char *ext[64];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __ANDROID__
@@ -658,6 +658,17 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
+    if (!env_on("LARECOMP_VK_NO_STORE_NONE")) {
+        if (has_ext(ep, ne, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+            g_vk.store_op_none = true;
+            ext[n_ext++] = VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+        } else if (has_ext(ep, ne, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+            g_vk.store_op_none = true;
+            ext[n_ext++] = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+        } else if (g_vk.api >= VK_API_VERSION_1_3) {
+            g_vk.store_op_none = true;
+        }
+    }
 #endif
     free(ep);
 

@@ -122,6 +122,7 @@ static bool in_pass;
 // Clears a pass begins with, done by its load operations instead (begin_pass): the records, and the aspects of each
 // (bit 0 colour / depth, bit 1 stencil) the pass's load already cleared
 static const void *g_cur_rec;  // (exec_list: the record being run)
+static int g_exec_depth;       // (current CMD_CALL recursion depth in exec_list)
 static struct { const void *rec; uint32_t aspects; } lclear[16];
 static int nlclear;
 static uint32_t pass_written;  // (the attachments this pass's draws wrote so far: draw_writes)
@@ -2526,7 +2527,16 @@ static void dnone_note_split(const NvnTexture *t) {
     static unsigned next;
     dnone_split[next++ & 31] = (typeof(dnone_split[0])){t, renderer_present_count()};
 }
-static uint64_t stat_dnone, stat_dnone_split;
+static uint64_t stat_dnone, stat_dnone_split, stat_color_snone;
+static bool color_snone_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_VK_COLOR_STORE_NONE");
+        on = e ? atoi(e) != 0 : 0;  // opt-in; fits det_tab and pass_dup_null alongside depth_none_on
+        if (on) LOG("[vk] color read-only STORE_OP_NONE: on\n");
+    }
+    return on != 0;
+}
 static bool depth_none_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -3353,6 +3363,70 @@ static void begin_pass(void) {
                 (unsigned long long)atomic_load(&stat_fs_elided));
         }
     }
+#ifdef __ANDROID__
+    if (g_vk.store_op_none && color_snone_on() && pass_ncolor && g_cur_rec && ((const CmdRec *)g_cur_rec)->op != CMD_CLEAR_TEXTURE) {
+        uint32_t lch = st.channel_mask;
+        uint32_t wcolor = 0;
+        bool exact = true;
+        const CmdRec *q = (const CmdRec *)g_cur_rec;
+        for (int k = 0; k < 512; k++) {
+            if (!q || !q->size) break;
+            uint32_t op = q->op;
+            if (op == CMD_END) {
+                if (g_exec_depth > 0) exact = false;
+                break;
+            }
+            if (op == CMD_DISPATCH || op == CMD_DISPATCH_INDIRECT || op == CMD_COPY_BUFFER_TO_TEXTURE ||
+                op == CMD_COPY_TEXTURE_TO_BUFFER || op == CMD_COPY_TEXTURE_TO_TEXTURE || op == CMD_DOWNSAMPLE ||
+                op == CMD_COPY_BUFFER_TO_BUFFER || op == CMD_CLEAR_TEXTURE || op == CMD_FENCE_SYNC)
+                break;
+            if (op == CMD_CALL || op == CMD_JUMP || op == CMD_DRAW_TEXTURE ||
+                op == CMD_DRAW_ARRAYS_INDIRECT || op == CMD_DRAW_ELEMENTS_INDIRECT ||
+                op == CMD_DISCARD_DEPTH_STENCIL || op == CMD_RESOLVE_DEPTH) {
+                exact = false;
+                break;
+            }
+            if (op == CMD_SET_RENDER_TARGETS) {
+                const struct { uint64_t tex[8]; NvnTextureView views[8]; uint8_t has_view[8]; uint64_t depth;
+                               NvnTextureView dview; uint8_t has_dview; } *rt = (const void *)q->extra;
+                int nc = (int)q->x[0] > 8 ? 8 : (int)q->x[0];
+                bool same = nc == st.rt.ncolor && (NvnTexture *)(uintptr_t)rt->depth == st.rt.depth &&
+                            rt->has_dview == st.rt.has_dview &&
+                            (!rt->has_dview || !memcmp(&rt->dview, &st.rt.dview, sizeof rt->dview));
+                for (int ci = 0; same && ci < nc; ci++) {
+                    same = (NvnTexture *)(uintptr_t)rt->tex[ci] == st.rt.color[ci] &&
+                           rt->has_view[ci] == st.rt.has_cview[ci] &&
+                           (!rt->has_view[ci] || !memcmp(&rt->views[ci], &st.rt.cview[ci], sizeof rt->views[ci]));
+                }
+                if (!same) break;
+            } else if (op == CMD_BIND_CHANNEL_MASK) {
+                memcpy(&lch, q->extra, 4);
+            } else if (op == CMD_CLEAR_COLOR) {
+                int idx = (int)q->x[0];
+                if (idx >= 0 && idx < 8) wcolor |= 1u << idx;
+            } else if (op == CMD_DRAW_ARRAYS || op == CMD_DRAW_ELEMENTS) {
+                for (uint32_t ci = 0; ci < pass_ncolor; ci++)
+                    if ((lch >> (ci * 4)) & 0xF) wcolor |= 1u << ci;
+            }
+            q = (const CmdRec *)((const uint8_t *)q + q->size);
+        }
+        if (exact) {
+            for (uint32_t ci = 0; ci < pass_ncolor && ci < 8; ci++) {
+                if (ca[ci].imageView != VK_NULL_HANDLE && ca[ci].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !(wcolor & (1u << ci))) {
+                    ca[ci].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+                    stat_color_snone++;
+                }
+            }
+            static uint64_t cnext;
+            uint64_t now = plat_now_ns();
+            if (now >= cnext) {
+                if (cnext) LOG("[vk] color targets not stored: %llu attachments skipped (10 s)\n", (unsigned long long)stat_color_snone);
+                cnext = now + 10000000000ull;
+                stat_color_snone = 0;
+            }
+        }
+    }
+#endif
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
@@ -11608,6 +11682,7 @@ static void exec_list(uint64_t handle, int depth) {
         CmdRec *r = (CmdRec *)(uintptr_t)p;
         void *x = r->extra;
         g_cur_rec = r;
+        g_exec_depth = depth;
         if (nlclear && r->op != CMD_CLEAR_COLOR && r->op != CMD_CLEAR_DEPTH_STENCIL) nlclear = 0;  // (begin_pass's, used up)
         if (r->op < CMD_COUNT) op_counts[r->op]++;
         if (render_off && (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS || r->op == CMD_DRAW_ARRAYS_INDIRECT ||
