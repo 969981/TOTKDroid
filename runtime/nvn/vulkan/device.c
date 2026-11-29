@@ -569,6 +569,15 @@ static void create_device(void) {
 #endif
     g_vk.host_import = has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);  // guest heap as a GPU buffer (exec.c)
 #ifdef __ANDROID__
+    // Mali-G2-Ultra (Xring O3, driver r56p0): with the import and the global-memory arena (exec.c gres_init) the game's
+    // text went missing from every menu; with both off it is all there (BOTWRecompAndroid issue #44). The arena off
+    // there unless LARECOMP_VK_NO_GRES says otherwise.
+    // Every Mali whose driver offers the import (r54p1 and later) the same: the text missing and grey blocks on a
+    // Mali-G1-Ultra r54p1 (BOTWRecompAndroid #121) with the arena on; the drivers without it (r49p1 and older) keep it.
+    // Keyed on the extension being offered, before the decision below: a Mali that leaves the import out (under 7 GB,
+    // or Game memory on the GPU off) keeps the arena off too.
+    if (strstr(g_vk.props.deviceName, "Mali-G2-Ultra") || (g_vk.props.vendorID == 0x13B5 && g_vk.host_import))
+        setenv("LARECOMP_VK_NO_GRES", "1", 0);
     // Phones: the import pins all of the guest heap. Samsung's Xclipse driver took it and then failed the first
     // submission (VK_ERROR_UNKNOWN, Galaxy S26, in LASRecomp-Android-Plus). On ARM Mali (r54p1+) with >= 7 GB RAM,
     // host import gives zero-copy guest heap access without uncached CPU mappings; LARECOMP_VK_HOST_IMPORT=0/1
@@ -593,10 +602,6 @@ static void create_device(void) {
             LOG("[vk-cap] external memory host enabled on %s\n", g_vk.props.deviceName);
         }
     }
-    // Mali-G2-Ultra (Xring O3, driver r56p0): with the import and the global-memory arena (exec.c gres_init) the game's
-    // text went missing from every menu; with both off it is all there (BOTWRecompAndroid issue #44).
-    if (strstr(g_vk.props.deviceName, "Mali-G2-Ultra") || (g_vk.props.vendorID == 0x13B5 && g_vk.host_import))
-        setenv("LARECOMP_VK_NO_GRES", "1", 0);
 #endif
     if (g_vk.host_import) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     bool fault = has_ext(ep, ne, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);  // device-lost diagnostics (vk_device_fault_report)
