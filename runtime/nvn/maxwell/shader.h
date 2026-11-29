@@ -105,6 +105,10 @@ extern bool maxwell_gmem_map_all;
 // GMem storage buffer, whose range a driver may cap far below the heap (Turnip on Adreno 7xx: 128 MB). Binding
 // GMEM_BUFFER_INDEX then holds the heap's device address: `readonly buffer GHeapAddr { uvec2 a; }`.
 extern bool maxwell_gmem_bda;
+// (with maxwell_gmem_bda) compute shaders reach the heap through that address too, not through the device-local copy
+// of their storage buffers (gfast_): set only where the heap is imported (Mali, VK_EXT_external_memory_host - the
+// copy's ranges miss there). Turnip's placed heap keeps the copy.
+extern bool maxwell_gmem_bda_compute;
 // (with maxwell_gmem_bda) the heap in blocks of 4 << maxwell_gmem_chunk_shift bytes, each its own GPU memory (an Android
 // hardware buffer per block: the Mali's gralloc takes no 2 GB one), 0: one block. GHeapAddr is then `uvec2 a[16]`, block
 // k's device address less k blocks, so every access keeps its heap-relative word index: gmem_w(i) picks a[i >> shift].
