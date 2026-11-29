@@ -658,7 +658,8 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
-    if (!env_on("LARECOMP_VK_NO_STORE_NONE")) {
+    // (only with LARECOMP_VK_COLOR_STORE_NONE=1, exec.c color_snone_on: device creation elsewhere stays as it was)
+    if (env_on("LARECOMP_VK_COLOR_STORE_NONE") && !env_on("LARECOMP_VK_NO_STORE_NONE")) {
         if (has_ext(ep, ne, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
             g_vk.store_op_none = true;
             ext[n_ext++] = VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME;

@@ -3367,19 +3367,24 @@ static void begin_pass(void) {
     if (g_vk.store_op_none && color_snone_on() && pass_ncolor && g_cur_rec && ((const CmdRec *)g_cur_rec)->op != CMD_CLEAR_TEXTURE) {
         uint32_t lch = st.channel_mask;
         uint32_t wcolor = 0;
-        bool exact = true;
+        bool exact = true, ended = false;  // (ended: the scan reached what surely ends the pass; else not exact)
         const CmdRec *q = (const CmdRec *)g_cur_rec;
         for (int k = 0; k < 512; k++) {
             if (!q || !q->size) break;
             uint32_t op = q->op;
             if (op == CMD_END) {
                 if (g_exec_depth > 0) exact = false;
+                ended = true;
                 break;
             }
+            // (these may leave the pass open: CMD_FENCE_SYNC never ends it unless LARECOMP_FENCE_FLUSH, dispatches and
+            // copies return early in some cases before vk_end_pass - draws after them would write unstored targets)
             if (op == CMD_DISPATCH || op == CMD_DISPATCH_INDIRECT || op == CMD_COPY_BUFFER_TO_TEXTURE ||
                 op == CMD_COPY_TEXTURE_TO_BUFFER || op == CMD_COPY_TEXTURE_TO_TEXTURE || op == CMD_DOWNSAMPLE ||
-                op == CMD_COPY_BUFFER_TO_BUFFER || op == CMD_CLEAR_TEXTURE || op == CMD_FENCE_SYNC)
+                op == CMD_COPY_BUFFER_TO_BUFFER || op == CMD_CLEAR_TEXTURE || op == CMD_FENCE_SYNC) {
+                exact = false;
                 break;
+            }
             if (op == CMD_CALL || op == CMD_JUMP || op == CMD_DRAW_TEXTURE ||
                 op == CMD_DRAW_ARRAYS_INDIRECT || op == CMD_DRAW_ELEMENTS_INDIRECT ||
                 op == CMD_DISCARD_DEPTH_STENCIL || op == CMD_RESOLVE_DEPTH) {
@@ -3398,7 +3403,7 @@ static void begin_pass(void) {
                            rt->has_view[ci] == st.rt.has_cview[ci] &&
                            (!rt->has_view[ci] || !memcmp(&rt->views[ci], &st.rt.cview[ci], sizeof rt->views[ci]));
                 }
-                if (!same) break;
+                if (!same) { ended = true; break; }  // (other targets: the next draw ends this pass)
             } else if (op == CMD_BIND_CHANNEL_MASK) {
                 memcpy(&lch, q->extra, 4);
             } else if (op == CMD_CLEAR_COLOR) {
@@ -3410,6 +3415,7 @@ static void begin_pass(void) {
             }
             q = (const CmdRec *)((const uint8_t *)q + q->size);
         }
+        if (!ended) exact = false;  // (the 512-record cap, or the list's end unseen: later writes would be lost)
         if (exact) {
             for (uint32_t ci = 0; ci < pass_ncolor && ci < 8; ci++) {
                 if (ca[ci].imageView != VK_NULL_HANDLE && ca[ci].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !(wcolor & (1u << ci))) {
