@@ -424,7 +424,14 @@ bool renderer_texture_presented(NvnTexture *t) {
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (b && b->scalable) { *sx = b->asx; *sy = b->asy; }
+    // (the allocation's actual ratio on Mali, where the dark ground rectangles were seen - below; the nominal one on
+    // other GPUs as before until measured there. LARECOMP_SCALE_ACTUAL=1 / 0: on / off on any GPU)
+    static int actual = -1;
+    if (actual < 0) {
+        const char *e = getenv("LARECOMP_SCALE_ACTUAL");
+        actual = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+    }
+    if (b && b->scalable) { *sx = actual ? b->asx : b->sx; *sy = actual ? b->asy : b->sy; }
     else { *sx = 1; *sy = 1; }
 }
 

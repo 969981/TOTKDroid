@@ -701,13 +701,15 @@ static const char *builtin_src(const char *name, int *stage) {
     // sample's (the 3D scene's composite: exec.c scene_upscale), where SGSR writes 1. Its gathers and its bilinear
     // sample are texelFetch here (Vulkan's own rules: texel centers, (i0,j1) (i1,j1) (i1,j0) (i0,j0), clamp): on the 3D
     // scene's A2B10G10R10 image textureGather and the sampler gave Turnip (Adreno 830) a blurred, speckled image, the
-    // same shader through the sampler was right on the RGBA8 final image. Elsewhere (Mali: 0.8-0.9 ms of the frame at
-    // 2008x896 -> 2142x960, 4-20 texelFetch a pixel) the sampler's bilinear and textureGather, as SGSR has them;
-    // LARECOMP_SGSR_FETCH=1: the texelFetch version everywhere; "sgsr1f.frag" is always it (LARECOMP_AB=<n>:sgsrfetch).
+    // same shader through the sampler was right on the RGBA8 final image. On Mali (0.8-0.9 ms of the frame at
+    // 2008x896 -> 2142x960, 4-20 texelFetch a pixel) the sampler's bilinear and textureGather, as SGSR has them; other
+    // drivers (Qualcomm's, Xclipse) keep the texelFetch version until measured there. LARECOMP_SGSR_FETCH=1 / 0: the
+    // texelFetch / gather version everywhere; "sgsr1f.frag" is always texelFetch (LARECOMP_AB=<n>:sgsrfetch).
     if (!strcmp(name, "sgsr1.frag") || !strcmp(name, "sgsr1f.frag")) {
         *stage = STAGE_FRAGMENT;
         extern bool vk_driver_is_turnip(void);
-        bool fetch = name[5] == 'f' || vk_driver_is_turnip() || (getenv("LARECOMP_SGSR_FETCH") && atoi(getenv("LARECOMP_SGSR_FETCH")) != 0);
+        const char *fe = getenv("LARECOMP_SGSR_FETCH");
+        bool fetch = name[5] == 'f' || (fe ? atoi(fe) != 0 : vk_driver_is_turnip() || g_vk.props.vendorID != 0x13B5);
 #define SGSR1_HEAD                                                                                                     \
     "#version 450\n"                                                                                                   \
     "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"                                                            \

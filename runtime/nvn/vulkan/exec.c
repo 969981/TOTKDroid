@@ -449,8 +449,19 @@ static _Atomic uint64_t gpu_busy_total;  // (GPU ns working, all submissions so 
 static double g_pace_gpu_ms;  // (the last presented frame's GPU busy time: LARECOMP_LOG_PACE)
 // The last presented frame's GPU busy time in ms, -1 unknown (the performance overlay: ui/perf_overlay.mm)
 double vk_frame_gpu_ms(void) { return g_pace_gpu_ms > 0 ? g_pace_gpu_ms : -1; }
+// Dynamic resolution's GPU frame time (the submissions' timestamps): Mali by default, where it was measured (a Pixel 9
+// Pro's G715); LARECOMP_DYN_GPU_TIME=1 / 0: on / off on any GPU.
+bool vk_dyn_gpu_time(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_DYN_GPU_TIME");
+        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+    }
+    return on != 0;
+}
 #else
 #define CQ_QUERIES CQ_MAX
+bool vk_dyn_gpu_time(void) { return false; }
 #endif
 typedef struct {
     VkQueryPool pool; uint32_t n; uint64_t seq; uint64_t *out[CQ_MAX]; bool ts;
@@ -1063,7 +1074,7 @@ static VkCommandBuffer vk_cmd_rp(void) {
     if (!s->main_begun) {
         begin_cb(s, &s->main, &s->main_begun);
         ss_forget();  // (a new command buffer starts with no state)
-        if (vk_counter_mode() == 2 || g_settings.res_mode == RES_DYNAMIC) {  // this slot's timing counter queries (reset outside any render pass; Dynamic resolution: its start and end)
+        if (vk_counter_mode() == 2 || (g_settings.res_mode == RES_DYNAMIC && vk_dyn_gpu_time())) {  // this slot's timing counter queries (reset outside any render pass; Dynamic resolution: its start and end)
             CounterQ *q = &cq[cur_sub];
             if (!q->pool) {
                 VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1223,7 +1234,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #ifdef __ANDROID__
     // the submission's end (cq_resolve: the idle between submissions, and the GPU's busy time - which Dynamic resolution
     // needs too: TOTK's counters are frozen, mode 1, and without it the scale only probed upwards blind)
-    if ((vk_counter_mode() == 2 || g_settings.res_mode == RES_DYNAMIC) && cq[cur_sub].pool) {
+    if ((vk_counter_mode() == 2 || (g_settings.res_mode == RES_DYNAMIC && vk_dyn_gpu_time())) && cq[cur_sub].pool) {
         vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[cur_sub].pool, CQ_MAX + 1);
         pthread_mutex_lock(&cq_lock);
         cq[cur_sub].ts = true;

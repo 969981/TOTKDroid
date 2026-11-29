@@ -1721,8 +1721,10 @@ void backend_present(NvnTexture *t) {
         // (the last frame's GPU busy time from the submissions' timestamps, for Dynamic resolution: with it the scene
         // goes back up when the GPU has room instead of probing blind - Android, exec.c vk_frame_gpu_ms; -1 elsewhere)
 #ifdef __ANDROID__
+        // (Mali only for now - on other GPUs the scale works as before, blind; LARECOMP_DYN_GPU_TIME=1: any GPU)
         extern double vk_frame_gpu_ms(void);
-        double gpu_ms = vk_frame_gpu_ms();
+        extern bool vk_dyn_gpu_time(void);
+        double gpu_ms = vk_dyn_gpu_time() ? vk_frame_gpu_ms() : -1;
 #else
         double gpu_ms = -1;
 #endif
