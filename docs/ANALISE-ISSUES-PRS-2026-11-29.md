@@ -91,6 +91,62 @@ semana, fechar as que não tiverem resposta, com "reopen if it still happens on 
 
 ---
 
+## Investigação: o crash da Mali no `begin_pass` (#90, #88), 29/11
+
+Fiz só a leitura do código no `HEAD`, sem mexer em `runtime/`. O `exec.c` do `HEAD` é igual ao da 0.5.0, porque não há
+diff em `runtime/nvn` entre `d6bf73ef` e `dc4564f2`.
+
+**O que é fato:**
+
+- **O ponto do crash.** Nos dois casos ele é a chamada do `vkCmdBeginRendering` direto no render thread
+  (`exec.c:3252-3254`), e não pelo replay: a pilha vai do `begin_pass` para o driver sem passar pelo `rpCmdBeginRendering`.
+- **O que os dois logs têm em comum:**
+  - o `BC 0` (as texturas BC 3D de 32³/64³ desenhadas como formato 95 vão para imagens-sombra desde o início);
+  - o depth não guardado ligado;
+  - o `DETACH` deixando de fora 60-80% dos slots de cor;
+  - 7-10 mil passes por segundo no santuário do #88.
+- **O que não é comum aos dois:** o frame generation (LSFG) aparece só no #90, e as leituras no lugar estão desligadas só
+  no #90.
+- **Um sinal fraco no #90:** `wrong guesses 20` nos 10 s antes do crash, contra 0-3 no resto da sessão.
+
+**O que li e não parece ser a causa:**
+
+- O ciclo de vida das views (`textures.c`): as evicções do cache de views e o `views_forget` adiam a destruição até a
+  submissão pendente terminar (`defer`, com `vk_pending_seq` = `submit_seq + 1`).
+- O ciclo de vida das texturas que o jogo finaliza (`objects.c:858`): ficam aposentadas 4 quadros e o backend é
+  destruído na ordem da fila do render thread (`texreg_dead`).
+- As sombras BC (`bc_shadow_create`/`destroy`): também adiadas e esquecidas no cache.
+
+Não achei um uso depois de liberar.
+
+**Hipóteses, em ordem:**
+
+1. **Bug do driver da Mali no dynamic rendering, com muitos slots de cor `VK_NULL_HANDLE`.** É o que o `DETACH` e a
+   remoção dos slots duplicados produzem. A Mali é a única GPU com o `DETACH` ligado, e o PR #100 passa a Mali para
+   render passes clássicos por padrão. Isso contornaria o problema, mas o PR não diz se foi por isso.
+2. **O depth em `STORE_OP_NONE`** num passe com o mesmo depth do anterior.
+3. **Heap corrompido do nosso lado,** já que o #88 aborta no `malloc`. O abort acontece dentro do driver, mas quem
+   corrompeu pode ser qualquer um.
+
+**O teste mais barato para quem reportou já existe no `main`:** `LARECOMP_NO_DYNAMIC_RENDERING=1` (`device.c:530`).
+Ele troca o `vkCmdBeginRendering` pelos render passes clássicos e, no `main`, também desliga o depth não guardado
+(`depth_none_on` exige dynamic rendering, `exec.c:2429`). Se o crash sumir com ele numa sessão longa, ficam as
+hipóteses 1 e 2. O próximo A/B seria `LARECOMP_DETACH=0` sozinho. O pedido postado no #90
+(`LARECOMP_DEPTH_NONE=0 LARECOMP_DETACH=0`) cobre as hipóteses 1 e 2 sem trocar o caminho de render pass. Os dois testes
+se completam.
+
+**Uma mudança de código para depois (fora desta sessão):** o anel `dl_ring` (`LARECOMP_VK_DEVLOST_TRACE=1`, `exec.c:1141`)
+só é despejado quando o device é perdido. Despejá-lo também no `rt_fatal_trace` (`dispatch.c:307`), quando a falha cai
+no render thread, mostraria os últimos passes antes do crash. E o `dl_note` do `begin_pass` poderia levar a máscara de
+detach, o `pass_dnone`, os formatos e os slots nulos. Com isso, o próximo log de crash diria qual passe derrubou o driver.
+
+**Postado em 29/11** no #90 (o texto abaixo) e no #88 (em inglês e chinês, com
+`LARECOMP_VK_HOST_IMPORT=1 LARECOMP_NO_DYNAMIC_RENDERING=1`, para manter o host import que deu fps jogável):
+
+> One more test that would help a lot, if the crash comes back with the variables I suggested: a long session with
+> `LARECOMP_NO_DYNAMIC_RENDERING=1` alone in Driver variables. It makes TOTKDroid start its passes the older Vulkan way,
+> which skips the exact driver call that crashed. If it doesn't crash in 40+ minutes with it, that tells me where to look.
+
 ## Pull requests
 
 Os diffs foram lidos com `gh pr diff`, sem checkout. Para ver se aplicam, usei `git apply --check --cached` com um índice
@@ -226,6 +282,188 @@ antes de fechar.
 > pieces can come as new PRs.
 
 ---
+
+## PRs #104 a #115 (RuriMeiko, a divisão do #80), revisados em 29/11
+
+Cinco revisões em paralelo (Opus), só leitura, com os diffs aplicados num índice temporário sobre o `b14569ee`. **Os 12
+aplicam limpo sozinhos.** Os conflitos entre eles e com o #100 são:
+
+- #105 × #111, no bloco do `cbuf_info` de `exec.c`;
+- #106 × #112, em `device.c:634`, uma inserção vizinha e trivial;
+- #113 × #100, no SGSR1 de `shaders.c` e no `scene_upscale`: é preciso escolher um;
+- #114 × #100 e #114 × #109, em `textures.c`, no `upload_texture`.
+
+Nada foi postado nesses PRs. Uma conferência minha: o `n_ext -= 2` do #112 existe mesmo no `HEAD`
+(`device.c:909`), e o PR adiciona a extensão ASTC depois das duas de *map placed*.
+
+| PR | O que é | Gate | Problemas encontrados | Recomendação |
+|---|---|---|---|---|
+| **#107** | Cópia de GOB em 4 setores de 16 B (`tegra.c`) | Nenhum (todas as GPUs) | A matemática bate com `gob_offset` e é byte-idêntica. Faltam um teste e números | **Merge** (pedir um teste em `tools/`) |
+| **#104** | ADPF com o tempo de GPU ligado por padrão na Mali | Mali + `LARECOMP_ADPF_GPU` | `=0` antes ligava e agora desliga. Sem medição na Mali | **Merge** depois de um A/B de fps e temperatura |
+| **#105** | Patches do `cbuf_info` montados na pilha antes da cópia para memória WC | Nenhum (byte-idêntico) | Um `uint8_t[]` lido como `float*` (UB de aliasing). Ganho provavelmente mínimo. Conflita com o #111 | **Merge com um ajuste** (`float stack_buf[256]`) |
+| **#106** | STORE_OP_NONE de cor, opcional | Desligado por padrão | Com a opção ligada, perde escritas: o lookahead esgotado em 512 conta como exato, e para "exato" em fence, dispatch e cópias que nem sempre fecham o passe. Não tem a rede de segurança do depth. Habilita a extensão em todo aparelho, mesmo desligado | **Pedir mudanças** |
+| **#108** | Half-ops SM53 em f16vec2 na G925 | G925 + env, chaveado no `.smeta` | Três mudanças sem gate (o `hpack`, o `float2()` do HSETP2 e o `saturate_f`) mudam o GLSL de quase todo shader em toda GPU: recompilação completa no Adreno. O merge e o swizzle F32 passam por fp16 | **Pedir mudanças** |
+| **#109** | Cache de texturas da Mali, live clone e `views_forget` O(1) | Cache: Mali sem pouca RAM. O(1): nenhum | Ciclo de vida OK. Mas o `view_slot_detach` lê o `e->b` de uma entrada despejada: um `view_tab` velho vira escrita no heap, o mesmo formato do crash da Mali. O cache segura até 256 MB e 2048 imagens sem liberar sob pressão de memória, justo onde está o crash do #88. O live clone varre todas as texturas vivas a cada miss | **Pedir mudanças** (O(1) separado e com checagem; cache opcional) |
+| **#110** | Hazard de VS no det_tab e eliminação de barreiras opcional | `frag_barrier_on` (só Mali); a eliminação vem desligada | Não aumenta os slots nulos. A restrição a `gpu_owned` muda o padrão na Mali sem variável. A eliminação, se ligada, não cobre hazards WAR nem escritas de storage no fragmento | **Merge depois de pôr a restrição atrás de `LARECOMP_*`** |
+| **#111** | Widescreen 1.4.3: Scope da Purah Pad, filme de abertura em 16:9, banner e sombra da UI | 1.4.3 e só o Desbloqueado largo | Heurísticas só por tamanho de painel: o "banner da esquerda" pega qualquer painel de até 120 de altura que passe de -960. Conflita com o #105 | **Aceitar com mudanças** (chavear por hash; separar o filme) |
+| **#112** | BC1→ASTC rápido; BC3/BC4/BC5→ASTC; ASTC decode mode na Mali | Mali + env | Bug na ordem das extensões (`n_ext -= 2`). O decode mode vale também para as texturas ASTC do próprio jogo. O BC4 não economiza nada. O BC5 (normais) e o BC3 (alfa) perdem precisão, e os testes não pegam. O volume BC4 3D vira ASTC 3D | **Pedir mudanças** (o BC1 rápido pode entrar já) |
+| **#113** | SGSR1 por gather de hardware; `-O` em fragmento e compute na G925 | Toda Mali | A mudança de alfa do FXAA vale para **toda GPU**. Reajusta EdgeThreshold e EdgeSharpness. As variáveis novas não entram na chave do `.smeta`. Conflita com o SGSR do #100 | **Pedir mudanças** (estrutura do #100 com o gate do #113) |
+| **#114** | Flags de CPU dos pools e epochs de flush para o cache de vértices e as texturas | **Nenhum de verdade** | **Bloqueante:** no Adreno com o heap na GPU (Turnip, o padrão) o rastreio de páginas é -1, e todas as checagens caem no caminho novo. As escritas da GPU não são vistas, os pools NO_ACCESS ficam "limpos" para sempre sem hash periódico, e o ciclo de vida dos pools não sobe o epoch. São os bugs antigos de cortinas e de cenário que some | **Não fazer merge assim** |
+| **#115** | Fast TLS do Bionic e fast gate de HLE; CapturePane em 20:9; hooks opcionais da 1.4.3 | O near plane é opt-in; fast TLS, fast gate e CapturePane vêm **ligados** | Os endereços batem com a 1.4.3. O fast TLS sonda só offsets positivos, mas desde o Android 10 as chaves ficam via `tpidr_el0[-1]`: falso positivo vira `Cpu*` errado em toda thread. O fast gate é frágil (x8, x20-x29). Os hooks desligados ainda desviam para o gate. `NEAR_SKY` vira 0,90 m quando `NEAR_MIN` é definido. Tem código morto | **Merge parcial** (hooks opcionais instalados só quando ligados; fast TLS e fast gate opcionais) |
+
+**Ordem sugerida:** #107, #104 e #105 primeiro; depois #110 e #111 corrigidos; o BC1 do #112 separado. O #106, o #108, o
+#109 e o #113 só depois das correções. O #114 só depois de redesenhado, e o #115 em partes. O #80 pode ser fechado como
+substituído por estes.
+
+### Comentários nos PRs (inglês; postados em 29/11 nos 12 PRs)
+
+O #80 já tinha sido fechado pelo autor às 05:17, ao abrir os PRs separados, então o texto de fechamento não foi usado.
+A resposta do #50 também foi postada.
+
+**#107:**
+
+> The sector offsets and the per-GOB step match `gob_offset`, and the tail loop keeps partial GOBs right. Since this
+> runs on every GPU, could you add a small test in `tools/` comparing the new copy with the old 16-byte loop (random
+> data, several bpb/bh/bd, widths that aren't multiples of 64, both directions)? A timing number would help too.
+> Otherwise good to merge.
+
+**#104:**
+
+> Thanks, this is exactly the scoped split we asked for, and nothing changes off Mali. Note that
+> `LARECOMP_ADPF_GPU=0` used to mean on (any value enabled it). Fine by me, just call it out. Could you post a short A/B
+> from a Mali device (fps and temperature over ~5 min, `LARECOMP_ADPF_GPU=0` vs default)? Then it's good to merge.
+
+**#105:**
+
+> Looks correct and byte-identical. Two nits: please declare the buffer as `float stack_buf[256]` (or with
+> `_Alignas(16)`) instead of casting a `uint8_t[]` to `float*`, which is aliasing/alignment UB. And expect a rebase
+> against #111, which rewrites the same block. A one-line perf number would help, since the win is a handful of
+> write-combined read-modify-writes per HUD draw.
+
+**#106:**
+
+> Thanks for making it opt-in. Two correctness issues when it's on: (1) if the scan hits the 512-record cap, `exact`
+> stays true and later writes are lost, so please treat running out as inexact. (2) The scan stops "exactly" on ops that
+> don't always end the pass: `CMD_FENCE_SYNC` never does (unless `LARECOMP_FENCE_FLUSH`), and `dispatch_compute` and the
+> `copy_*` ops have early returns before `vk_end_pass`. Please mark those inexact, or (better) mirror `depth_none_on`:
+> track the colour attachments stored as NONE, and end and restart the pass when a draw or clear writes one. Also please
+> enable the extension only when the feature is on, so device creation on Adreno doesn't change.
+
+**#108:**
+
+> The gate and the `.smeta`/SPIR-V keying look right. But three changes aren't gated: the `hpack` prelude rewrite,
+> `float2()` in HSETP2, and `saturate` becoming `saturate_f` overloads. They change the GLSL of almost every shader on
+> every GPU, so Adreno players get a full recompile, and a `saturate` on another type would fail to compile. Could you
+> emit them only when `fp16_alu` is on? Also, the F32 output (merge 1) and the F32 operand swizzle now go through fp16.
+> Please keep those in fp32 unless you've checked them against hardware. Before/after captures of a few HADD2/HFMA2-heavy
+> scenes would help.
+
+**#109:**
+
+> Thanks. The lifetime handling looks right to me: evictions and clears go through `defer()` with the pending seq, views
+> are forgotten before an image enters the cache, and the excluded states (gpu_owned, bc_shadow, tp, cw) keep aliases
+> out. Requests:
+>
+> 1. Please split the O(1) `views_forget` into its own PR. `view_slot_detach()` now dereferences `e->b` of an evicted
+>    entry, so any stale `view_tab` entry becomes a heap write. Could you add a debug cross-check against the full scan?
+> 2. We have an open Mali-only driver crash (a malloc abort after ~40 min). Keeping up to 256 MB / 2048 images by
+>    default on Mali, with no release under memory pressure, is risky right now. Could the cache be opt-in
+>    (`LARECOMP_TEX_CACHE_MB`) until we have long-session memory numbers?
+> 3. `tex_live_clone` scans all live textures on every miss.
+> 4. It conflicts with #114 in `upload_texture`.
+
+**#110:**
+
+> Looks safe for Adreno and desktop (it's all behind `frag_barrier_on()`), and the det_tab change never adds detached
+> slots. Two notes: (1) the `gpu_owned` narrowing of the VS hazard is on by default for Mali, not opt-in. We're chasing a
+> Mali crash in `begin_pass`, so could it get its own `LARECOMP_*` switch? Also, an unresolved (NULL) texture used to
+> count as a hazard and now doesn't. (2) The elision misses write-after-read: a pass B rendering into a texture pass A
+> sampled isn't in the dirty set, and fragment storage writes aren't tracked either. Tracking the open pass's sampled
+> textures against the next pass's attachments would cover it. Keeping `LARECOMP_BARRIER_ELIDE` off by default is right.
+
+**#111:**
+
+> No new game-address hooks, and it's all 1.4.3 and unlocked-wide only, good. Two concerns. The Scope masks and
+> especially the left-banner rule match on pane sizes alone: any slide-in pane past -960 with height ≤120 is now
+> stretched and skips `hud_dx_143`. Could you key these on the fragment shader's hash, or on the Scope/menu state? The
+> movie fit is independent and low-risk, so splitting it out would let it land first. This needs a rebase on #105 (same
+> block).
+
+**#112:**
+
+> Thanks! The bit-exact fast BC1 path is great, and I'd take it as is. A few things before the rest: (1) in device.c,
+> the placed-map setup does `n_ext -= 2`, assuming those two extensions were added last. Adding ASTC_DECODE_MODE after
+> them drops the wrong ones when `memoryMapPlaced` is false, so please add it before that block. (2) `astc_decode_mode`
+> applies to every ASTC view, the game's own ASTC textures included, so please make it a separate opt-in (or show a Mali
+> A/B). (3) BC4→ASTC saves no memory (16 bytes per 4x4 either way), so I'd drop it. (4) BC5 dual-plane and the BC3
+> general case quantize to fewer levels than the source, and the test only fails on illegal blocks. Could it fail above
+> a max-error threshold? Please also report the worst-case error on real TOTK BC5/BC3 textures, post a comparison of
+> normal-mapped and alpha-tested surfaces, and check that the 3D BC4 volume (the fast-travel dissolve) still works as
+> ASTC.
+
+**#113:**
+
+> The FXAA alpha change applies to every GPU, so Adreno isn't untouched. Please gate it or drop it. The hardware SGSR
+> variants also retune EdgeThreshold, EdgeSharpness and the smoothstep, so the 0.83→0.65 ms figure mixes speed and look.
+> Could you keep the same constants, as #100 does with one shared body and only the reads swapped, and make
+> edge-direction a separate opt-in? `LARECOMP_VK_OPT_FRAG_CS` and `LARECOMP_VK_FRAG_NC` change the SPIR-V hash but not
+> the `.smeta` key, so a warm cache serves stale SPIR-V during an A/B: they need `MwTransCfg` flags. This conflicts with
+> #100's SGSR change, so only one of the two can go in.
+
+**#114:**
+
+> Thanks for splitting this out. One blocker: the fallback isn't Mali-only. On Adreno with the game memory on the GPU
+> (Turnip, our default), page write tracking is never on, so `plat_written_pages()` returns -1 and every texture check
+> goes through the pool-watch path. There `vc_page_gpu` is NULL, so GPU writes aren't seen: NO_ACCESS pools stay clean
+> forever with no periodic hash, and CACHED pools are clean unless flushed. Pool Initialize/Finalize/MapVirtual don't
+> bump the epoch, MapVirtual aliases aren't covered, and the vertex cache's "calm, same frame" skip can miss writes
+> between two flushes in one frame. Those are exactly our past bugs of curtains and scenery coming and going. Could you
+> make it default-off (or Mali-gated), bump the epochs on pool lifecycle events, keep the periodic hash, drop the
+> same-frame skip, log the stat counters, and show an A/B on an Adreno (heap on the GPU) next to the Mali numbers?
+
+**#115:**
+
+> Thanks for splitting #80. All the new fix words and guards match 1.4.3's main here, it applies cleanly, and the near
+> plane is now opt-in. Some requests before merging:
+>
+> 1. **Hooks when off:** every new site still branches into `native_patch_gate` with its switch unset. Could you skip
+>    installing a fix when it's off? Also, `LARECOMP_NEAR_SKY` defaults to 0.90 as soon as `NEAR_MIN` is set. Please
+>    clamp it to `NEAR_MIN` unless `NEAR_SKY` is given.
+> 2. **Fast TLS:** on Android 10+ (our minSdk is 30), pthread keys live in `bionic_tls`, reached through
+>    `tpidr_el0[-1]`, a negative offset the probe never scans. So the probe either falls back or matches something only
+>    valid on the probing thread, and that offset then feeds every gate on every thread. Could you post the
+>    `[native] fast TLS:` line from your device, with its Android version? Please make it opt-in (`LARECOMP_FAST_TLS=1`)
+>    and verify the slot per thread in `native_bind`.
+> 3. **Fast HLE gate:** it's ABI-correct for today's HLEs, but any HLE that reads x8 or rewrites x20–x29 (e.g.
+>    `hle_longjmp`) would break silently. Please make it opt-in, with frame-time numbers showing the gain.
+> 4. **CapturePane:** this overlaps with #111 (the Quick Switch banner) and with the HUD edge shift. Could you share
+>    20:9 Unlocked screenshots with and without `LARECOMP_TOTK_HUD_EDGES=0`, together with #111?
+> 5. `rt_totk_dyn_ubo_ring_safe` has no caller. Please move it to the PR that uses it.
+
+**#80 (fechar):**
+
+> Thanks for splitting this into #104–#115. I'm reviewing those one by one, so I'll close this one as superseded.
+
+## #50: logs novos (29/11), resposta em rascunho, não postada
+
+O que os logs mostram:
+
+- **Driver do sistema (Qualcomm):**
+  - 4,7-5,4 fps já no carregamento, com ~1.400 passes e 2.400 draws a cada 2 s.
+  - Não há crash no log: o app foi para segundo plano ("exit self").
+  - As leituras no lugar ficam em cópias no Automático (`copies (automatic)`), porque esse modo é só para o Turnip.
+- **Turnip 27.0.0 R3, *Esperar pelos shaders* ligado:**
+  - 30 fps no início.
+  - Ao entrar no mundo, 0,6 fps por ~20 s, com mais de 400 shaders compilando.
+  - Depois oscila entre 8 e 23 fps, com 20-30% dos draws "skipped" e `compile 0`.
+  - Dois STALLs do watchdog: o render thread fica 5 s traduzindo uma lista.
+  - RAM saving ligado, 5,2 GB.
+
+> Thanks for the new logs. With the system driver, the log shows the game at ~5 fps during loading and then going to the
+> background: no crash is recorded, so on that driver it's just too slow to get in. On Turnip R3, after the world loads
+> it builds 400+ shaders (0.6 fps for ~20 s), then runs at 8-23 fps. Two 5-second stalls were the render thread
+> translating a frame. On 6 GB the game memory stays on CPU copies, and that's the main cost on your phone. I'll keep
+> this open as the 6 GB reference.
 
 ## Rascunhos de resposta
 
