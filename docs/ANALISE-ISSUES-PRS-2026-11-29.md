@@ -27,6 +27,9 @@ ou commitado.
    do usuário, pela fila do POCO).
 5. **O que dá para fechar ou encerrar:** o #91 (revertido em `aa32d02e`, já na 0.5.0), as partes de céu e texto do #95
    (confirmadas corrigidas na 0.5.0) e o #103 (pede links do jogo, como o #74). O #102 só pede para olhar o e-mail.
+6. **Quadrados de sombra e anéis na grama, gravados no POCO na 0.5.0 (vídeo de 29/11).** São o mesmo bug da colina
+   do save 100% (autossombra do terreno: cascatas D16 e tiles de iluminação), agora também em Akkala, num save normal.
+   Dá um segundo lugar para comparar com o Eden. Seção própria mais abaixo. **Prioridade média.**
 
 Abaixo, issue por issue e depois os PRs. Os rascunhos de resposta ficam no fim.
 
@@ -146,6 +149,71 @@ detach, o `pass_dnone`, os formatos e os slots nulos. Com isso, o próximo log d
 > One more test that would help a lot, if the crash comes back with the variables I suggested: a long session with
 > `LARECOMP_NO_DYNAMIC_RENDERING=1` alone in Driver variables. It makes TOTKDroid start its passes the older Vulkan way,
 > which skips the exact driver call that crashed. If it doesn't crash in 40+ minutes with it, that tells me where to look.
+
+## Teste: Ultrahand no modo de cópias (#101, #97), POCO, 29/11
+
+**Como foi:**
+
+- **Configuração:** ini de teste (`uh-copy.ini`, igual ao do usuário, mas com `gpu_heap = 0` e o LSFG desligado) e uma
+  cópia do save 100% da superfície (`seed-100surf-1113`). O log confirma `no heap import: shader global memory through
+  CPU copies`.
+- **No roteiro:** escolhida pela roda, a Ultrahand mira um objeto de madeira e mostra "A Pegar".
+- **Jogando à mão:** o usuário confirmou que **pegou normal**, a 26-30 fps, sem erros no log.
+
+**Conclusão:** o modo de cópias sozinho não quebra a Ultrahand. Fica a hipótese de que a causa é algo só da Mali.
+
+**O que só a Mali liga e o modo de cópias não simula:**
+
+- `LARECOMP_DETACH`, `LARECOMP_BARRIER_FRAG`, `LARECOMP_RT_NARROW` e `LARECOMP_DEPTH_NONE`: os quatro ligam
+  automaticamente pelo vendor 0x13B5 e aceitam `=1` em qualquer GPU;
+- as sombras BC (`LARECOMP_NO_BC` simula a GPU sem BC);
+- as leituras no lugar no Automático.
+
+**Próximo teste possível no POCO:** o mesmo save com
+`LARECOMP_DETACH=1 LARECOMP_BARRIER_FRAG=1 LARECOMP_RT_NARROW=1 LARECOMP_DEPTH_NONE=1 LARECOMP_NO_BC=1`, no modo de
+cópias. Se a Ultrahand falhar assim, o problema é um desses caminhos, e eles podem ser bisseccionados um por um.
+
+## Vídeo do usuário: quadrados de sombra e anéis na grama (POCO, 0.5.0, 29/11)
+
+Gravação de tela do POCO F7 Ultra (24122RKC7G, Adreno 830, Turnip), `Screenrecorder-2026-11-29-08-18-23-788.mp4`
+(18,6 s, 3200x1440, em `/sdcard/DCIM/ScreenRecorder` no celular). Lugar: a colina do Santuário de Rasitakiwak, no
+Altiplano de Akkala, à 1:00-1:15 PM do jogo. Versão instalada: 0.5.0-beta. O logcat da mesma execução (pid 24699) mostra:
+cena 1280x717 → FSR1 1920x1080, sombras do jogo ligadas (`shadow maps the game's`), 26-30 fps e quase nada pulado
+(`skipped` 0-433). Então não é shader faltando.
+
+![quadrados](img/analise-2026-11-29/quadrados-sombra-akkala.jpg)
+![anéis](img/analise-2026-11-29/aneis-grama-akkala.jpg)
+
+**O que aparece:**
+
+1. **Quadrados escuros alinhados à tela.** Têm cerca de 1/25 da largura da imagem (uns 50 px da cena de 1280),
+   isolados (1-2 quadrados no meio da grama) ou juntos em blocos e "escadas", com bordas retas na horizontal e na
+   vertical da tela. Aparecem perto da borda da sombra que a própria colina faz na encosta e somem ou mudam de lugar
+   quando a câmera se move. Dentro do quadrado a cor é a da sombra cheia: o tile inteiro foi tratado como na sombra.
+2. **Anéis (faixas de contorno) na grama da encosta.** São faixas concêntricas que seguem as curvas de nível da
+   colina. Ficam numa região delimitada por **linhas retas no chão** (no quadro dos anéis, uma borda diagonal: de um
+   lado a grama com anéis, do outro limpa). Bordas retas em espaço de mundo combinam com a borda de uma cascata da
+   sombra ou de um dos tiles de 192x192 da sombra do terreno. Isso é hipótese, não verificado.
+3. **A sombra do Link e a da cabana estão certas** nos mesmos quadros. O erro fica só na autossombra do terreno.
+
+**É o bug já conhecido**, o mesmo da colina do save 100% (memória `totk-surface-shadow-rings`, dump de 27/11): a
+passada de máscara de sombra 400x224 (fs `d8e7a94dd378aa1a`) compara a profundidade da cena com as cascatas D16 de
+800x800 e dá anéis. Os tiles de iluminação (EQUAL sobre o D16 do tamanho da tela) classificados como totalmente na
+sombra dão os quadrados. O Eden mostra a mesma colina limpa, então o bug é nosso. As cascatas cobrem o mesmo que no
+Eden, mas os valores de profundidade diferem suavemente em milhares de unidades D16. O que mudou com este vídeo:
+
+- **Não é só a colina do save 100%:** acontece também em Akkala, num save de jogo normal, e na 0.5.0.
+- Os quadrados aparecem **na borda da autossombra da colina**, não em qualquer lugar, o que reforça que é a mesma
+  falha de autossombra (o `ref` da cascata caindo do lado errado), vista por tile.
+- **Já testado sem resultado (não repetir):** `floor()` no lugar de `round()`, o valor de clear do D16, bias de
+  profundidade no D16, cascatas em D32F, `LARECOMP_VK_EQUAL_TOL=1`, `LARECOMP_NO_VS_SNAP=1`, `LARECOMP_VK_ASYNC=0`,
+  todos os registradores `precise`, `LARECOMP_NO_GATHER_SNAP=1`.
+
+**Próximo passo sugerido:** o mesmo de antes. Comparar numericamente, num mesmo texel, o valor da cascata e o `ref`
+calculado no Eden e no celular, e descobrir por que o z do espaço da luz difere. O vídeo dá um segundo lugar fácil de
+alcançar para essa comparação: a colina do Santuário de Rasitakiwak, sem precisar do save 100%. Uma comparação com o
+Eden aqui precisaria de um save nesse ponto no PC. **Prioridade: média.** É visual e chama atenção em campo aberto,
+mas não quebra o jogo.
 
 ## Pull requests
 
