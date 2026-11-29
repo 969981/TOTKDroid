@@ -144,9 +144,22 @@ static void strip_names(uint32_t *spv, size_t *nwords) {
 
 // out_hash (optional): the cache key the module has (or would have) on disk (from BOTWRecomp b4e80e7)
 uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size_t *nwords, uint64_t *out_hash) {
-    bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
+    // Enable spirv-opt (-O) for Fragment/Compute on Mali-G925 by default (opt-in LARECOMP_VK_OPT_FRAG_CS=1 elsewhere,
+    // LARECOMP_VK_OPT=1 for all stages), keeping STAGE_VERTEX at -O0 + NoContraction for depth EQUAL invariance.
+    // On Fragment/Compute, allow FMA contraction by default so Mali can fuse FMul+FAdd and cut register pressure;
+    // LARECOMP_VK_FRAG_NC=1 re-enables defensive NoContraction on Fragment/Compute for A/B testing.
+    const char *opt_e = getenv("LARECOMP_VK_OPT");
+    const char *opt_fc = getenv("LARECOMP_VK_OPT_FRAG_CS");
+    const char *nc_e = getenv("LARECOMP_VK_FRAG_NC");
+    bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+    bool frag_cs_def = stage != STAGE_VERTEX && (opt_fc ? atoi(opt_fc) != 0 : mali_g925);
+    bool optimized = opt_e ? atoi(opt_e) != 0 : frag_cs_def;
+    bool frag_nc = stage != STAGE_VERTEX && (nc_e ? atoi(nc_e) != 0 : false);
+    bool use_nc = stage == STAGE_VERTEX || frag_nc;
 #ifdef __ANDROID__
     uint64_t h = vk_shader_source_hash(src, stage, optimized);
+    if (optimized && stage != STAGE_VERTEX) h ^= 0x5555555555555555ull;
+    if (!use_nc && optimized && stage != STAGE_VERTEX) h ^= 0x3333333333333333ull;
     uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;  // (0: no device yet - as 1.3)
     if (api < VK_API_VERSION_1_3) h ^= (uint64_t)api << 32;  // (older SPIR-V for a device below 1.3, below)
 #else
@@ -182,7 +195,7 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
         memcpy(out, shaderc_result_get_bytes(r), n);
         *nwords = n / 4;
         strip_names(out, nwords);
-        if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
+        if (use_nc) out = no_contraction(out, nwords);
         if (!nocache) cache_store(h, out, *nwords);
     }
     shaderc_result_release(r);
@@ -348,12 +361,13 @@ static const char *builtin_src(const char *name, int *stage) {
                "const float steps[5] = float[](1.0, 1.5, 2.0, 4.0, 12.0);\n"
                "void main() {\n"
                "  highp vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
-               "  vec3 cM = at(uv);\n"
+               "  vec4 cM4 = textureLod(t0, uv, 0.0);\n"
+               "  vec3 cM = cM4.rgb;\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
                "  float mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
                "  float range = mx - mn;\n"
-               "  if (range < max(0.0625, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"
+               "  if (range < max(0.0625, mx * 0.125)) { o = cM4; return; }\n"
                "  float lNW = la(uv - px), lSE = la(uv + px);\n"
                "  float lNE = la(uv + vec2(px.x, -px.y)), lSW = la(uv + vec2(-px.x, px.y));\n"
                "  float sub = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
@@ -382,7 +396,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  bool sgn = pDist <= nDist ? pD >= 0.0 : nD >= 0.0;\n"
                "  float edgeBlend = sgn == (lM - edgeL >= 0.0) ? 0.0 : float(0.5 - shortest / (pDist + nDist));\n"
                "  float f = max(subBlend, edgeBlend);\n"
-               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), cM4.a);\n"
                "}\n";
     }
     if (!strcmp(name, "fxaa.frag")) {
@@ -397,12 +411,13 @@ static const char *builtin_src(const char *name, int *stage) {
                "const float steps[10] = float[](1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);\n"
                "void main() {\n"
                "  vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
-               "  vec3 cM = at(uv);\n"
+               "  vec4 cM4 = textureLod(t0, uv, 0.0);\n"
+               "  vec3 cM = cM4.rgb;\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
                "  float mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
                "  float range = mx - mn;\n"
-               "  if (range < max(0.0312, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"
+               "  if (range < max(0.0312, mx * 0.125)) { o = cM4; return; }\n"
                "  float lNW = la(uv - px), lSE = la(uv + px);\n"
                "  float lNE = la(uv + vec2(px.x, -px.y)), lSW = la(uv + vec2(-px.x, px.y));\n"
                "  float sub = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
@@ -430,7 +445,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  bool sgn = pDist <= nDist ? pD >= 0.0 : nD >= 0.0;\n"
                "  float edgeBlend = sgn == (lM - edgeL >= 0.0) ? 0.0 : 0.5 - shortest / (pDist + nDist);\n"
                "  float f = max(subBlend, edgeBlend);\n"
-               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), cM4.a);\n"
                "}\n";
     }
     // SMAA 1x (third_party/smaa, runtime/nvn/smaa_data.c): the reference SMAA.hlsl in its GLSL mode, High preset,
@@ -646,8 +661,138 @@ static const char *builtin_src(const char *name, int *stage) {
     // sample are texelFetch here (Vulkan's own rules: texel centers, (i0,j1) (i1,j1) (i1,j0) (i0,j0), clamp): on the 3D
     // scene's A2B10G10R10 image textureGather and the sampler gave Turnip (Adreno 830) a blurred, speckled image, the
     // same shader through the sampler was right on the RGBA8 final image.
-    if (!strcmp(name, "sgsr1.frag")) {
+    if (!strcmp(name, "sgsr1.frag") || !strcmp(name, "sgsr1_hw.frag") || !strcmp(name, "sgsr1_hw_edge.frag")) {
         *stage = STAGE_FRAGMENT;
+        if (!strcmp(name, "sgsr1_hw_edge.frag")) {
+            return "#version 450\n"
+                   "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
+                   "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+                   "layout(location = 0) out vec4 o;\n"
+                   "const float EdgeThreshold = 14.0 / 255.0, EdgeSharpness = 1.35;\n"
+                   "vec4 bilinear(vec2 uv) { return textureLod(ps0, uv, 0.0); }\n"
+                   "vec4 gatherG(vec2 uv) { return textureGather(ps0, uv, 1); }\n"
+                   "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
+                   "vec2 edgeDirection(vec4 left, vec4 right) {\n"
+                   "  float RxLz = right.x - left.z;\n"
+                   "  float RwLy = right.w - left.y;\n"
+                   "  vec2 delta = vec2(RxLz + RwLy, RwLy - RxLz);\n"
+                   "  return delta * inversesqrt(dot(delta, delta) + 3.075740e-05);\n"
+                   "}\n"
+                   "vec2 weightY(float dx, float dy, float c, vec3 data) {\n"
+                   "  float edgeDis = dx * data.z + dy * data.y;\n"
+                   "  float x = clamp(fma(edgeDis * edgeDis, clamp(c * c * data.x, 0.0, 1.0) * 0.7 - 1.0, dx * dx + dy * dy), 0.0, 4.0);\n"
+                   "  float w = fastLanczos2(x);\n"
+                   "  return vec2(w, w * c);\n"
+                   "}\n"
+                   "void main() {\n"
+                   "  vec4 vi = pc.a;\n"
+                   "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n"
+                   "  vec4 color = bilinear(uv);\n"
+                   "  float alpha = color.w;\n"
+                   "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n"
+                   "  vec2 imgCoordPixel = floor(imgCoord);\n"
+                   "  vec2 coord = imgCoordPixel * vi.xy;\n"
+                   "  vec2 pl = imgCoord - imgCoordPixel;\n"
+                   "  vec4 left = gatherG(coord);\n"
+                   "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n"
+                   "  if (edgeVote > EdgeThreshold * 0.5) {\n"
+                   "    coord.x += vi.x;\n"
+                   "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n"
+                   "    vec4 upDown;\n"
+                   "    upDown.xy = gatherG(coord + vec2(0.0, -vi.y)).wz;\n"
+                   "    upDown.zw = gatherG(coord + vec2(0.0, vi.y)).yx;\n"
+                   "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+                   "    left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);\n"
+                   "    color.w = color.y - mean;\n"
+                   "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +\n"
+                   "                abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n"
+                   "    float sumMean = 1.014185e+01 / sum;\n"
+                   "    float std = sumMean * sumMean;\n"
+                   "    vec3 data = vec3(std, edgeDirection(left, right));\n"
+                   "    vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, data);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);\n"
+                   "    aWY += weightY(pl.x, pl.y - 2.0, upDown.w, data);\n"
+                   "    aWY += weightY(pl.x + 1.0, pl.y - 1.0, left.x, data);\n"
+                   "    aWY += weightY(pl.x, pl.y - 1.0, left.y, data);\n"
+                   "    aWY += weightY(pl.x, pl.y, left.z, data);\n"
+                   "    aWY += weightY(pl.x + 1.0, pl.y, left.w, data);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y - 1.0, right.x, data);\n"
+                   "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, data);\n"
+                   "    aWY += weightY(pl.x - 2.0, pl.y, right.z, data);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y, right.w, data);\n"
+                   "    float finalY = aWY.y / aWY.x;\n"
+                   "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
+                   "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
+                   "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n"
+                   "    float k = smoothstep(EdgeThreshold * 0.5, EdgeThreshold * 1.5, edgeVote);\n"
+                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0) * k;\n"
+                   "    color.xyz = max(color.xyz + deltaY, vec3(0.0));\n"
+                   "  }\n"
+                   "  o = vec4(color.xyz, alpha);\n"
+                   "}\n";
+        }
+        if (!strcmp(name, "sgsr1_hw.frag")) {
+            return "#version 450\n"
+                   "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
+                   "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+                   "layout(location = 0) out vec4 o;\n"
+                   "const float EdgeThreshold = 14.0 / 255.0, EdgeSharpness = 1.35;\n"
+                   "vec4 bilinear(vec2 uv) { return textureLod(ps0, uv, 0.0); }\n"
+                   "vec4 gatherG(vec2 uv) { return textureGather(ps0, uv, 1); }\n"
+                   "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
+                   "vec2 weightY(float dx, float dy, float c, float std) {\n"
+                   "  float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n"
+                   "  float w = fastLanczos2(x);\n"
+                   "  return vec2(w, w * c);\n"
+                   "}\n"
+                   "void main() {\n"
+                   "  vec4 vi = pc.a;\n"
+                   "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n"
+                   "  vec4 color = bilinear(uv);\n"
+                   "  float alpha = color.w;\n"
+                   "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n"
+                   "  vec2 imgCoordPixel = floor(imgCoord);\n"
+                   "  vec2 coord = imgCoordPixel * vi.xy;\n"
+                   "  vec2 pl = imgCoord - imgCoordPixel;\n"
+                   "  vec4 left = gatherG(coord);\n"
+                   "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n"
+                   "  if (edgeVote > EdgeThreshold * 0.5) {\n"
+                   "    coord.x += vi.x;\n"
+                   "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n"
+                   "    vec4 upDown;\n"
+                   "    upDown.xy = gatherG(coord + vec2(0.0, -vi.y)).wz;\n"
+                   "    upDown.zw = gatherG(coord + vec2(0.0, vi.y)).yx;\n"
+                   "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+                   "    left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);\n"
+                   "    color.w = color.y - mean;\n"
+                   "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +\n"
+                   "                abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n"
+                   "    float sumMean = 1.014185e+01 / sum;\n"
+                   "    float std = sumMean * sumMean;\n"
+                   "    vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, std);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, std);\n"
+                   "    aWY += weightY(pl.x, pl.y - 2.0, upDown.w, std);\n"
+                   "    aWY += weightY(pl.x + 1.0, pl.y - 1.0, left.x, std);\n"
+                   "    aWY += weightY(pl.x, pl.y - 1.0, left.y, std);\n"
+                   "    aWY += weightY(pl.x, pl.y, left.z, std);\n"
+                   "    aWY += weightY(pl.x + 1.0, pl.y, left.w, std);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y - 1.0, right.x, std);\n"
+                   "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);\n"
+                   "    aWY += weightY(pl.x - 2.0, pl.y, right.z, std);\n"
+                   "    aWY += weightY(pl.x - 1.0, pl.y, right.w, std);\n"
+                   "    float finalY = aWY.y / aWY.x;\n"
+                   "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
+                   "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
+                   "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n"
+                   "    float k = smoothstep(EdgeThreshold * 0.5, EdgeThreshold * 1.5, edgeVote);\n"
+                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0) * k;\n"
+                   "    color.xyz = max(color.xyz + deltaY, vec3(0.0));\n"
+                   "  }\n"
+                   "  o = vec4(color.xyz, alpha);\n"
+                   "}\n";
+        }
         return "#version 450\n"
                "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
                "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
