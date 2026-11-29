@@ -1866,9 +1866,34 @@ static void gate_refresh(void) {
 static void gate_refresh(void) {}
 #endif
 
+// A compile that has run past LARECOMP_GATE_LONG_MS (Mali default 1000; 0: off) stops counting against the gate. One
+// pathological shader (Mali's compiler ~10 s in isOnDiscardPath for one pipeline of the lake below the Great Sky
+// Island) held the only slot left at < 300 MB MemAvailable and nothing else compiled meanwhile: on a cold cache the
+// water surface stayed missing for minutes. Cold route replay with the gate held to 1: draws still skipped at the
+// end of an 88 s window -> backlog cleared within 18-28 s. The long compile still runs; its slot lets one more compile
+// start. g_job_t0: jobs_lock.
+enum { GATE_MAX_WORKERS = 16 };
+static uint64_t g_job_t0[GATE_MAX_WORKERS];  // (when each worker's running job began; 0: idle)
+static int g_nworker_ids;
+static int gate_counted(void) {
+    static int64_t long_ns = -1;
+    if (long_ns < 0) {
+        const char *e = getenv("LARECOMP_GATE_LONG_MS");
+        long_ns = (e ? atoll(e) : g_vk.props.vendorID == 0x13B5 ? 1000 : 0) * 1000000ll;
+    }
+    if (!long_ns) return g_gate_active;
+    uint64_t now = SDL_GetTicksNS();
+    int n = 0;
+    for (int i = 0; i < g_nworker_ids; i++)
+        if (g_job_t0[i] && now - g_job_t0[i] < (uint64_t)long_ns) n++;
+    return n < g_gate_active ? n : g_gate_active;
+}
 static void *worker(void *a) {
     (void)a;
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - vk_fpenv.h)
+    pthread_mutex_lock(&jobs_lock);
+    int wid = g_nworker_ids < GATE_MAX_WORKERS ? g_nworker_ids++ : -1;
+    pthread_mutex_unlock(&jobs_lock);
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -1878,7 +1903,7 @@ static void *worker(void *a) {
             pthread_mutex_lock(&jobs_lock);
             if (!jobs_head) { pthread_mutex_unlock(&jobs_lock); continue; }  // (another worker took it)
             if (!atomic_load(&g_urgent) && !atomic_load_explicit(&jobs_abort, memory_order_acquire) &&
-                g_gate_active >= atomic_load(&g_gate_slots)) {  // (a drain lets the queue run out: its jobs end at once)
+                gate_counted() >= atomic_load(&g_gate_slots)) {  // (a drain lets the queue run out: its jobs end at once)
                 // (timed: memory freed elsewhere raises the slots without a job finishing)
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
@@ -1893,11 +1918,13 @@ static void *worker(void *a) {
         jobs_head = j->next;
         if (!jobs_head) jobs_tail = NULL;
         g_gate_active++;
+        if (wid >= 0) g_job_t0[wid] = SDL_GetTicksNS();
         pthread_mutex_unlock(&jobs_lock);
         j->fn(j->arg);
         free(j);
         pthread_mutex_lock(&jobs_lock);
         g_gate_active--;
+        if (wid >= 0) g_job_t0[wid] = 0;
         if (!g_gate_off) pthread_cond_broadcast(&jobs_cond);  // (gated workers: a slot is free)
         pthread_mutex_unlock(&jobs_lock);
         build_done_wake();  // (jobs_drain waits for the queues to run dry)
