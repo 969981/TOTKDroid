@@ -21,6 +21,7 @@
 #include "vk.h"
 #include "../astc.h"
 #include "../tex_hash.h"
+#include "../nvn_pool_table.h"
 #include "../renderer.h"
 #include "../texpatch.h"
 
@@ -1219,15 +1220,19 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
     if (b->uploaded && b->checked_frame == frame) return;
-    // A texture that never changed since its upload is checked every 8th frame - but a linear one (flag 0x40 / 0x10)
-    // every frame (BOTWRecomp 8053dc8): the game fills linear tiles on the CPU (BOTW's terrain heights, 256x256 R16) and
-    // draws them into its arrays right away, once. Read up to 7 frames late, an array layer was built from the tile's
-    // old contents and kept them: stretched "curtains" and scenery that came and went (TOTK too, POCO F7 Ultra, the
-    // user's video, 2026-11-27). Few textures are linear, and page tracking makes most checks free.
-    // LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
+    // Linear textures (flag 0x40 / 0x10) checked every frame (BOTWRecomp 8053dc8): the game fills linear tiles
+    // on the CPU (BOTW's terrain heights, 256x256 R16) and draws them into its arrays right away, once.
+    // CPU_UNCACHED pools are checked every 2nd frame; ordinary static textures every 8th frame unless a
+    // CPU_CACHED pool flush bumped vk_pool_flush_seq(). LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
-    if (b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) && ((frame + ((uintptr_t)b >> 6)) & 7) &&
+    bool pool_maybe_dirty = b->wgen && b->pool_valid &&
+                            ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_CACHED) &&
+                            !(t->flags & 0x10) && vk_pool_flush_seq() != b->wgen;
+    bool uncached_pool = b->pool_valid && ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_UNCACHED);
+    uint64_t check_mask = (lin_every && (t->flags & 0x50)) ? 0u : (uncached_pool ? 1u : 7u);
+    if (b->uploaded && !b->dynamic && !pool_maybe_dirty &&
+        ((frame + ((uintptr_t)b >> 6)) & check_mask) &&
         !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
         return;
     const FormatInfo *fi = t->layout.fmt;
@@ -1243,16 +1248,12 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
-    // (safety net: a full hash now and then - one larger than the frame's budget too, as the frame's first: TOTK's
-    // 26 MB terrain atlas never fit it and a change its samples missed stayed unseen for 20 s)
-    bool periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
-    if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
     bool identified_now = !b->tp;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
     if (identified_now) b->tp = texpatch_marker(t);
     bool restyle = b->tp > 0 && b->uploaded && b->tp_gen != texpatch_generation();
-    // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU
-    // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
-    // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
+    // The OS's page write tracking (exec.c vk_pages_changed_cached, shared with the vertex cache): texture memory
+    // the CPU hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every
+    // frame, ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
     static int watch = -1;
     if (watch < 0) { const char *e = getenv("LARECOMP_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
     // Pages the CPU wrote: hashed whole, never only sampled - the check below takes the written-since mark, so a change
@@ -1263,11 +1264,27 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (watch_full < 0) { const char *e = getenv("LARECOMP_TEX_WATCH_FULL"); watch_full = !e || atoi(e) != 0; }
     bool written = false;
     bool tracked = false;
+    bool periodic = false;
+    uint32_t watch_now = 0;
+    bool watch_baseline = false;
     if (watch && !always_full) {
-        extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
         uint32_t now = 0;
-        int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
+        int ch = vk_pages_changed_cached(t->addr, total, b->wgen, &now,
+                                         &b->pool_gen, &b->pool_flags, &b->pool_valid, !(t->flags & 0x10));
+        watch_now = now;
+        if (ch < 0 && now) {
+            watch_baseline = true;
+            full = true;
+        }
         if (ch > 0 && watch_full) written = full = true;
+        // (safety net: a full hash now and then - skip completely for CPU_NO_ACCESS pools, relax to 600 frames for
+        // non-linear CPU_CACHED pools with FlushMappedRange tracking, keep 120 frames otherwise)
+        uint32_t cpu_access = b->pool_valid ? (b->pool_flags & NVN_POOL_FLAG_CPU_MASK) : 0u;
+        bool noaccess_pool = b->pool_valid && cpu_access == NVN_POOL_FLAG_CPU_NO_ACCESS;
+        bool cached_pool = b->pool_valid && cpu_access == NVN_POOL_FLAG_CPU_CACHED && !(t->flags & 0x10);
+        uint64_t periodic_every = cached_pool ? 600 : 120;
+        periodic = !noaccess_pool && (frame - b->full_frame >= periodic_every) &&
+                   (full_hash_budget >= total || full_hash_budget == (4u << 20));
         {   static int lw = -2, lh, n;  // LARECOMP_LOG_TEXWATCH=<w>x<h> (diagnosis): that texture's page checks
             static uint64_t wa0, wa1;  // (and those of every other texture over its memory)
             if (lw == -2) { const char *e = getenv("LARECOMP_LOG_TEXWATCH"); lw = e ? atoi(e) : 0; lh = e && strchr(e, 'x') ? atoi(strchr(e, 'x') + 1) : 0; }
@@ -1314,13 +1331,19 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 // (low RAM: no periodic full hash of a texture the CPU hasn't written - it read every texture back
                 // in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
                 if (!periodic || !tex_periodic()) { prof_tex_watch_skips++; return; }
-                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
+                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs below)
             }
         }
+    } else {
+        periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
     }
+    if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
     if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic) {
         prof_tex_snap_bytes += total;
-        if (texture_unchanged(b, mem, total)) return;
+        if (texture_unchanged(b, mem, total)) {
+            if (watch_now && !b->wgen) b->wgen = watch_now;
+            return;
+        }
     }
     bool fast = tex_fast_hash();  // (runtime/nvn/tex_hash.h; LARECOMP_TEX_FASTHASH=0: the previous hashes)
     // A large dynamic texture seen unchanged DYN_CALM full hashes in a row: hashed whole only every dyn_every frames
@@ -1340,7 +1363,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     extern int vk_ab(const char *what);
     bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= DYN_LARGE && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && (calm_linear || !(t->flags & 0x10)) && vk_ab("texcalm") != 0;
+                !restyle && !always_full && !written && !periodic && !watch_baseline && (calm_linear || !(t->flags & 0x10)) && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
         return;
@@ -1361,6 +1384,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     uint64_t h = fast ? tex_hash_big(mem, total) : hash_full(mem, total), last_full = b->full_frame,
              old_sample = b->sample_hash;
     b->full_frame = frame;
+    if (watch_now && !b->wgen) b->wgen = watch_now;
     // (the sample is only compared while the texture isn't dynamic, and a dynamic one stays so: none for those)
     if (!fast) b->sample_hash = fnv_sample(mem, total);
     else if (!b->dynamic && !(b->uploaded && h != b->data_hash)) b->sample_hash = tex_hash_sample(mem, total);
@@ -1576,8 +1600,8 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
     // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
-    if (tex_discard() && tracked && !b->dynamic && !linear && b->rs_group == RS_NONE && !b->gpu_owned && !b->scalable &&
-        b->tp <= 0 && total >= (64u << 10)) {
+    if (tex_discard() && tracked && !b->pool_valid && !b->dynamic && !linear && b->rs_group == RS_NONE && !b->gpu_owned &&
+        !b->scalable && b->tp <= 0 && total >= (64u << 10)) {
         uint64_t lo = (t->addr + 0xFFF) & ~0xFFFull, hi = (t->addr + total) & ~0xFFFull;
         bool zero = tex_discard_mode() == 2;
         static int pageout = 1;  // (MADV_PAGEOUT refused once - EINVAL, an older kernel: MADV_COLD from then on)
@@ -1824,7 +1848,6 @@ void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
     destroy_image(b);
     create_image(t, b);
 }
-void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.
 void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride) {

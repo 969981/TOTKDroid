@@ -150,3 +150,6 @@ void backend_execute(uint64_t handle);            // run a recorded command list
 void backend_present(NvnTexture *tex);            // show a texture in the window
 void backend_texture_destroyed(NvnTexture *tex);
 void backend_pool_written(uint64_t addr, uint64_t size);
+uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size);
+uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out);
+uint32_t nvn_pool_table_generation(void);

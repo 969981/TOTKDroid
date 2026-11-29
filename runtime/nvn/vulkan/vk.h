@@ -125,6 +125,8 @@ typedef struct TexBackend {
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint8_t skip;                 // first guest mip retained on low-RAM devices
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    uint32_t pool_gen, pool_flags;
+    bool pool_valid;
     uint16_t same_run;    // (a large dynamic texture: full hashes in a row that found it unchanged - textures.c)
     uint8_t check_suspect;  // (textures.c tex_check thread: its sample differed - checked on the render thread at the next
                             // use; __atomic builtins)
@@ -188,6 +190,10 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                            uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached);
+uint32_t vk_pool_flush_seq(void);
 
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)

@@ -16,10 +16,16 @@
 #ifdef __ANDROID__
 #include <errno.h>
 #include <sys/mman.h>
+#ifdef __aarch64__
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#endif
 #endif
 
 #include "../../hle.h"
 #include "../../kernel.h"
+#include "../nvn_pool_table.h"
+#include "../tex_pool_watch.h"
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
@@ -7768,13 +7774,122 @@ static uint64_t vc_budget(void) {
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
 // more ranges in use than the budget holds, the least recently used went every frame and came back copied whole - on a
 // Dimensity 9500 in 0.3.1's copy mode, 5-8 GB a 2 s window, 2-3 fps. Those draws are copied per draw instead.)
-typedef struct { uint64_t lo, hi, used_seq, frame; uint32_t gen, epoch; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
+typedef struct { uint64_t lo, hi, used_seq, frame, check_frame; uint32_t gen, epoch, pool_gen, pool_flags; VkBuffer buf; VmaAllocation mem; uint16_t calm; bool gpu, pool_valid; } VcEnt;
 #define VC_KEEP_FRAMES 2
 static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
 static uint8_t *vc_page_gpu;   // per heap page: written by the GPU
+#ifdef __ANDROID__
+typedef _Atomic uint32_t vc_atomic_u32;
+static _Atomic(vc_atomic_u32 *) vc_pool_write_gen;  // per HEAP_BASE 4 KB page: atomic write/flush epoch from guest threads
+static _Atomic(vc_atomic_u32 *) vc_pool_chunk_gen;  // per 256 KB (64-page) chunk coarse flush epoch
+static uint64_t vc_pool_write_npages;
+static pthread_mutex_t vc_pool_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *vc_page_pool_chk;  // render-thread snapshot of vc_pool_write_gen[hp] | 0x80000000u
+static uint32_t *vc_page_chk;       // per heap page: generation of last vc_flush() hash check
+static uint64_t *vc_page_hash;      // per heap page: last observed 4 KB hash when OS write tracking is unavailable
+static TexPoolSeqTracker vc_pool_seq = TEX_POOL_SEQ_INIT;
+static _Atomic uint64_t stat_nvn_pool_flush_calls, stat_nvn_pool_flush_total;
+static _Atomic uint64_t stat_tex_pool_skip_noaccess, stat_tex_pool_skip_cached, stat_tex_pool_dirty_hits;
+static uint64_t stat_vc_skip_noaccess, stat_vc_skip_cached;
+
+static inline bool pool_watch_env(const char *name, bool def) {
+    const char *e = getenv(name);
+    return e ? atoi(e) != 0 : def;
+}
+
+static vc_atomic_u32 *vc_pool_write_ensure(void) {
+    vc_atomic_u32 *arr = atomic_load_explicit(&vc_pool_write_gen, memory_order_acquire);
+    if (arr) return arr;
+    pthread_mutex_lock(&vc_pool_write_lock);
+    arr = atomic_load_explicit(&vc_pool_write_gen, memory_order_relaxed);
+    if (!arr && HEAP_BASE && HEAP_MAX >= VC_PAGE) {
+        uint64_t np = HEAP_MAX / VC_PAGE;
+        uint64_t nc = (np + TEX_POOL_CHUNK_PAGES - 1u) >> TEX_POOL_CHUNK_SHIFT;
+        vc_atomic_u32 *carr = calloc(nc, sizeof *carr);
+        arr = calloc(np, sizeof *arr);
+        if (arr && carr) {
+            vc_pool_write_npages = np;
+            atomic_store_explicit(&vc_pool_chunk_gen, carr, memory_order_release);
+            atomic_store_explicit(&vc_pool_write_gen, arr, memory_order_release);
+        } else {
+            free(carr);
+            free(arr);
+            arr = NULL;
+        }
+    }
+    pthread_mutex_unlock(&vc_pool_write_lock);
+    return arr;
+}
+
+static void vc_pool_write_bump(uint64_t addr, uint64_t size) {
+    if (!addr || !size || addr > UINT64_MAX - size || !HEAP_BASE || !HEAP_MAX) return;
+    uint64_t hlo = HEAP_BASE, hhi = HEAP_BASE + HEAP_MAX;
+    uint64_t end = addr + size;
+    if (end <= hlo || addr >= hhi) return;
+    uint64_t lo = addr > hlo ? addr - hlo : 0;
+    uint64_t hi = (end < hhi ? end : hhi) - hlo;
+    vc_atomic_u32 *arr = vc_pool_write_ensure();
+    if (!arr || !vc_pool_write_npages) return;
+    vc_atomic_u32 *carr = atomic_load_explicit(&vc_pool_chunk_gen, memory_order_acquire);
+    uint64_t p0 = lo / VC_PAGE;
+    uint64_t p1 = (hi + VC_PAGE - 1) / VC_PAGE;
+    tex_pool_write_mark(&vc_pool_seq, arr, carr, vc_pool_write_npages, p0, p1);
+}
+
+#ifdef __aarch64__
+__attribute__((target("crc")))
+static uint64_t vc_hash_page_crc32(const uint8_t *p) {
+    uint32_t a = 0x243F6A88u, b = 0x13198A2Eu, c = 0xA4093822u, d = 0x082EFA98u;
+    const uint64_t *w = (const uint64_t *)p;
+    for (int i = 0; i < (int)(VC_PAGE / 32); i++, w += 4) {
+        a = __crc32cd(a, w[0]);
+        b = __crc32cd(b, w[1]);
+        c = __crc32cd(c, w[2]);
+        d = __crc32cd(d, w[3]);
+    }
+    // Mix lanes with a multiply, not XOR: CRC is linear so equal deltas in two lanes would cancel.
+    uint64_t h0 = ((uint64_t)a << 32) | b, h1 = ((uint64_t)c << 32) | d;
+    h1 *= 0x9E3779B97F4A7C15ull;
+    h1 ^= h1 >> 29;
+    return (h0 ^ h1) * 0xC2B2AE3D27D4EB4Full ^ h1;
+}
+#endif
+
+static uint64_t vc_hash_page(const uint8_t *p) {
+#ifdef __aarch64__
+    static int has_crc = -1;
+    if (has_crc < 0)
+        has_crc = pool_watch_env("LARECOMP_MALI_VCACHE_CRC", true) && ((getauxval(AT_HWCAP) & HWCAP_CRC32) != 0);
+    if (has_crc) return vc_hash_page_crc32(p);
+#endif
+    uint64_t a = 0x243F6A8885A308D3ull, b = 0x13198A2E03707344ull;
+    uint64_t c = 0xA4093822299F31D0ull, d = 0x082EFA98EC4E6C89ull;
+    const uint64_t *w = (const uint64_t *)p;
+    for (int i = 0; i < (int)(VC_PAGE / 32); i++, w += 4) {
+        a = (a ^ w[0]) * 0x9E3779B97F4A7C15ull;
+        b = (b ^ w[1]) * 0xC2B2AE3D27D4EB4Full;
+        c = (c ^ w[2]) * 0x165667B19E3779F9ull;
+        d = (d ^ w[3]) * 0x85EBCA77C2B2AE63ull;
+    }
+    uint64_t h = (a ^ (a >> 29)) + (b ^ (b >> 31)) + (c ^ (c >> 27)) + (d ^ (d >> 33));
+    return h ^ (h >> 30);
+}
+#endif
+
+void backend_pool_written(uint64_t addr, uint64_t size) {
+#ifdef __ANDROID__
+    if (!addr || !size || addr > UINT64_MAX - size) return;
+    atomic_fetch_add_explicit(&stat_nvn_pool_flush_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat_nvn_pool_flush_total, 1, memory_order_release);
+    vc_pool_write_bump(addr, size);
+#else
+    (void)addr;
+    (void)size;
+#endif
+}
 static uint32_t vc_gen = 1, vc_epoch = 1;  // (epoch: bumped when pages turn GPU-written: entries check again)
 static uint64_t vc_bytes;
 #define VC_DEAD 1024
@@ -7828,23 +7943,90 @@ static bool pt_init(void) {
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
 // 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
 // *now: the generation to pass next time.
-int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+// When cvalid/cgen/cflags are provided, caches the NVN memory pool lookup across frames until the pool table changes.
+int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                            uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached) {
+    if (now) *now = 0;
+    if (!size || addr < HEAP_BASE || size > HEAP_MAX || addr - HEAP_BASE > HEAP_MAX - size) return -1;
     uint64_t lo = (addr - VC_BASE) & ~(VC_PAGE - 1), hi = (addr - VC_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
-    int n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
+    int n = -1;
+#ifdef __ANDROID__
+    static int tex_nvn_pool_on = -1;
+    if (tex_nvn_pool_on < 0) {
+        const char *e = getenv("LARECOMP_TEX_NVN_POOL");
+        tex_nvn_pool_on = e ? atoi(e) : 1;
+    }
+    if (tex_nvn_pool_on != 2 && pt_init())
+        n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
+    if (n < 0) {
+        if (tex_nvn_pool_on) {
+            vc_atomic_u32 *pw_arr = vc_pool_write_ensure();
+            if (!pw_arr || !vc_pool_write_npages) return -1;
+            uint32_t cur_pool_gen = nvn_pool_table_generation();
+            uint32_t pflags = 0;
+            if (cvalid && cgen && cflags) {
+                if (!*cvalid || *cgen != cur_pool_gen) {
+                    uint32_t snap_gen = 0;
+                    *cflags = nvn_pool_flags_at_gen(addr, size, &snap_gen);
+                    *cgen = snap_gen;
+                    *cvalid = true;
+                }
+                pflags = *cflags;
+            } else {
+                pflags = nvn_pool_flags_at_gen(addr, size, NULL);
+            }
+            bool has_pool_flushes =
+                atomic_load_explicit(&stat_nvn_pool_flush_total, memory_order_acquire) > 0;
+            bool used_noaccess = false;
+            vc_atomic_u32 *pw_chunks = atomic_load_explicit(&vc_pool_chunk_gen, memory_order_acquire);
+            int r = tex_pool_pages_changed(
+                &vc_pool_seq, pw_arr, pw_chunks, vc_pool_write_npages,
+                vc_page_gpu, VC_HEAP_OFF / VC_PAGE, VC_SPAN / VC_PAGE,
+                HEAP_BASE, HEAP_MAX, VC_PAGE,
+                addr, size, since, now, pflags, has_pool_flushes, allow_cached, &used_noaccess);
+            if (r == TEX_POOL_WATCH_CLEAN) {
+                if (used_noaccess) atomic_fetch_add_explicit(&stat_tex_pool_skip_noaccess, 1, memory_order_relaxed);
+                else atomic_fetch_add_explicit(&stat_tex_pool_skip_cached, 1, memory_order_relaxed);
+            } else if (r == TEX_POOL_WATCH_DIRTY) {
+                atomic_fetch_add_explicit(&stat_tex_pool_dirty_hits, 1, memory_order_relaxed);
+            }
+            return r;
+        }
+        return -1;
+    }
+#else
+    (void)cgen;
+    (void)cflags;
+    (void)cvalid;
+    (void)allow_cached;
+    if (!pt_init()) return -1;
+    n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
     if (n < 0) return -1;
+#endif
     uint32_t g = ++vc_gen;
     if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
     else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - VC_BASE) / VC_PAGE] = g;
-    *now = g;
+    if (now) *now = g;
     int changed = 0;
     for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
         if (vc_page_gpu[p]) return -1;
         if (vc_page_gen[p] > since) changed = 1;
     }
     return changed;
+}
+
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
+    return vk_pages_changed_cached(addr, size, since, now, NULL, NULL, NULL, true);
+}
+
+uint32_t vk_pool_flush_seq(void) {
+#ifdef __ANDROID__
+    return atomic_load_explicit(&vc_pool_seq.seq, memory_order_acquire);
+#else
+    return 0;
+#endif
 }
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
@@ -8011,7 +8193,83 @@ void vc_flush(void) {
         uint64_t pg = VC_PAGE;
         int n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
         prof_vc_queries++;
-        if (n < 0 || n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
+        if (n < 0 || n >= 4096) {
+#ifdef __ANDROID__
+            static int vc_hash_on = -1, vc_calm_on = -1, pool_trust_on = -1;
+            if (vc_hash_on < 0) {
+                vc_hash_on = pool_watch_env("LARECOMP_MALI_VCACHE_HASH", true);
+                vc_calm_on = pool_watch_env("LARECOMP_MALI_VCACHE_CALM", true);
+                pool_trust_on = pool_watch_env("LARECOMP_NVN_POOL_TRUST", true);
+            }
+            bool in_alias = lo < VC_HEAP_OFF;
+            uint64_t vc_total_pages = VC_SPAN / VC_PAGE;
+            if (n < 0 && !in_alias && vc_hash_on) {
+                if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);
+                if (!vc_page_chk && vc_total_pages) vc_page_chk = calloc(vc_total_pages, sizeof *vc_page_chk);
+                vc_atomic_u32 *pw_arr = pool_trust_on ? vc_pool_write_ensure() : NULL;
+                if (pool_trust_on && pw_arr && !vc_page_pool_chk && vc_pool_write_npages)
+                    vc_page_pool_chk = calloc(vc_pool_write_npages, sizeof *vc_page_pool_chk);
+                bool has_pool_flushes =
+                    atomic_load_explicit(&stat_nvn_pool_flush_calls, memory_order_relaxed) > 0;
+                if (vc_page_hash) {
+                    uint64_t cur_frame = renderer_present_count();
+                    uint64_t heap_pg_base = VC_HEAP_OFF / VC_PAGE;
+                    uint32_t cur_pool_gen = (pool_trust_on && pw_arr && vc_page_pool_chk) ? nvn_pool_table_generation() : 0;
+                    for (int k = i; k < j; k++) {
+                        VcEnt *ve = &vc_tab[vc_pend[k]];
+                        uint32_t pflags = 0;
+                        if (pool_trust_on && pw_arr && vc_page_pool_chk) {
+                            if (!ve->pool_valid || ve->pool_gen != cur_pool_gen) {
+                                uint32_t snap_gen = 0;
+                                ve->pool_flags = nvn_pool_flags_at_gen(VC_BASE + ve->lo, ve->hi - ve->lo, &snap_gen);
+                                ve->pool_gen = snap_gen;
+                                ve->pool_valid = true;
+                            }
+                            pflags = ve->pool_flags;
+                        }
+                        uint32_t cpu_access = pflags & NVN_POOL_FLAG_CPU_MASK;
+                        bool trust_noaccess = (cpu_access == NVN_POOL_FLAG_CPU_NO_ACCESS) && ve->gen != 0;
+                        bool trust_cached = (cpu_access == NVN_POOL_FLAG_CPU_CACHED) && ve->gen != 0 && has_pool_flushes;
+                        bool trust_entry = trust_noaccess || trust_cached;
+                        bool same_frame = (ve->check_frame == cur_frame);
+                        if (!trust_entry && vc_calm_on && ve->gen && ve->calm >= 16 && same_frame) continue;
+                        uint64_t p0 = ve->lo / VC_PAGE, p1 = ve->hi / VC_PAGE;
+                        bool any_dirty = false;
+                        for (uint64_t p = p0; p < p1 && p < vc_total_pages; p++) {
+                            if (vc_page_gen[p] == g) { any_dirty = true; continue; }
+                            uint64_t hp = p >= heap_pg_base ? p - heap_pg_base : ~0ull;
+                            bool have_hp = pw_arr && vc_page_pool_chk && hp < vc_pool_write_npages;
+                            uint32_t pw = have_hp ? atomic_load_explicit(&pw_arr[hp], memory_order_acquire) : 0;
+                            uint32_t tag = (pw & 0x7FFFFFFFu) | 0x80000000u;
+                            if (trust_entry && have_hp && vc_page_pool_chk[hp] == tag &&
+                                (!vc_page_gpu || !vc_page_gpu[p])) {
+                                if (trust_noaccess) stat_vc_skip_noaccess++;
+                                else stat_vc_skip_cached++;
+                                continue;
+                            }
+                            if (vc_page_chk && vc_page_chk[p] == g) continue;
+                            uint64_t h = vc_hash_page((const uint8_t *)(uintptr_t)(VC_BASE + p * VC_PAGE));
+                            if (vc_page_chk) vc_page_chk[p] = g;
+                            if (have_hp) vc_page_pool_chk[hp] = tag;
+                            if (!vc_page_gen[p] || vc_page_hash[p] != h) {
+                                vc_page_hash[p] = h;
+                                vc_page_gen[p] = g;
+                                any_dirty = true;
+                            }
+                        }
+                        ve->check_frame = cur_frame;
+                        if (any_dirty) ve->calm = 0;
+                        else if (!same_frame && ve->calm < 65535) ve->calm++;
+                    }
+                } else {
+                    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
+                }
+            } else
+#endif
+            {
+                for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
+            }
+        }
         else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - VC_BASE) / VC_PAGE] = g;
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
@@ -8155,6 +8413,10 @@ void vk_exec_reset(void) {
     vc_free_dead(true);
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, VC_SPAN / VC_PAGE);
+#ifdef __ANDROID__
+    if (vc_page_pool_chk && vc_pool_write_npages)
+        memset(vc_page_pool_chk, 0, vc_pool_write_npages * sizeof *vc_page_pool_chk);
+#endif
     vc_epoch++;
     st_defaults();
 }
