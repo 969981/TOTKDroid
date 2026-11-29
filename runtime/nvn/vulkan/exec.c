@@ -641,10 +641,15 @@ void vk_pace_frame(void) {
     // comfortable, the clocks stayed low and so did the mode)
     static int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
     if (follow < 0) follow = getenv("LARECOMP_ADPF_FOLLOW") != NULL;
-    {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
-        // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
+    {   // LARECOMP_ADPF_GPU=0/1: report GPU duration too (API 35+ reportActualWorkDuration2).
+        // Off by default on Adreno (nothing measurable changed on 8 Elite); on by default on ARM Mali (0x13B5)
+        // so Mali DVFS / ged receives separated CPU/GPU durations rather than treating GPU-bound frames as CPU load.
         static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
+        if (no_gpu < 0) {
+            const char *ge = getenv("LARECOMP_ADPF_GPU");
+            bool mali = g_vk.props.vendorID == 0x13B5;
+            no_gpu = ge ? (atoi(ge) == 0) : !mali;
+        }
         static uint64_t last_busy;
         uint64_t total = gpu_busy_total, gpu = total - last_busy;
         last_busy = total;
