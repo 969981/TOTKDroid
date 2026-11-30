@@ -2,6 +2,8 @@
 
 [English](README.md) | **Português**
 
+[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
+
 Um port nativo de *The Legend of Zelda: Tears of the Kingdom* (Nintendo Switch, versão **1.4.3**) para Android, em
 beta. **Não é emulação**: o próprio código ARM64 do jogo roda direto na CPU do seu celular, o sistema do
 Switch é substituído pelo runtime, e os gráficos (NVN) são traduzidos para Vulkan.
