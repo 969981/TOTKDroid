@@ -424,12 +424,14 @@ bool renderer_texture_presented(NvnTexture *t) {
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    // (the allocation's actual ratio on Mali, where the dark ground rectangles were seen - below; the nominal one on
-    // other GPUs as before until measured there. LARECOMP_SCALE_ACTUAL=1 / 0: on / off on any GPU)
+    // (the allocation's actual ratio, as rounded by create_image. First only on Mali, for its dark ground rectangles;
+    // with the nominal one the Adreno 830 had rings of shadow on grassy hills and speckled grass at 1280x717, where
+    // the 400x224 shadow mask is 320x179 and not 179.2 (none at 0.75, 0.8125 and 1, whose sizes divide; none with the
+    // actual ratio, 2026-11-30). LARECOMP_SCALE_ACTUAL=0: the nominal one)
     static int actual = -1;
     if (actual < 0) {
         const char *e = getenv("LARECOMP_SCALE_ACTUAL");
-        actual = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        actual = e ? atoi(e) != 0 : 1;
     }
     if (b && b->scalable) { *sx = actual ? b->asx : b->sx; *sy = actual ? b->asy : b->sy; }
     else { *sx = 1; *sy = 1; }
@@ -1258,7 +1260,20 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     b->checked_frame = frame;
     prof_tex_checks++;
     bool suspect = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
-    if (linear) b->dynamic = true;
+    // (0x40 - linear render targets - only on Mali, where #100 needed it: hashed whole at every use they cost the Adreno
+    // 830 frame rate - POCO, Great Sky Island, uncapped, LARECOMP_AB=600:linrt in one launch, two launches: 65.3 and 63.0
+    // fps with it, 70.2 and 67.2 without, 2026-11-30. Elsewhere sampled each frame, as before.
+    // LARECOMP_TEX_LINRT_DYN=1 / 0: on / off on any GPU)
+    static int linrt_dyn = -1;
+    if (linrt_dyn < 0) {
+        const char *e = getenv("LARECOMP_TEX_LINRT_DYN");
+        linrt_dyn = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+    }
+    extern int vk_ab(const char *what);  // (LARECOMP_AB=<frames>:linrt alternates)
+    int lin_ab = vk_ab("linrt");
+    bool lin_dyn = (lin_ab >= 0 ? lin_ab == 1 : linrt_dyn) ? linear : (t->flags & 0x10) != 0;
+    if (lin_dyn) { if (!b->dynamic) b->lin_forced = true; b->dynamic = true; }
+    else if (lin_ab == 0 && b->lin_forced) b->dynamic = b->lin_forced = false;
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
@@ -1361,7 +1376,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     extern int vk_ab(const char *what);
     bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= DYN_LARGE && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && (calm_linear || !linear) && vk_ab("texcalm") != 0;
+                !restyle && !always_full && !written && (calm_linear || !lin_dyn) && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
         return;

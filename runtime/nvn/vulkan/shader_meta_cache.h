@@ -70,6 +70,7 @@ enum {
     MW_TE_NO_TXD            = 1u << 4,
     MW_TE_NO_BANK2          = 1u << 5,
     MW_TE_NO_DISCARD        = 1u << 6,
+    MW_TE_LOOP_GUARD        = 1u << 7,  // (with the limit in bits 8-31)
 };
 
 enum {

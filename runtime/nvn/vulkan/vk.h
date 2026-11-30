@@ -121,7 +121,7 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic;
+    bool gpu_owned, uploaded, dynamic, lin_forced;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint8_t skip;                 // first guest mip retained on low-RAM devices
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
