@@ -1723,7 +1723,9 @@ void rt_cutscene_done(void) {
 static void rt_cutscene_present(void) {  // (each present: the marks of the frame it ends)
     for (int i = 0; i < 4; i++) {
         uint32_t n = atomic_exchange_explicit(&cutscene_frame_hits[i], 0, memory_order_relaxed);
-        if (n >= 1 && n <= 2) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        // The animated title mural uses the scripted camera too. Only story cameras need the 30 Hz hold.
+        if (n >= 1 && n <= 2 && !totk_title_stage())
+            atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
     }
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_CUTSCENE") != NULL;
@@ -1819,6 +1821,15 @@ static void totk_auto_present(uint64_t now) {
     if (totk_thermal_hold(now)) {
         if (totk_auto60) totk_auto60 = false, trial_at = 0, bad = 0, sum = n = 0, win_start = 0;
         retry_at = now;  // (60 tried as soon as it has cooled)
+        return;
+    }
+    // Let Dynamic resolution reach the title's 60 Hz budget before judging the world workload.
+    // The animated mural spends its first seconds compiling pipelines and resizing targets.
+    if (totk_title_stage() && g_settings.res_mode == RES_DYNAMIC) {
+        totk_auto60 = true;
+        retry_at = trial_at = win_start = sum = 0;
+        n = bad = 0;
+        backoff = 20000000000ull;
         return;
     }
     if (!p || p > 100000000ull || rt_cutscene()) return;

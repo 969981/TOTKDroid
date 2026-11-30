@@ -133,7 +133,9 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         hs = h * 1080.0 / SCENE_LINES;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
-        double base = out_auto ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
+        // The dynamic controller's 100% is the final image. A taller physical screen
+        // otherwise raises its minimum even when Auto already caps the output.
+        double base = out_auto && mode != RES_DYNAMIC ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
         else if (mode == RES_Q75) share = 0.75;
         else if (mode == RES_Q25) share = 0.25;

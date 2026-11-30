@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -19,6 +20,18 @@
 
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
+static atomic_bool title_stage;
+
+bool totk_title_stage(void) { return atomic_load_explicit(&title_stage, memory_order_relaxed); }
+
+// TOTK reads the stage placement when entering the title mural, a field or a dungeon.
+// WorldParam is also prefetched for inactive stages and cannot identify the active one.
+static void note_stage(const char *path) {
+    if (g_game_version != 143 || strncmp(path, "Banc/", 5) || !strstr(path, ".bcett.byml")) return;
+    bool title = !strncmp(path, "Banc/NormalStage/TitleScene_", sizeof("Banc/NormalStage/TitleScene_") - 1);
+    if (atomic_exchange_explicit(&title_stage, title, memory_order_relaxed) != title)
+        LOG("[totk] stage placement: %s\n", path);
+}
 
 // The game files used in place (main.c g_romfs_link: extracted/romfs.link names the player's own romfs/ folder): no
 // romfs.bin, its image made up from that folder (romfs_build.h romfs_virtual) - romfs_fd is then VIRT_FD, and every
@@ -93,6 +106,7 @@ static int aoc_fd = -1;
 
 // Reboot: the next boot builds its own index / overlay when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
+    atomic_store(&title_stage, false);
     image_reset(&img_game);
     image_reset(&img_dlc);
     if (aoc_fd >= 0) close(aoc_fd);
@@ -496,6 +510,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         {
             const char *path = romfs_file_at(off);
             static const char *last;
+            if (path && n > 0) note_stage(path);
             if (path && path != last) {
                 last = path;
                 if (getenv("LARECOMP_LOG_FILES")) LOG("[fs] read %s\n", path);
