@@ -722,6 +722,8 @@
  "适用于 RAM 不超过 4 GB、内存耗尽时 Android 会关闭游戏的设备:更小的 GPU 缓冲区,压缩纹理使用一半尺寸,绘制线程运行在快速核心上。在这类设备上占用更少内存、运行更快;纹理可能略显模糊。 自动:此设备上开启。 重启 TOTKDroid 后生效。"},
 {"For devices with 4 GB of RAM or less, where Android closes the game when memory runs out: smaller GPU buffers, compressed textures at half size, and the drawing thread on a fast core. Uses less memory and is faster on such devices; textures can look a little softer. Automatic: off for this device (more than 4 GB). Applies when TOTKDroid restarts.",
  "适用于 RAM 不超过 4 GB、内存耗尽时 Android 会关闭游戏的设备:更小的 GPU 缓冲区,压缩纹理使用一半尺寸,绘制线程运行在快速核心上。在这类设备上占用更少内存、运行更快;纹理可能略显模糊。 自动:此设备上关闭(超过 4 GB)。 重启 TOTKDroid 后生效。"},
+{"With Dynamic resolution, Auto uses up to 1080p on the title screen and 720p during gameplay.",
+ "选择动态分辨率时，自动输出在标题画面最高为 1080p，进入游戏后最高为 720p。"},
 {"Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the last passes at more lines cost it frames.",
  "自动:开启节省内存时最高 720p - 在这类设备上 GPU 是瓶颈,行数更多的最后几道处理会降低帧率。"},
 {"Import Lossless.dll",

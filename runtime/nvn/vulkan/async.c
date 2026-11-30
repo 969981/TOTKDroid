@@ -82,7 +82,7 @@ static uint64_t render_cpu_ns(void) {
 
 static void *render_main(void *arg) {
     (void)arg;
-    vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - vk_fpenv.h)
+    vk_host_thread_init("vk-render");  // (made from a game thread: its FPCR - vk_fpenv.h)
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
 #ifdef __ANDROID__

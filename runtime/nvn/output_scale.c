@@ -110,6 +110,12 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // GPU; 720 lines: 13.2 -> 14.7 fps in the world (2026-11-14)
         extern bool vk_low_ram(void);
         double auto_lines = vk_low_ram() ? 720 : 1080;
+#ifdef __ANDROID__
+        // The MT6899 can present the animated title at 1080 lines. Give the more expensive
+        // field passes a 720-line output budget when both resolution controls are automatic.
+        if (out_auto && g_game_version == GAME_V_143 && g_settings.res_mode == RES_DYNAMIC &&
+            plat_is_mt6899() && !totk_title_stage()) auto_lines = 720;
+#endif
         double out_lines = env_lines > 0 ? env_lines : out_auto ? auto_lines : g_settings.out_lines;
         if (out_lines > 0 && sy * 1080.0 > out_lines) { double k = out_lines / (sy * 1080.0); sx *= k; sy *= k; }
     }

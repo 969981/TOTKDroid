@@ -17,5 +17,5 @@
 
 uint64_t vk_fp_host(const char *where);  // FPCR 0 on this thread; returns what to put back (0: nothing)
 void vk_fp_put(uint64_t fpcr);           // puts vk_fp_host's value back
-void vk_fp_thread(const char *name);     // at a host thread's start: FPCR 0 for good
+void vk_host_thread_init(const char *name);     // Start a Vulkan host thread with the host FP mode and worker affinity.
 bool vk_fp_guest_kept(void);             // LARECOMP_VK_GUEST_FPCR=1

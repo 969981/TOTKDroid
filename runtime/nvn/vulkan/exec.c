@@ -209,7 +209,7 @@ static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;  // (sw_m: done_cached
 static _Atomic uint64_t sw_submitted;
 static void *seq_waiter(void *arg) {
     (void)arg;
-    vk_fp_thread("vk-seq");
+    vk_host_thread_init("vk-seq");
     for (;;) {
         pthread_mutex_lock(&sw_m);
         uint64_t done;
@@ -1935,7 +1935,7 @@ static void gate_refresh(void) {}
 
 static void *worker(void *a) {
     (void)a;
-    vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - vk_fpenv.h)
+    vk_host_thread_init("vk-compile");  // (made from a game thread: its FPCR - vk_fpenv.h)
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -2000,7 +2000,7 @@ static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static int tjobs_active;  // (translating now; tjobs_lock)
 static void *translator(void *a) {
     (void)a;
-    vk_fp_thread("vk-translate");
+    vk_host_thread_init("vk-translate");
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
         while (!tjobs_head) pthread_cond_wait(&tjobs_cond, &tjobs_lock);
@@ -3726,9 +3726,12 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 #ifdef __ANDROID__
 // Reflection is immutable once a program is published. Partition its bindings once, rather than scanning both
 // stages twice per draw. Only metadata is reused: live buffers, texture views and UBO contents are still resolved.
-typedef struct { uint8_t regular[MAX_BIND], deferred[MAX_BIND]; int nregular, ndeferred; } DescriptorPlan;
+typedef struct {
+    uint8_t regular[MAX_BIND], deferred[MAX_BIND], dynamic_write[MAX_BIND];
+    int nregular, ndeferred, ndynamic;
+} DescriptorPlan;
 static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set, DescriptorPlan *plan) {
-    plan->nregular = plan->ndeferred = 0;
+    plan->nregular = plan->ndeferred = plan->ndynamic = 0;
     for (int i = 0; i < count; i++) {
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
@@ -3739,6 +3742,21 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
         else if (ubo &&
                  (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX))
             plan->deferred[plan->ndeferred++] = (uint8_t)i;
+    }
+    // Vulkan consumes dynamic offsets in binding order. The writes always come out
+    // in the regular-then-deferred order above. Sort their indices once per layout.
+    uint32_t binding[MAX_BIND];
+    for (int i = 0; i < plan->nregular + plan->ndeferred; i++) {
+        int index = i < plan->nregular ? plan->regular[i] : plan->deferred[i - plan->nregular];
+        if (binds[index].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) continue;
+        int j = plan->ndynamic++;
+        while (j && binding[j - 1] > binds[index].binding) {
+            binding[j] = binding[j - 1];
+            plan->dynamic_write[j] = plan->dynamic_write[j - 1];
+            j--;
+        }
+        binding[j] = binds[index].binding;
+        plan->dynamic_write[j] = (uint8_t)i;
     }
 }
 #endif
@@ -7391,6 +7409,24 @@ static void gc_back_full(uint64_t lo, uint64_t len) {
 }
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Multiple draws can store to the same resident range in a submission. They all
+// retire at the same fence and read the final contents of the same arena slot.
+static void queue_resident_back(GcBack back) {
+    pthread_mutex_lock(&gc_lock);
+    for (int i = gc_nback - 1; i >= 0 && gc_back[i].seq == back.seq; i--) {
+        const GcBack *old = &gc_back[i];
+        if (old->shadow == back.shadow && old->src == back.src && old->addr == back.addr && old->len == back.len) {
+            pthread_mutex_unlock(&gc_lock);
+            return;
+        }
+        // A different snapshot writes part of this guest range in between. Retain allocation/alias order.
+        if (old->addr < back.addr + back.len && back.addr < old->addr + old->len) break;
+    }
+    if (gc_nback < GC_BACK_MAX) gc_back[gc_nback++] = back;
+    else gc_back_full(back.addr, back.len);
+    pthread_mutex_unlock(&gc_lock);
+}
+
 // One 256-byte block of the arena back into guest memory: only the 8-byte words the GPU changed (src against the
 // shadow), each with a compare-and-swap that expects the shadow's value, so a word the game's threads wrote since -
 // even while this runs - stays theirs. The check before (gcopy_retire: the CPU didn't write the block) and a plain
@@ -7539,6 +7575,15 @@ static void gcopy_retire(uint64_t done) {
             const uint8_t *src = gc_back[i].src;
             ga_invalidate(src, gc_back[i].len);
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
+                // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
+                if (!(b & 4095) && gc_back[i].len - b >= 4096) {
+                    int k = 0;
+                    while (k < 16 && gc_back[i].bseq[b / 256 + k] <= gc_back[i].seq) k++;
+                    if (k == 16 && !memcmp(src + b, sh + b, 4096)) {
+                        b += 4096 - 256;
+                        continue;
+                    }
+                }
                 uint64_t n = gc_back[i].len - b < 256 ? gc_back[i].len - b : 256;
                 // (a block the CPU's newer data was uploaded into after this submission: the shadow is that data
                 // already while the slot may not have it yet - comparing them took the slot's older bytes for the
@@ -8074,19 +8119,33 @@ static uint64_t ga_load_copy(uint64_t at, uint64_t size) {
     return off;
 }
 
+// The plan and its emission look up the same starts for thousands of draws. Both the containing
+// slot and the end of a gap stay valid until a resident slot is created, merged or released.
+typedef struct { uint64_t at, end, gen; GaRes *slot; } GaLookup;
+static const GaLookup *gres_lookup(uint64_t at) {
+    static GaLookup cache[256];
+    GaLookup *hit = &cache[((at >> 8) ^ (at >> 18) ^ (at >> 28)) & 255];
+    if (hit->end && hit->gen == gres_gen && hit->at == at) return hit;
+    *hit = (GaLookup){at, UINT64_MAX, gres_gen, NULL};
+    for (int k = 0; k < ga_nres; k++) {
+        GaRes *e = &ga_res[k];
+        if (!e->live) continue;
+        if (e->lo <= at && at < e->hi) {
+            hit->slot = e;
+            hit->end = e->hi;
+            break;
+        }
+        if (e->lo > at && e->lo < hit->end) hit->end = e->lo;
+    }
+    return hit;
+}
+
 // The table entries a load range takes (gres_prepare: its resident parts and the gaps between them, one each)
 static int gres_need(uint64_t lo, uint64_t hi) {
     int n = 0;
     for (uint64_t at = lo; at < hi; n++) {
-        GaRes *in = NULL;
-        uint64_t next = hi;
-        for (int k = 0; k < ga_nres; k++) {
-            GaRes *e = &ga_res[k];
-            if (!e->live) continue;
-            if (e->lo <= at && at < e->hi) { in = e; break; }
-            if (e->lo > at && e->lo < next) next = e->lo;
-        }
-        at = in ? (hi < in->hi ? hi : in->hi) : next;
+        uint64_t end = gres_lookup(at)->end;
+        at = end < hi ? end : hi;
     }
     return n;
 }
@@ -8170,31 +8229,18 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             // and back into guest memory once done, as on Turnip (where the GPU writes the heap itself): the game
             // also reads what its compute shaders wrote as uniform buffers, vertices and textures, which come from
             // guest memory (gcopy_retire, at the game's waits)
-            pthread_mutex_lock(&gc_lock);
-            const uint8_t *bs = ga_ptr + e->off + (lo - e->lo);
-            bool queued = false;  // (each storing draw queued the same range again)
-            for (int q = gc_nback - 1; q >= 0 && !queued && gc_back[q].seq == vk_pending_seq(); q--)
-                queued = gc_back[q].src == bs && gc_back[q].len == hi - lo;
-            if (queued) {}
-            else if (gc_nback == GC_BACK_MAX) gc_back_full(HEAP_BASE + lo, hi - lo);
-            else
-                gc_back[gc_nback++] = (GcBack){ga_ptr + e->off + (lo - e->lo), HEAP_BASE + lo, hi - lo, vk_pending_seq(),
-                                               e->shadow + (lo - e->lo), e->bseq + (lo - e->lo) / 256, NULL,
-                                               e->wseq + (lo - e->lo) / 4};
-            pthread_mutex_unlock(&gc_lock);
+            uint64_t offset = lo - e->lo;
+            queue_resident_back((GcBack){.src = ga_ptr + e->off + offset, .addr = HEAP_BASE + lo, .len = hi - lo,
+                                         .seq = vk_pending_seq(), .shadow = e->shadow + offset,
+                                         .bseq = e->bseq + offset / 256, .wseq = e->wseq + offset / 4});
             continue;
         }
         for (uint64_t at = lo; at < hi;) {  // loads: resident parts from their slots, the rest copied
-            GaRes *in = NULL;
-            uint64_t next = hi;
-            for (int k = 0; k < ga_nres; k++) {
-                GaRes *e = &ga_res[k];
-                if (!e->live) continue;
-                if (e->lo <= at && at < e->hi) { in = e; break; }
-                if (e->lo > at && e->lo < next) next = e->lo;
-            }
+            const GaLookup *lookup = gres_lookup(at);
+            GaRes *in = lookup->slot;
+            uint64_t next = lookup->end < hi ? lookup->end : hi;
             if (in) {
-                uint64_t end = hi < in->hi ? hi : in->hi;
+                uint64_t end = next;
                 if (end < hi && n == GMAP_MAX - 1) {  // (one table slot left: copy the whole tail rather than overflow)
                     uint64_t off = ga_load_copy(at, hi - at);
                     if (off == ~0ull) { stat_gres_fail[hi - at > GA_SEG ? 3 : 2]++; return false; }
@@ -9058,7 +9104,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     static int planned = -1;
     if (planned < 0) {
         const char *e = getenv("LARECOMP_VK_DESCRIPTOR_PLAN");
-        planned = e && atoi(e) != 0;  // experimental: keep the measured stable path as the default
+        planned = e ? atoi(e) != 0 : plat_is_mt6899();
     }
     const DescriptorPlan *plan = &p->descriptor_plans[set];
 #endif
@@ -9105,12 +9151,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
             w[n].pBufferInfo = &bi[n];
 #ifdef __ANDROID__
-            if (!gmem_buf && b->binding != GFAST_BUFFER_INDEX && b->binding != GMISS_BUFFER_INDEX) {  // (diagnostic: global memory without the heap import)
-                static const void *seen[256];
-                static int nseen;
+            static const void *seen[256];
+            static int nseen;
+            if (nseen < 256 && !gmem_buf && b->binding != GFAST_BUFFER_INDEX && b->binding != GMISS_BUFFER_INDEX) {
                 bool known = false;
                 for (int k = 0; k < nseen && !known; k++) known = seen[k] == si;
-                if (!known && nseen < 256) {
+                if (!known) {
                     seen[nseen++] = si;
                     LOG("[vk] gmem off: stage %d shader %p %s (%d such shaders)\n", stage, (const void *)si,
                         si->uses_gmem_store ? "STORES" : "loads", nseen);
@@ -9181,6 +9227,16 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n].pBufferInfo = &bi[n];
         n++;
     }
+#ifdef __ANDROID__
+    if (planned) {
+        for (int k = 0; k < plan->ndynamic; k++) {
+            int i = plan->dynamic_write[k];
+            if (dyn) dyn[k] = (uint32_t)bi[i].offset;
+            bi[i].offset = 0;
+        }
+        if (ndyn) *ndyn = (uint32_t)plan->ndynamic;
+    } else
+#endif
     {   // dynamic uniform buffers: their offsets out of the set (in binding order), the descriptors at offset 0
         uint32_t nd = 0, bind[MAX_BIND];
         for (int i = 0; i < n; i++) {
@@ -11721,7 +11777,9 @@ static void split_long_pass(void) {
     if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
         extern bool vk_driver_is_qualcomm(void);
         const char *e = getenv("LARECOMP_VK_SPLIT_US");
-        split = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 3000;
+        // On the MT6899's tile renderer a mid-pass submit stores and reloads the attachments.
+        // Keep the timed submits at pass boundaries, including for the longer shadow passes.
+        split = e ? atol(e) : (vk_driver_is_qualcomm() || plat_is_mt6899()) ? 0 : 3000;
     }
     extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)

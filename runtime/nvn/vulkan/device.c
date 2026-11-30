@@ -61,7 +61,12 @@ uint64_t vk_fp_host(const char *where) {
     return v;
 }
 void vk_fp_put(uint64_t v) { if (v) fp_set(v); }
-void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
+void vk_host_thread_init(const char *name) {
+    (void)vk_fp_host(name);
+#ifdef __ANDROID__
+    plat_render_worker_affinity();
+#endif
+}
 
 // ================================================================== instance / device
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
@@ -2376,6 +2381,12 @@ void ui_window_init(void) {
         if (!g_settings.gpu_model[0] && g_vk.props.vendorID == 0x13B5 && g_settings.res_mode == 1) {
             g_settings.res_mode = RES_DYNAMIC;
             LOG("[vk] first start on a Mali GPU: internal resolution Dynamic\n");
+        }
+        if (!g_settings.gpu_model[0] && plat_is_mt6899()) {
+            if (!g_settings.shadow_cascades) g_settings.shadow_cascades = 1;
+            if (!g_settings.point_shadows) g_settings.point_shadows = 1;
+            if (!g_settings.shadow_res) g_settings.shadow_res = 256;
+            if (!g_settings.far_clip) g_settings.far_clip = 5000;
         }
         snprintf(g_settings.gpu_model, sizeof g_settings.gpu_model, "%s", g_vk.props.deviceName);
         settings_save();

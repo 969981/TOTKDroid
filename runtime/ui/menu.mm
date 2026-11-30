@@ -757,12 +757,18 @@ static void tab_display(void) {
                                    "(most on big and wide screens), the HUD and text are a little softer. Match display "
                                    "(Internal resolution) follows it.\n\nThe final image is %.0f x %.0f."),
                  1920.0 * ox, 1080.0 * oy);
-        if (on > 0 && on < (int)sizeof od)
-            snprintf(od + on, sizeof od - on, "\n\n%s", vk_low_ram()
-                         ? tr("Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the "
-                              "last passes at more lines cost it frames.")
-                         : tr("Auto: 1080p on screens with more lines than that, where it costs the GPU the most; the "
-                              "screen's own on the others."));
+        if (on > 0 && on < (int)sizeof od) {
+            const char *limit;
+            if (vk_low_ram()) limit = tr("Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the "
+                                         "last passes at more lines cost it frames.");
+#ifdef __ANDROID__
+            else if (plat_is_mt6899() && g_settings.res_mode == RES_DYNAMIC && g_game_version == GAME_V_143)
+                limit = tr("With Dynamic resolution, Auto uses up to 1080p on the title screen and 720p during gameplay.");
+#endif
+            else limit = tr("Auto: 1080p on screens with more lines than that, where it costs the GPU the most; the "
+                            "screen's own on the others.");
+            snprintf(od + on, sizeof od - on, "\n\n%s", limit);
+        }
 #ifdef __ANDROID__
         enum { OUT_DEFAULT = 0 };  // (Auto: settings.c)
 #else
