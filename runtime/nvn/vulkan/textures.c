@@ -777,7 +777,7 @@ static void destroy_image(TexBackend *b) {
 static NvnTexture **g_live;
 static int g_nlive, g_cap_live;
 
-// Content-hashed VRAM reuse cache (Mali-only default 256 MB, off on Adreno unless LARECOMP_TEX_CACHE_MB=<n>):
+// Content-hashed VRAM reuse cache (opt-in: LARECOMP_TEX_CACHE_MB=<n>, off by default on every GPU):
 // retains up to 2 copies of immutable compressed textures across destroy/re-init cycles, skipping
 // vmaCreateImage + deswizzle + CPU BC->ASTC decode + upload on hits.
 enum { TEX_CACHE_MAX = 2048, TEX_CACHE_BUCKETS = 4096 };
@@ -818,7 +818,6 @@ static uint64_t tc_stat_hits, tc_stat_misses, tc_stat_clones, tc_stat_evicts, tc
 static uint64_t tex_cache_cap_bytes(void) {
     static int64_t cap = -1;
     if (cap < 0) {
-        extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_TEX_CACHE_MB");
         if (e) {
             int mb = atoi(e);
@@ -826,12 +825,7 @@ static uint64_t tex_cache_cap_bytes(void) {
             if (mb > 1024) mb = 1024;
             cap = (int64_t)mb << 20;
         } else {
-#ifdef __ANDROID__
-            bool mali = g_vk.props.vendorID == 0x13B5;
-            cap = (mali && !vk_low_ram()) ? (int64_t)(256ull << 20) : 0;
-#else
-            cap = 0;
-#endif
+            cap = 0;  // (opt-in everywhere until long-session memory numbers on Mali: LARECOMP_TEX_CACHE_MB=<n>)
         }
         if (cap > 0)
             LOG("[vk] texture content reuse cache: %llu MB (max %d entries)\n",
@@ -2288,41 +2282,12 @@ typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; } ViewEnt;
 static ViewEnt view_tab[VIEW_TAB];
 
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
-static void view_slot_detach(TexBackend *b, uint16_t slot) {
-    if (!b || b->view_count == 0 || b->view_count > 4) return;
-    for (uint8_t i = 0; i < b->view_count; i++) {
-        if (b->view_slots[i] == slot) {
-            b->view_slots[i] = b->view_slots[--b->view_count];
-            return;
-        }
-    }
-}
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
 static void views_forget(TexBackend *b) {
-    if (!b || !b->view_count) return;
-    bool freed = false;
-    if (b->view_count <= 4) {
-        for (uint8_t i = 0; i < b->view_count; i++) {
-            uint16_t s = b->view_slots[i];
-            if (view_tab[s].b == b) {
-                defer((Dead){.view = view_tab[s].view});
-                view_tab[s].b = NULL;
-                view_tab[s].view = VK_NULL_HANDLE;
-                freed = true;
-            }
-        }
-    } else {
-        for (int i = 0; i < VIEW_TAB; i++)
-            if (view_tab[i].b == b) {
-                defer((Dead){.view = view_tab[i].view});
-                view_tab[i].b = NULL;
-                view_tab[i].view = VK_NULL_HANDLE;
-                freed = true;
-            }
-    }
-    b->view_count = 0;
-    if (freed) vk_view_gen++;
+    vk_view_gen++;
+    for (int i = 0; i < VIEW_TAB; i++)
+        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -2347,14 +2312,8 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
         return VK_NULL_HANDLE;
     }
     ViewEnt *e = &view_tab[slot];
-    if (e->b) {
-        view_slot_detach(e->b, (uint16_t)slot);
-        defer((Dead){.view = e->view});
-        vk_view_gen++;
-    }  // evict (16 probes taken)
+    if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
-    if (b->view_count < 4) b->view_slots[b->view_count++] = (uint16_t)slot;
-    else b->view_count = 5;
     return v;
 }
 
