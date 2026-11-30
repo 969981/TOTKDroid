@@ -602,8 +602,8 @@ static void tab_display(void) {
                                                        "generation, the game's > the shown rate."},
             {OVERLAY_THROTTLE, "Thermal state", "Android's thermal state, T: 0 (none) to 6 (shutdown): how much the phone is "
                                                 "holding back for heat."},
-            {OVERLAY_GPU, "GPU time", "The GPU's time for one frame."},
-            {OVERLAY_CPU, "CPU clock caps", "Each CPU cluster's current top clock against its highest."},
+            {OVERLAY_GPU, "GPU time and load", "GPU time per frame and device load when available. Queue % estimates the time spent on this game's Vulkan submissions."},
+            {OVERLAY_CPU, "CPU usage and clock caps", "App CPU is the game's CPU time as a percentage of all online cores. Caps are the frequency limits of each cluster."},
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };

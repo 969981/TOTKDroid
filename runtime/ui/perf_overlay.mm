@@ -30,6 +30,7 @@ extern "C" {
 const char *vk_driver_rejected(void);  // vulkan/android_driver.c: the chosen driver package the system's stood in for ("" none)
 const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
+uint64_t vk_queue_busy_ns(void);  // accumulated time of completed game queue submissions
 uint64_t vk_presented_images(void);    // vulkan/device.c: the window images shown, the game's and the generated ones
 int vk_fg_state(void);                  // vulkan/framegen.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 }
@@ -189,16 +190,21 @@ static void gpu_load_clock(int *pct, int *mhz) {
 
 void perf_overlay_draw(ImVec2 display, float scale) {
     // the readings, twice a second (Swap2's samples)
-    static uint64_t next_ns, t0, shown0, last_sample;
+    static uint64_t next_ns, t0, shown0, last_sample, last_gpu_busy;
     static int frames;
     static float shown = NAN, game_fps = NAN, gpu_ms = NAN;
-    static int fg = 0, gpu_pct = -1, gpu_mhz = -1;
+    static int fg = 0, gpu_pct = -1, gpu_mhz = -1, queue_pct = -1;
     static PlatDeviceStats ds;
     uint64_t now = SDL_GetTicksNS();
     int items = g_settings.overlay_items;
     frames++;
     if (now >= next_ns) {
         uint64_t g = vk_presented_images();
+        uint64_t busy = vk_queue_busy_ns();
+        queue_pct = -1;
+        if (t0 && now > t0 && now - t0 < 2000000000ull && busy > last_gpu_busy)
+            queue_pct = (int)lround(fmin(100.0, 100.0 * (busy - last_gpu_busy) / (now - t0)));
+        last_gpu_busy = busy;
         if (t0) {
             double dt = (now - t0) / 1e9;
             game_fps = (float)(frames / dt);
@@ -338,16 +344,22 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         chart(0, 82, 0xFF50DBEB, "FPS");
         chart(1, 123, 0xFFFFCE78, "ms");
         chart(2, 164, 0xFFA699FF, "RAM MB");
-        if ((items & OVERLAY_GPU) && (gpu_pct >= 0 || gpu_mhz > 0)) {  // (its load and clock where sysfs gives them)
+        if (items & OVERLAY_GPU) {
             char gl[32] = "", gc[32] = "";
             if (gpu_pct >= 0) snprintf(gl, sizeof gl, " %d%%", gpu_pct);
+            else if (queue_pct >= 0) snprintf(gl, sizeof gl, " queue ~%d%%", queue_pct);
             if (gpu_mhz > 0) snprintf(gc, sizeof gc, " %d MHz", gpu_mhz);
             snprintf(s, sizeof s, "GPU %s ms%s%s | RAM %s", number(a, gms), gl, gc, ram);
         } else
             snprintf(s, sizeof s, "GPU %s ms  |  RAM %s", number(a, gms), ram);
         text(s, 12, 212, 11, 0xFFE3EAF5);
-        if (turnip) snprintf(s, sizeof s, "CPU cap %s  |  %s", cpu, drvname[0] ? drvname : "Turnip (Mesa)");
-        else snprintf(s, sizeof s, "CPU cap %s", cpu);
+        char process[16] = "--";
+        if ((items & OVERLAY_CPU) && ds.cpu_pct >= 0) snprintf(process, sizeof process, "%.0f%%", ds.cpu_pct);
+        snprintf(s, sizeof s, "App CPU %s%s%s", process, cpu[0] == '-' ? "" : " | cap ", cpu[0] == '-' ? "" : cpu);
+        if (turnip) {
+            size_t len = strlen(s);
+            snprintf(s + len, sizeof s - len, " | %s", drvname[0] ? drvname : "Turnip (Mesa)");
+        }
         text(s, 12, 229, 10, turnip ? 0xFFFF9F43 : 0xFFE3EAF5);
         char lv[8];
         if (level < 0) strcpy(lv, "--");

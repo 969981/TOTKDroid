@@ -75,6 +75,11 @@ ROMFS_HOST=1 android/push_game.sh Dump/0100F2C0115B6000      # the game files on
 android/run_boot.sh 120                                      # start the game, log to android/out/boot.log
 ```
 
+The detailed performance monitor shows the game's CPU usage across all online cores. If the GPU driver hides device
+load, `queue ~%` estimates the fraction of the sampling interval occupied by this game's timed Vulkan submissions.
+On phones that hide the SoC sensor from apps, open the game and run `adb shell -T sh -s < android/monitor_soc.sh`
+to sample the system thermal service. The sampler runs on the phone until the game process exits. Stale readings expire.
+
 ## Support the project
 
 TOTKDroid is a free, independent project. If you enjoy it and would like to support its development, you can sponsor

@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -803,7 +804,7 @@ void plat_terminate(void) { _exit(0); }
 // What the activity reports once a second (TOTKRecompAndroidActivity.reportDeviceStats: public Android APIs; apps can't read
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
-static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
+static PlatDeviceStats g_ds = {.cpu_pct = -1, .batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
 
 JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
@@ -848,7 +849,7 @@ static void find_sources(void) {
         for (int i = 0; i < n; i++)
             snprintf(g_policy[g_npolicy++], sizeof g_policy[0], "/sys/devices/system/cpu/cpufreq/%s/scaling_cur_freq", names[i]);
     }
-    int best = -1;  // (prefer CPU / SoC zones; any readable one beats none)
+    int best = 0;  // A battery, skin or charging sensor cannot supply the SoC reading.
     for (int z = 0; z < 128; z++) {
         char tp[96], type[64] = {0}, path[96];
         snprintf(tp, sizeof tp, "/sys/class/thermal/thermal_zone%d/type", z);
@@ -860,37 +861,52 @@ static void find_sources(void) {
         snprintf(path, sizeof path, "/sys/class/thermal/thermal_zone%d/temp", z);
         uint64_t v = read_u64(path);
         if (!v || v > 200000) continue;
-        int score = strstr(type, "cpu") ? 3 : strstr(type, "soc") || strstr(type, "aoss") ? 2 : 1;
+        int score = strcasestr(type, "soc") ? 2 : strcasestr(type, "cpu") ? 1 : 0;
         if (score > best) { best = score; snprintf(g_tzone, sizeof g_tzone, "%s", path); }
     }
     fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : "(none readable)");
 }
 
+// When sysfs is private the optional ADB sampler writes a thermal HAL reading for this process.
+static float adb_soc_temperature(void) {
+    char path[48];
+    snprintf(path, sizeof path, ".monitor-soc-%d", getpid());
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    int pid;
+    double stamp;
+    float temp;
+    int fields = fscanf(f, "%d %lf %f", &pid, &stamp, &temp);
+    fclose(f);
+    struct timespec now;
+    if (fields != 3 || pid != getpid() || clock_gettime(CLOCK_BOOTTIME, &now) != 0) return -1;
+    double age = now.tv_sec + now.tv_nsec * 1e-9 - stamp;
+    return age >= 0 && age < 9 && temp > 0 && temp <= 150 ? temp : -1;
+}
+
 void plat_device_stats(PlatDeviceStats *out) {
-    find_sources();
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, find_sources);
     pthread_mutex_lock(&g_ds_lock);
+    // Several threads request stats. Share a sampling interval long enough to be meaningful.
+    static uint64_t last_wall, last_cpu;
+    uint64_t wall = plat_now_ns();
+    if (wall - last_wall >= 250000000) {
+        struct timespec t;
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cores > 0 && clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0) {
+            uint64_t cpu = (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+            g_ds.cpu_pct = last_wall ? fmin(100.0, 100.0 * (cpu - last_cpu) / (wall - last_wall) / cores) : -1;
+            last_cpu = cpu;
+            last_wall = wall;
+        } else g_ds.cpu_pct = -1;
+    }
     *out = g_ds;
     pthread_mutex_unlock(&g_ds_lock);
     out->ncluster = g_npolicy;
     for (int i = 0; i < g_npolicy; i++) out->cluster_mhz[i] = (uint32_t)(read_u64(g_policy[i]) / 1000);
     out->soc_temp_c = g_tzone[0] ? (float)read_u64(g_tzone) / 1000.0f : -1;
-    // this process's CPU time since the last call, as a share of every core
-    static uint64_t last_ticks, last_ns;
-    char buf[1024] = {0};
-    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, buf, sizeof buf - 1);
-        close(fd);
-        const char *p = n > 0 ? strrchr(buf, ')') : NULL;  // (fields after the command name: utime = 14th, stime = 15th)
-        unsigned long long ut = 0, st = 0;
-        if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2) {
-            uint64_t ticks = ut + st, ns = plat_now_ns();
-            long hz = sysconf(_SC_CLK_TCK), cores = sysconf(_SC_NPROCESSORS_ONLN);
-            if (last_ns && ns > last_ns && hz > 0 && cores > 0)
-                out->cpu_pct = (float)((double)(ticks - last_ticks) / hz / ((ns - last_ns) / 1e9) / cores * 100.0);
-            last_ticks = ticks, last_ns = ns;
-        }
-    }
+    if (out->soc_temp_c <= 0) out->soc_temp_c = adb_soc_temperature();
     // memory: this process's resident set, and what the system has available
     out->rss_mb = out->avail_mb = 0;
     FILE *f = fopen("/proc/self/status", "re");
