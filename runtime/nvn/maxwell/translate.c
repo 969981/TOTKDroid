@@ -89,7 +89,8 @@ typedef struct {
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
     bool uses_branches, uses_cc, uses_local, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
-    bool uses_half;
+    bool uses_half;  // (some half op ran in f16vec2: maxwell_fp16_alu)
+    bool h16;        // (the half op being emitted runs in f16vec2: no F32 operand or result)
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
     uint32_t noperspective_mask;  // fragment inputs using pass (linear) interpolation
@@ -390,9 +391,8 @@ static void attr_store(Ctx *c, int src, uint32_t addr) {
 // Swizzle: 0 H1_H0 (both halves), 1 F32 (one f32 used for both lanes), 2 H0_H0, 3 H1_H1.
 // Merge: 0 H1_H0 (pack both), 1 F32 (lane 0 as f32), 2 MRG_H0 (replace low half), 3 MRG_H1 (replace high half).
 static const char *hsrc(Ctx *c, const char *v, int swz, bool neg, bool abs_, char *buf) {
-    (void)c;
     char t[300];
-    sprintf(t, "hx(%s, %du)", v, swz);
+    sprintf(t, c->h16 ? "hx16(%s, %du)" : "hx(%s, %du)", v, swz);
     if (abs_ && neg) sprintf(buf, "(-abs(%s))", t);
     else if (abs_) sprintf(buf, "abs(%s)", t);
     else if (neg) sprintf(buf, "(-%s)", t);
@@ -403,10 +403,10 @@ static const char *hsrc(Ctx *c, const char *v, int swz, bool neg, bool abs_, cha
 
 static void hstore(Ctx *c, int d, const char *expr, int merge, bool sat) {
     char t[2048], e[1700];
-    if (sat) sprintf(e, "saturate(%s)", expr); else strcpy(e, expr);
+    if (sat) sprintf(e, c->h16 ? "saturate16(%s)" : "saturate(%s)", expr); else strcpy(e, expr);
     if (d == RZ) return;
     c->reg_used[d] = 1;
-    sprintf(t, "hpack(%s, %du, r%d)", e, merge, d);
+    sprintf(t, c->h16 ? "hpack16(%s, %du, r%d)" : "hpack(%s, %du, r%d)", e, merge, d);
     set_reg(c, d, t);
 }
 
@@ -455,9 +455,11 @@ static bool emit_half(Ctx *c, uint64_t w) {
                 sprintf(ib, "0x%08xu", himm(w)); bv = ib;
             }
         }
+        c->h16 = maxwell_fp16_alu && c->stage == STAGE_FRAGMENT && merge != 1 && swa != 1 && swb != 1;
         sprintf(t, kind == 0 ? "(%s + %s)" : "(%s * %s)", HS(R(a), swa, nega, absa), HS(bv, swb, negb, absb));
         hstore(c, d, t, merge, sat);
-        c->uses_half = true;
+        c->uses_half |= c->h16;
+        c->h16 = false;
         return true;
     }
     // ---- HFMA2 (reg 5d00, cr 70xx|0x80, rc 60xx|0x80, imm 70xx, 32I 28)
@@ -499,9 +501,11 @@ static bool emit_half(Ctx *c, uint64_t w) {
             sprintf(ib, "0x%08xu", (uint32_t)bits(w, 20, 32)); bv = ib; cv = R(d);
             break;
         }
+        c->h16 = maxwell_fp16_alu && c->stage == STAGE_FRAGMENT && merge != 1 && swa != 1 && swb != 1 && swc != 1;
         sprintf(t, "fma(%s, %s, %s)", HS(R(a), swa, false, false), HS(bv, swb, negb, false), HS(cv, swc, negc, false));
         hstore(c, d, t, merge, sat);
-        c->uses_half = true;
+        c->uses_half |= c->h16;
+        c->h16 = false;
         return true;
     }
     // ---- HSETP2 / HSET2 (reg forms)
@@ -512,7 +516,7 @@ static bool emit_half(Ctx *c, uint64_t w) {
         int cop = (int)bits(w, 35, 4), bop = (int)bits(w, 45, 2);
         const char *pp = P((int)bits(w, 39, 3), bits(w, 42, 1));
         char lx[512], ly[512];
-        sp(&c->body, "    { float2 hx_ = float2(%s), hy_ = float2(%s); bool pp = %s;\n", x, y, pp);
+        sp(&c->body, "    { float2 hx_ = %s, hy_ = %s; bool pp = %s;\n", x, y, pp);
         fcmp_expr(lx, cop, "hx_.x", "hy_.x");
         fcmp_expr(ly, cop, "hx_.y", "hy_.y");
         sp(&c->body, "      bool l = %s, h = %s;\n", lx, ly);
@@ -536,7 +540,6 @@ static bool emit_half(Ctx *c, uint64_t w) {
             }
         }
         sp(&c->body, "    }\n");
-        c->uses_half = true;
         return true;
     }
     return false;
@@ -2737,7 +2740,7 @@ static const char glsl_prelude[] =
     " return uintBitsToFloat(s | ((e + 112u) << 23) | (m << 13)); }\n"
     "vec2 unpack_h2(uint v) { return vec2(h2f(v & 0xFFFFu), h2f(v >> 16)); }\n"
     "vec2 hx(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpack_h2(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
-    "uint hpack(vec2 r, uint merge, uint old) { if (merge == 0u) return packHalf2x16(r); if (merge == 1u) return floatBitsToUint(r.x); uint p = packHalf2x16(r); if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); return (old & 0xFFFFu) | (p & 0xFFFF0000u); }\n"
+    "uint hpack(vec2 r, uint merge, uint old) { if (merge == 1u) return floatBitsToUint(r.x); uint lo = packHalf2x16(vec2(r.x, 0.0f)), hi = packHalf2x16(vec2(r.y, 0.0f)); if (merge == 2u) return (old & 0xFFFF0000u) | lo; if (merge == 3u) return (old & 0xFFFFu) | (hi << 16); return lo | (hi << 16); }\n"
     // doubles (DADD / DMUL / DFMA / ... and F64 conversions) in fp32: a register pair's bits to a float and back.
     // Mobile GPUs have no shaderFloat64 (Adreno: none); the results keep fp32's 24-bit mantissa.
     "float d2f(uint lo, uint hi) { uint s = hi & 0x80000000u; int e = int((hi >> 20) & 0x7FFu);"
@@ -3336,33 +3339,22 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // the positions a depth pre-pass and its colour pass must agree on) is a dozen operations with branches per
         // half, and the overworld's lit pass converts ~300 of them, half inside its light loop. For the code after
         // here only (the prelude's own functions keep theirs).
-        if (fp16_alu) {
-            sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
-                   "f16vec2 hxn16(uint v, uint swz) { if (swz == 1u) return f16vec2(float16_t(uintBitsToFloat(v))); "
-                   "f16vec2 h = unpackFloat2x16(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
-                   "uint hpack16(f16vec2 r, uint merge, uint old) { if (merge == 1u) return floatBitsToUint(float(r.x)); "
-                   "uint p = packFloat2x16(r); if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); "
-                   "if (merge == 3u) return (old & 0xFFFFu) | (p & 0xFFFF0000u); return p; }\n"
-                   "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn16\n#define hpack hpack16\n");
-        } else {
-            sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
-                   "vec2 hxn(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpackHalf2x16(v); "
-                   "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
-                   "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn\n");
-        }
+        sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
+               "vec2 hxn(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpackHalf2x16(v); "
+               "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+               "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn\n");
     }
+    if (fp16_alu)  // (the half ops without an F32 operand or result, in f16vec2: hsrc / hstore's hx16, hpack16, saturate16)
+        sp(&s, "f16vec2 hx16(uint v, uint swz) { f16vec2 h = unpackFloat2x16(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+               "uint hpack16(f16vec2 r, uint merge, uint old) { uint p = packFloat2x16(r); "
+               "if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); if (merge == 3u) return (old & 0xFFFFu) | (p & 0xFFFF0000u); return p; }\n"
+               "f16vec2 saturate16(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
     if (maxwell_fast_minmax) {
         // (maxwell_fast_minmax) the GPU's own min / max / saturation: on Adreno, as in D3D, min and max return the
         // operand that isn't NaN and a clamp to [0, 1] is the saturate modifier (NaN to 0) - the Maxwell semantics
         // the helpers spell out with NaN tests (two tests and selects per fmin / fmax, ~40 in the lit pass's light
         // loop). For the code after here only.
-        sp(&s, "#define fmin min\n#define fmax max\n"
-               "float saturate_f(float x) { return clamp(x, 0.0f, 1.0f); }\n"
-               "vec2 saturate_f(vec2 x) { return clamp(x, vec2(0.0f), vec2(1.0f)); }\n");
-        if (fp16_alu) sp(&s, "f16vec2 saturate_f(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
-        sp(&s, "#define saturate saturate_f\n");
-    } else if (fp16_alu) {
-        sp(&s, "f16vec2 saturate(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
+        sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
     }
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
