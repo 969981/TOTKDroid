@@ -1885,10 +1885,27 @@ static ViewEnt view_tab[VIEW_TAB];
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
+// A texture's views are forgotten from the slots it remembers (view_slots), not by scanning the 16k-entry table on
+// every texture destroyed or re-uploaded. A remembered slot may have been taken by another texture's view since (an
+// eviction): the owner check skips it, and an eviction never touches the evicted entry's texture (it may be gone). Past
+// 4 views, or with LARECOMP_VIEWS_CHECK=1 (which also scans after, and logs any view left over), the whole table.
 static void views_forget(TexBackend *b) {
+    static int check = -1;
+    if (check < 0) check = getenv("LARECOMP_VIEWS_CHECK") && atoi(getenv("LARECOMP_VIEWS_CHECK"));
     vk_view_gen++;
-    for (int i = 0; i < VIEW_TAB; i++)
-        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
+    if (b->view_count <= 4) {
+        for (int i = 0; i < b->view_count; i++) {
+            ViewEnt *e = &view_tab[b->view_slots[i]];
+            if (e->b == b) { defer((Dead){.view = e->view}); e->b = NULL; e->view = VK_NULL_HANDLE; }
+        }
+    }
+    if (b->view_count > 4 || check) {
+        int left = 0;
+        for (int i = 0; i < VIEW_TAB; i++)
+            if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
+        if (check && b->view_count <= 4 && left) LOG("[vk] views_forget: %d view(s) not in the texture's slots\n", left);
+    }
+    b->view_count = 0;
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -1915,6 +1932,8 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     ViewEnt *e = &view_tab[slot];
     if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    if (b->view_count < 4) b->view_slots[b->view_count++] = (uint16_t)slot;
+    else b->view_count = 5;
     return v;
 }
 
