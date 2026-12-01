@@ -86,6 +86,7 @@ def main():
     files = "/sdcard/Android/data/" + PACKAGE + "/files/"
     log = files + folder + ".log"
     records = []
+    save_created = False
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         tmp = Path(tmp)
         try:
@@ -99,6 +100,7 @@ def main():
                 env = "LARECOMP_NO_LAUNCHER=1,LARECOMP_SAVE_DIR=" + folder + ",LARECOMP_SAVE_SEED=save,LARECOMP_LOG_FILE=" + log
                 shell("am start -W -n " + PACKAGE + "/" + ACTIVITY + " --es env " + shlex.quote(env))
                 screen = tmp / "screen.png"
+                save_created = True
                 visible = wait_for_scene(adb, "title", refs, screen)
                 prefix = args.output / (args.route + "-" + str(i + 1))
                 if args.route == "title":
@@ -127,7 +129,14 @@ def main():
             shell("am force-stop " + PACKAGE)
             # Both temporary names contain only this invocation's fresh UUID.
             shell("rm -f " + shlex.quote(log) + " " + remote_dex)
-            shell("rm -rf " + shlex.quote(files + folder))
+            if save_created and shell("test -d " + shlex.quote(files + folder) + " && echo yes || true"):
+                shell("am start -W -n " + PACKAGE + "/" + ACTIVITY + " --es env LARECOMP_CLEAN_BENCH_SAVE=" + folder)
+                for _ in range(20):
+                    if not shell("test -d " + shlex.quote(files + folder) + " && echo yes || true"):
+                        break
+                    time.sleep(.25)
+                else:
+                    print("The game could not remove its temporary save " + folder, flush=True)
     total = sum(record["frames"] for record in records)
     seconds = sum(record["seconds"] for record in records)
     summary = {"route": args.route, "repeat": len(records), "frames": total, "seconds": seconds,

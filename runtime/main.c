@@ -264,6 +264,19 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+#ifdef __ANDROID__
+    // Android scoped storage lets the game remove its own benchmark saves. Shell
+    // can read them on this device but cannot unlink the individual files.
+    const char *scratch = getenv("LARECOMP_CLEAN_BENCH_SAVE");
+    if (scratch) {
+        const char prefix[] = "lookout-bench-";
+        bool bench_id = strncmp(scratch, prefix, sizeof prefix - 1) == 0 &&
+                        strlen(scratch + sizeof prefix - 1) == 32 &&
+                        strspn(scratch + sizeof prefix - 1, "0123456789abcdef") == 32;
+        if (!bench_id && strcmp(scratch, "quality-bench-save") != 0) return 1;
+        return plat_remove_tree(scratch) ? 0 : 1;
+    }
+#endif
     for (bool title = !skip_launcher;;) {
         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, settings
             extern void launcher_run(const char *root);
