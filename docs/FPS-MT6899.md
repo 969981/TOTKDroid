@@ -2,6 +2,8 @@
 
 The device measurements on this page were recorded on the MT6899 optimization series based on upstream `154c3d9`.
 
+This page records the earlier reduced-detail profile. The native-quality branch has its own default settings and physical measurements. [Original-quality benchmark](FPS-MT6899-NATIVE.md)
+
 Tears of the Kingdom 1.4.3 was tested on a physical iQOO Z10 Turbo running Android 16 with the stock Mali-G720 MC7 r49p1 driver. The phone was on USB power. The side-by-side monitor package `com.totkrecompandroid.monitor` was launched normally, with automatic frame rate, dynamic internal resolution, SGSR 1 and frame generation off.
 
 | Scene | Seconds | Displayed frames | Average FPS | Two-second FPS range |

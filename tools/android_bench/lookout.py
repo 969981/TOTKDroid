@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -57,11 +58,15 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sdk", type=Path, default=os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT"))
     parser.add_argument("--serial")
+    parser.add_argument("--package", default=PACKAGE, help="Android package containing the game and save")
     parser.add_argument("--max-start-skin", type=float, help="Wait in Android before each cold launch until the thermal HAL reports this skin temperature or lower")
 
     args = parser.parse_args()
     if not args.sdk or args.repeat < 1:
         parser.error("Supply an Android SDK and a positive repeat count")
+    package = args.package
+    if not re.fullmatch(r"[a-zA-Z0-9_.]+", package):
+        parser.error("Invalid Android package")
     adb = [str(args.sdk / "platform-tools/adb")]
     if args.serial:
         adb += ["-s", args.serial]
@@ -85,7 +90,7 @@ def main():
     token = uuid.uuid4().hex
     folder = "lookout-bench-" + token
     remote_dex = "/data/local/tmp/lookout-" + token + ".jar"
-    files = "/sdcard/Android/data/" + PACKAGE + "/files/"
+    files = "/sdcard/Android/data/" + package + "/files/"
     log = files + folder + ".log"
     records = []
     save_created = False
@@ -98,7 +103,7 @@ def main():
                 subprocess.run(adb + ["push", str(jar), remote_dex], check=True)
                 shell("chmod 444 " + remote_dex)
             for i in range(args.repeat):
-                shell("am force-stop " + PACKAGE)
+                shell("am force-stop " + package)
                 before_launch = temperatures(shell)
                 if args.max_start_skin is not None:
                     until = time.monotonic() + 600
@@ -108,13 +113,13 @@ def main():
                         time.sleep(10)
                         before_launch = temperatures(shell)
                 env = "LARECOMP_NO_LAUNCHER=1,LARECOMP_SAVE_DIR=" + folder + ",LARECOMP_SAVE_SEED=save,LARECOMP_LOG_FILE=" + log
-                shell("am start -W -n " + PACKAGE + "/" + ACTIVITY + " --es env " + shlex.quote(env))
+                shell("am start -W -n " + package + "/" + ACTIVITY + " --es env " + shlex.quote(env))
                 screen = tmp / "screen.png"
                 save_created = True
                 visible = wait_for_scene(adb, "title", refs, screen)
                 prefix = args.output / (args.route + "-" + str(i + 1))
                 if args.route == "title":
-                    result = collect(adb, PACKAGE, None, prefix, still=60, deadline=visible + 30)
+                    result = collect(adb, package, None, prefix, still=60, deadline=visible + 30)
                 else:
                     # The title defaults to Continue and the save list highlights the newest manual slot.
                     # Verify the slot's thumbnail and timestamp before accepting it.
@@ -129,7 +134,7 @@ def main():
                         time.sleep(2)
                         shell("cmd input keyboard keyevent --duration 600 KEYCODE_S && "
                               "cmd input keyboard keyevent --duration 140 KEYCODE_1")
-                    result = collect(adb, PACKAGE, remote_dex, prefix, deadline=visible + 30, check_start=check_start)
+                    result = collect(adb, package, remote_dex, prefix, deadline=visible + 30, check_start=check_start)
                 tags = ("[vk-cap] gpu ", "[post] scene ", "[totk] rendering:", "[totk] stage placement:",
                         "[vk] t=", "[vk] async:", "[vk] title FIFO", "[replay]", "[android] replay thread on",
                         "[android] render thread on")
@@ -139,11 +144,11 @@ def main():
                 prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
                 records.append(result)
         finally:
-            shell("am force-stop " + PACKAGE)
+            shell("am force-stop " + package)
             # Both temporary names contain only this invocation's fresh UUID.
             shell("rm -f " + shlex.quote(log) + " " + remote_dex)
             if save_created and shell("test -d " + shlex.quote(files + folder) + " && echo yes || true"):
-                shell("am start -W -n " + PACKAGE + "/" + ACTIVITY + " --es env LARECOMP_CLEAN_BENCH_SAVE=" + folder)
+                shell("am start -W -n " + package + "/" + ACTIVITY + " --es env LARECOMP_CLEAN_BENCH_SAVE=" + folder)
                 for _ in range(20):
                     if not shell("test -d " + shlex.quote(files + folder) + " && echo yes || true"):
                         break

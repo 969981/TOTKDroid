@@ -1,0 +1,60 @@
+# MT6899 frame timing at the original image settings
+
+The device measurements on this page were recorded on the MT6899 optimization series based on upstream `154c3d9`.
+
+The physical test device is an iQOO Z10 Turbo (MT6899, Mali-G720 MC7) running Tears of the Kingdom 1.4.3 in the Android monitor build. The display is 2800 × 1260. Automatic output on this model is 2400 × 1080. The original dynamic internal resolution remains active. The renderer logged a 1400 × 627 scene upscaled with SGSR 1. The game controls its shadow resolution, cascade count, point lights and far plane. Its FXAA and the full texture mip chains are enabled. Frame generation is off.
+
+## Release measurements
+
+The monitor build with FIFO title pacing was installed as `com.totkrecompandroid.monitor`. The animated title displayed 3,607 frames in 60.0137 seconds, averaging **60.10 FPS**. Its consecutive two-second windows ranged from 57.5 to 60.5 FPS. The driver reported a 16.616 ms display cycle. The game's 60 Hz title follows the live FIFO swapchain's display sync at this refresh rate. Other refresh rates, non-FIFO presentation and interrupted presentation keep software pacing.
+
+| Route on the installed APK | Runs (FPS) | Combined FPS | Walk / turn (FPS) |
+| --- | --- | ---: | ---: |
+| Out into the square, consecutive launches | 25.60, 25.90, 26.40 | **25.97** | 26.00 / 25.93 |
+| Into the tower, consecutive launches | 26.80, 27.59, 27.89 | **27.43** | 29.93 / 24.93 |
+
+The square runs displayed 779 frames in 30.001 seconds of input. The tower runs displayed 823 in 30.006 seconds. Across the square runs the skin sensor reached 44.39 °C, and Android reported thermal status 2. All six ten-second route averages exceeded 25 FPS.
+
+## Repeatable route
+
+Each run starts a fresh game process. The benchmark uses a private copy of the original save and confirms the Lookout Landing Skyview Tower manual slot against its thumbnail. Once the tower entrance appears, the game has 30 seconds to settle. The tower route keeps the saved heading. The square route backs down for 600 ms and recentres the camera for 140 ms before the warm-up ends. The suite checks a screenshot of the initial camera immediately before starting the timed input.
+
+The Android input helper holds the left stick forward using the default W binding for five seconds and then turns the right stick right using keypad 6 for five seconds. Both keys are released on the phone. The two Android monotonic time intervals delimit the benchmark. The collector counts distinct actual presentation timestamps on the foreground game's SurfaceView, verifies that consecutive samples overlap, and saves a CSV, before/after screenshots, and a JSON record. The overall FPS is total presented frames divided by the combined duration of the two inputs. Real-time input means the final heading may differ between builds.
+
+Run a series on the prepared device from the repository root. The local reference directory contains the title, manual slot, tower entrance and outward-facing camera screenshots. Each output directory must be new.
+
+```sh
+python3 tools/android_bench/lookout.py android/out/my-lookout-test \
+  --sdk "$ANDROID_HOME" \
+  --refs android/out/lookout-references --route square --repeat 3
+```
+
+Use `--route tower` for the saved heading or `--route title` for the animated title. A title run records 60 seconds after a 30-second warm-up. The standalone `tools/android_bench/measure.py` runs the same timed inputs against a scene that is already open. The suite requires a JDK, Android SDK build tools, Python 3 and ImageMagick. It defaults to the side-by-side monitor package. Pass `--package com.totkrecompandroid` for a regular Gradle install with the same manual save. Use `--max-start-skin 40` for a temperature-matched cold-start series. It waits on the Android home screen before each launch and records the HAL readings before launch, immediately before input, and after the sample.
+
+## Physical comparison
+
+| Route | Original runs (FPS) | Original combined FPS | Original walk / turn (FPS) |
+| --- | --- | ---: | ---: |
+| Into the tower | 20.60, 19.20, 17.90 | 19.23 | 25.33 / 13.13 |
+| Out into the square | 15.80, 14.70, 14.20 | 14.90 | 16.00 / 13.80 |
+
+The original comparison uses the earlier signed monitor APK and the same save, controls and 30-second delay. Its start screenshots were captured during the warm-up. The later suite also checks the camera immediately before input.
+
+The preceding render-recorder build used the same gameplay recording and scheduling code. With the skin temperature at or below 40 °C before each launch, the original build displayed 158 frames in one square run (15.80 FPS, 16.80 walking and 14.80 turning). That build displayed 784 frames across three runs lasting 30.002 seconds in total. Its starting skin temperatures were 39.92, 39.75 and 39.90 °C. Each run reached roughly 42 °C by the start of the timed actions.
+
+| Before the final title-pacing change | Individual FPS | Combined FPS | Walk / turn (FPS) |
+| --- | --- | ---: | ---: |
+| Into the tower, consecutive launches | 28.00, 27.70, 28.30 | 28.00 | 30.00 / 26.00 |
+| Into the square, temperature-matched launches | 25.90, 26.00, 26.50 | 26.13 | 26.27 / 26.00 |
+| Into the square, consecutive launches | 26.90, 25.70, 25.70 | 26.10 | 26.13 / 26.07 |
+| Animated title after the tower series | 59.73 | 59.73 | 60 seconds with no input |
+
+The three consecutive square runs began the timed input between 43.75 and 43.85 °C at the skin sensor. The slowest of those runs was 25.70 FPS.
+
+An intermediate full-quality build averaged 26.46 FPS into the tower and 23.03 into the square across three consecutive launches per route. Its separate 60-second title sample averaged 59.86 FPS. Those results preceded the change to recording Vulkan commands on separate performance cores.
+
+## Renderer changes
+
+The MT6899 renderer shares compatible Vulkan descriptor and pipeline layouts, reuses descriptor update templates, retains the unchanged shader stage's bindings, and groups contiguous changed vertex bindings. The shader's dynamic uniform offsets are still supplied per stage and draw. Read-only zero uniforms and default vertex attributes share a GPU buffer. The NVN translation thread uses the 3.25 GHz prime core. Vulkan command recording runs on the three 3.0 GHz cores. The producer and recorder preserve command order and can overlap two frames of work. On this device, the default recorder spins briefly (350 µs) before sleeping, uses an 8 ms budget between render passes and lets long passes finish without an extra timed submission in the middle. Submeshes in the same physical index buffer can retain their binding by supplying `firstIndex` to the draw. The software-paced title can wait directly for the emulated vsync signal.
+
+The software BC1-to-ASTC conversion precomputes the packed weights for five texels at a time. In five alternating single-core runs on this phone, 1,048,576 blocks took a median of 41.61 ms before and 12.19 ms after this change. All 16,777,216 output bytes matched. The host decoder also accepted a million blocks across all three modes, with identical alpha. These timings measure texture conversion alone.
