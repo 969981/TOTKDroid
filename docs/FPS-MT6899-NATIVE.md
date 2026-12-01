@@ -4,7 +4,35 @@ The device measurements on this page were recorded on the MT6899 optimization se
 
 The physical test device is an iQOO Z10 Turbo (MT6899, Mali-G720 MC7) running Tears of the Kingdom 1.4.3 in the Android monitor build. The display is 2800 × 1260. Automatic output on this model is 2400 × 1080. The original dynamic internal resolution remains active. The renderer logged a 1400 × 627 scene upscaled with SGSR 1. The game controls its shadow resolution, cascade count, point lights and far plane. Its FXAA and the full texture mip chains are enabled. Frame generation is off.
 
-## Release measurements
+## Warm Lookout Landing square at 30 FPS
+
+The optimized monitor APK was installed on the iQOO Z10 Turbo. The frame-rate setting was 60. Every other byte of the device's settings file matched the earlier original-quality configuration. The world scene logged 1400 × 627 with SGSR 1 output at 2400 × 1080. The game's FXAA, full texture mip chains, shadows, lights and view distance were retained. Frame generation was off.
+
+| Series and round | Displayed frames | Walk 5 s (FPS) | Turn 5 s (FPS) | Combined FPS |
+| --- | ---: | ---: | ---: | ---: |
+| First, 1 | 306 | 30.400 | 30.800 | 30.600 |
+| First, 2 | 315 | 31.000 | 31.994 | 31.497 |
+| First, 3 | 312 | 30.800 | 31.575 | 31.188 |
+| Repeat, 1 | 320 | 31.394 | 32.593 | 31.994 |
+| Repeat, 2 | 314 | 30.800 | 32.000 | 31.400 |
+| Repeat, 3 | 316 | 31.000 | 32.187 | 31.594 |
+
+Each series started a new game process and used two unscored warm-up routes. The first warm-up started 90 seconds after entering the tower and the second started after 30 seconds. Within each series the suite reloaded the same Lookout Landing Skyview Tower manual slot in-game before every run, pointed the camera into the square and waited 30 seconds from entry. It verified the starting camera, held forward for five seconds, then held the right camera stick for five seconds. Each series kept one game PID and ran continuously. The unscored warm-ups averaged 27.58 and 27.30 FPS in the first series, and 27.30 and 29.50 FPS in the repeat.
+
+The first series displayed 933 frames in 30.005 seconds (31.095 FPS). The repeat displayed 950 frames in 30.004 seconds (31.662 FPS). Across the six timed runs the skin sensor read 42.12–43.38 °C, the SoC sensor read 66.85–70.73 °C, and Android reported thermal status 1. A separate 60-second animated title measurement on the same APK displayed 3,612 frames in 60.0143 seconds (60.186 FPS).
+
+The Vulkan recorder can queue classic render-pass commands. The renderer reuses sampled texture views and learns which passes need a vertex-stage wait or writable depth/stencil storage. Sample-only images uploaded before graphics can use a narrower wait. Render targets with one legal view format can use an immutable image format. Shader translation folds statically known zero driver constants, sizes constant-indexed uniform declarations to their actual reads and uses a 32-bit add when the guest reads only the low word. The runtime keeps the game's floating-point precision and render settings.
+
+Run the hot square series with the frame-rate setting at 60, the original image settings and the Chinese manual-save reference images. The reference directory also contains `system.png`, `reload-menu.png` and `reload-confirm.png` for in-game reloads.
+
+```sh
+python3 tools/android_bench/lookout.py android/out/my-warm-square \
+  --sdk "$ANDROID_HOME" --refs android/out/lookout-references \
+  --route square --hot --repeat 3
+```
+
+
+## Earlier 25 FPS release measurements
 
 The monitor build with FIFO title pacing was installed as `com.totkrecompandroid.monitor`. The animated title displayed 3,607 frames in 60.0137 seconds, averaging **60.10 FPS**. Its consecutive two-second windows ranged from 57.5 to 60.5 FPS. The driver reported a 16.616 ms display cycle. The game's 60 Hz title follows the live FIFO swapchain's display sync at this refresh rate. Other refresh rates, non-FIFO presentation and interrupted presentation keep software pacing.
 

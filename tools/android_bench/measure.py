@@ -128,13 +128,10 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
                                          " app_process /system/bin LookoutRoute"],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
-            timeout = time.monotonic() + 25
             timeout = time.monotonic() + 30
             while process.poll() is None:
                 if time.monotonic() > timeout:
                     raise TimeoutError("The input driver did not finish the two phases")
-                if time.monotonic() > timeout:
-                    raise TimeoutError("Input driver did not finish")
                 time.sleep(.25)
                 sample()
             message = process.communicate()[0]
