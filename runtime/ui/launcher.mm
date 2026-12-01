@@ -1752,7 +1752,7 @@ static void version_rows(bool busy, bool focus) {
                                         "one starts TOTKDroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
         if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (focus && v == cur) ImGui::SetFocusID(opt_row_id(), ImGui::GetCurrentWindow());
     }
 }
 
