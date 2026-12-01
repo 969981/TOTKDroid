@@ -5964,6 +5964,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (g_cur_fs_hash == TOTK_HEART_FS && fabsf(f[132] - 32.0f) < 0.5f && fabsf(f[133] - 28.0f) < 0.5f &&
                     fabsf(f[19] + 861.0f) < 10.0f && f[23] > 440.0f && f[23] < 500.0f) widescreen_hearts_seen();
                 dy = widescreen_hud_top(f[19], f[23]);
+            } else {
+                // Text has the pane transform baked into its projection: its origin is in NDC.
+                dy = widescreen_hud_top(f[3] * 960.0f, f[7] * 540.0f);
             }
             float g = widescreen_factor();
             if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
@@ -6006,7 +6009,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     if (size >= 0x230) m[19] += hud_dx_143(f[19]);
                     else m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
-                m[23] += dy;
+                if (size >= 0x230) m[23] += dy;
+                else m[7] += dy / 540.0f;
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
             }
