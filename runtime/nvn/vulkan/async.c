@@ -65,6 +65,9 @@ bool vk_async_on(void) {
         const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
         on = !e || atoi(e) != 0;
         const char *a = getenv("LARECOMP_VK_ASYNC_AHEAD");
+#ifdef __ANDROID__
+        if (!a && plat_is_mt6899()) ahead = 2;
+#endif
         if (a && atoi(a) > 0) ahead = atoi(a);
         if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
     }

@@ -127,15 +127,18 @@ __thread uint64_t g_blocked_ns;
 // workers hand work to each other hundreds of times a frame, and each wake through the futex waited for the host's
 // scheduler (TOTK at 60 fps: the presenting thread waits 13-28 ms a frame on its workers, whose own work is ~8 ms a
 // core). In-run A/B at Frame rate 60 in the user's cave save (2026-10-31): 20 us +1.1%, 150 us +3.6%, 400 us +4.3%.
-// LARECOMP_KSPIN_US=<us> (default 200 on Android; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
+// LARECOMP_KSPIN_US=<us> (10 on MT6899, 200 on other Android devices; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
 static int kspin_ns(void) {
     static int ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("LARECOMP_KSPIN_US");
 #ifdef __ANDROID__
-    enum { KSPIN_DEFAULT_US = 200 };
+        int default_us = plat_is_mt6899() ? 10 : 200;
 #else
-    enum { KSPIN_DEFAULT_US = 0 };  // (measured on the phone only)
+        int default_us = 0;
 #endif
-    if (ns < 0) ns = (getenv("LARECOMP_KSPIN_US") ? atoi(getenv("LARECOMP_KSPIN_US")) : KSPIN_DEFAULT_US) * 1000;
+        ns = (e ? atoi(e) : default_us) * 1000;
+    }
 #ifdef __ANDROID__
     static int ab = -1;
     if (ab < 0) ab = getenv("LARECOMP_AB") != NULL;

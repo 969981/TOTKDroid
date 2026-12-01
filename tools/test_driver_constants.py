@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare production driver constants byte-for-byte against the original builder.
-Usage: python tools/test_driver_constants.py <NDK-bin> <adb-serial>
+Usage: python tools/test_driver_constants.py --host | <NDK-bin> <adb-serial>
 """
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 root = Path(__file__).resolve().parents[1]
@@ -25,6 +26,9 @@ enum { DEDUPE_DRV_C, DEDUPE_DRV_F, DEDUPE_DRV_V };
 static const uint8_t zeros[65536];
 static VkDescriptorBufferInfo copy_dedupe(int slot, const void *data,uint64_t size,int align) {
  (void)slot; (void)align; VkDescriptorBufferInfo r={0}; r.size=size; memcpy(r.bytes,data,size); return r;
+}
+static VkDescriptorBufferInfo constant_zero_span(uint64_t size, bool vertex_default) {
+ (void)vertex_default; return copy_dedupe(0, zeros, size, 256);
 }
 #define ubo_span(span,size) span
 '''
@@ -71,11 +75,16 @@ tests = r'''int main(void) {
 '''
 candidate = 'static VkDescriptorBufferInfo candidate(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {\n' + body + 'return (VkDescriptorBufferInfo){0};}\n'
 (out / 'test.c').write_text(prefix + reference + candidate + tests)
-subprocess.run([str(Path(sys.argv[1]) / 'clang.exe'), '--target=aarch64-linux-android30', '-O2', str(out / 'test.c'), '-o', str(out / 'test')], check=True)
-adb = ['adb', '-s', sys.argv[2]]
-remote = '/data/local/tmp/totkrecompandroid-tests/driver_constants_test'
-subprocess.run(adb + ['shell', 'mkdir', '-p', '/data/local/tmp/totkrecompandroid-tests'], check=True)
-subprocess.run(adb + ['push', str(out / 'test'), remote], check=True)
-subprocess.run(adb + ['shell', 'chmod', '755', remote], check=True)
-subprocess.run(adb + ['shell', remote], check=True)
+if sys.argv[1:] == ['--host']:
+    subprocess.run(['cc', '-O2', str(out / 'test.c'), '-o', str(out / 'test')], check=True)
+    subprocess.run([str(out / 'test')], check=True)
+else:
+    clang = shutil.which('clang', path=sys.argv[1])
+    subprocess.run([clang, '--target=aarch64-linux-android30', '-O2', str(out / 'test.c'), '-o', str(out / 'test')], check=True)
+    adb = ['adb', '-s', sys.argv[2]]
+    remote = '/data/local/tmp/totkrecompandroid-tests/driver_constants_test'
+    subprocess.run(adb + ['shell', 'mkdir', '-p', '/data/local/tmp/totkrecompandroid-tests'], check=True)
+    subprocess.run(adb + ['push', str(out / 'test'), remote], check=True)
+    subprocess.run(adb + ['shell', 'chmod', '755', remote], check=True)
+    subprocess.run(adb + ['shell', remote], check=True)
 print('PASS: 24600 byte-exact driver constant comparisons')
