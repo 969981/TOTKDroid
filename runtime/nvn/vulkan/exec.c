@@ -134,7 +134,9 @@ static uint32_t pass_dup_null;  // (color slots left unbound: their image is bou
 // next time that pass begins the others are left out (as pass_dup_null's: a draw writing one ends the pass first, so a
 // wrong guess costs a pass, not a picture). From SavageWindRecomp's Mali branch (087f2c5, MIT).
 #define DET_TAB 4096
-static struct { uint64_t key; uint8_t written; } det_tab[DET_TAB];
+#define DET_F_VS_READS      1u  // (LARECOMP_VS_HAZARD_GPU_OWNED: a draw's vertex stage read a GPU-written texture here)
+#define DET_F_WRITTEN_VALID 2u  // (written is known: an entry made by det_note_vs alone predicts no slots)
+static struct { uint64_t key; uint8_t written; uint8_t flags; } det_tab[DET_TAB];
 static uint64_t pass_key;      // (the open pass's, 0: none)
 static uint8_t pass_detached;  // color slots left out of the open pass
 static bool det_clear_next;    // (a clear begins the next pass: everything attached)
@@ -153,15 +155,30 @@ static uint64_t det_key(void);  // (st's targets: below)
 static uint8_t det_predict(uint64_t key, uint8_t present, bool depth) {  // the color slots to leave out
     if (!key || det_clear_next) return 0;
     uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
-    if (det_tab[slot].key != key) return 0;
+    if (det_tab[slot].key != key || !(det_tab[slot].flags & DET_F_WRITTEN_VALID)) return 0;
     uint8_t out = (uint8_t)(present & ~det_tab[slot].written);
     return out == present && !depth ? 0 : out;  // (never all of them without a depth target)
 }
 static void det_note(uint64_t key, uint8_t written) {
     if (!key) return;
     uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
-    if (det_tab[slot].key == key) det_tab[slot].written |= written;
-    else det_tab[slot].key = key, det_tab[slot].written = written;
+    if (det_tab[slot].key == key) {
+        if (det_tab[slot].flags & DET_F_WRITTEN_VALID) det_tab[slot].written |= written;
+        else det_tab[slot].written = written, det_tab[slot].flags |= DET_F_WRITTEN_VALID;
+    } else {
+        det_tab[slot].key = key, det_tab[slot].written = written, det_tab[slot].flags = DET_F_WRITTEN_VALID;
+    }
+}
+static bool det_predict_vs(uint64_t key) {  // (the pass's vertex stages read GPU-written textures last time)
+    if (!key) return false;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    return det_tab[slot].key == key && (det_tab[slot].flags & DET_F_VS_READS) != 0;
+}
+static void det_note_vs(uint64_t key) {
+    if (!key) return;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    if (det_tab[slot].key == key) det_tab[slot].flags |= DET_F_VS_READS;
+    else det_tab[slot].key = key, det_tab[slot].written = 0, det_tab[slot].flags = DET_F_VS_READS;
 }
 
 // (diagnosis) LARECOMP_DRV_TIMES=1: time in the driver calls around submissions, per frame every 120 frames ("[drvt]")
@@ -1131,6 +1148,13 @@ static bool vtx_hazard = true;
 static bool pass_frag_only;      // the open pass began behind a fragment-only barrier
 static bool pass_vs_reads_next;  // the pass about to begin has a draw whose vertex stage reads textures or memory
 static uint64_t stat_frag_barriers, stat_frag_restarts;
+// LARECOMP_VS_HAZARD_GPU_OWNED=1: a vertex stage's textures count as a hazard only when the GPU writes them (gpu_owned),
+// and the passes whose vertex stages read such remember it (det_tab); off (default): any vertex texture or memory read
+static bool vs_haz_narrow_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_VS_HAZARD_GPU_OWNED") && atoi(getenv("LARECOMP_VS_HAZARD_GPU_OWNED"));
+    return on;
+}
 static bool frag_barrier_on(void) {  // (Mali only by default; LARECOMP_BARRIER_FRAG=0 / 1: off / on any GPU)
     static int on = -1;
     if (on < 0) {
@@ -3102,7 +3126,8 @@ static void begin_pass(void) {
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
-    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next;
+    bool pred_vs = vs_haz_narrow_on() && det_predict_vs(pass_key);
+    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next && !pred_vs;
     pass_frag_only = frag_only;
     pass_vs_reads_next = false;
     if (no_barrier || AB("nobarrier") == 1) {
@@ -9917,9 +9942,19 @@ static void draw_(CmdRec *r, bool indexed) {
         pass_open_dw = writes_depth;
         // (pass barriers held to fragment work: a vertex stage reading textures or memory another pass or dispatch may
         // have just written begins its pass behind a full barrier - ending one held to fragment work)
+        // (LARECOMP_VS_HAZARD_GPU_OWNED=1: only textures the GPU writes, or unresolved ones, and memory)
         if (frag_barrier_on() && (pr->vi->ntex > 0 || pr->vi->uses_gmem)) {
-            if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
-            pass_vs_reads_next = true;
+            bool vs_haz = pr->vi->uses_gmem || !vs_haz_narrow_on();
+            for (int ti = 0; !vs_haz && ti < pr->vi->ntex; ti++) {
+                NvnTexture *t = shader_texture_object(0, &pr->vi->tex[ti]);
+                if (!t || !t->backend || ((TexBackend *)t->backend)->gpu_owned) vs_haz = true;  // (unresolved: a hazard)
+            }
+            if (vs_haz) {
+                uint64_t dk = (in_pass && !st.rt_dirty) ? pass_key : det_key();
+                if (dk && vs_haz_narrow_on()) det_note_vs(dk);
+                if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
+                pass_vs_reads_next = true;
+            }
         }
         begin_pass();
         pass_open_dw = -1;
