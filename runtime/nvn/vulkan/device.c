@@ -2454,6 +2454,20 @@ bool vk_driver_is_radv(void) {
     }
     return r > 0;
 }
+
+// Samsung's own driver on the Xclipse 530: its exported files take no memory the CPU can use, and its map moved to the
+// heap's address took a SIGBUS at the game's first atomic there (#61, driver 25.3.21; exec.c vk_heap_file_asked). Not the
+// other Xclipses: the 940 took the moved map.
+bool vk_driver_is_xclipse530(void) {
+    static int x = -1;
+    if (x < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        x = d.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY && strstr(p.properties.deviceName, "Xclipse 530") != NULL;
+    }
+    return x > 0;
+}
 #endif
 
 void backend_init(void) {

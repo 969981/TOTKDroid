@@ -6599,7 +6599,10 @@ static bool gaddr_write(uint64_t a);
 // own bytes, as with the desktop's import - no CPU copies (gcopy_prepare), and what a compute pass writes the next
 // draw reads (the game's lighting: lights listed by compute, read by the fragment shaders). Freed on reset (vkFreeMemory
 // unmaps it; runtime/main.c then remaps the whole window). LARECOMP_VK_NO_PLACED=1: off (CPU copies).
-bool vk_heap_file_possible(void) { return g_vk.mem_fd; }  // (the start screen's Driver compatibility)
+bool vk_heap_file_possible(void) {  // (the start screen's Driver compatibility)
+    extern bool vk_driver_is_xclipse530(void);
+    return g_vk.mem_fd && !vk_driver_is_xclipse530();
+}
 
 // The heap as an Android hardware buffer (memfd_probe.c: a gralloc BLOB, its dma-buf mapped at the heap's address by
 // mmap and the buffer imported into Vulkan), after the driver's own memory: the Mali-G720's stock driver exports none
@@ -6727,14 +6730,21 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
 // The heap through an exported file asked for (the setting, or LARECOMP_VK_MEMFD) and possible here (vk_heap_place)
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
-// and said so, and CPU copies run (as they did with RADV and the setting off, #393).
+// and said so, and CPU copies run (as they did with RADV and the setting off, #393). Nor with Samsung's own driver on the
+// Xclipse 530 (#61: the same SIGBUS through its map moved).
 bool vk_heap_file_asked(void) {
     const char *e = getenv("LARECOMP_VK_MEMFD");
-    extern bool vk_driver_is_radv(void);
+    extern bool vk_driver_is_radv(void), vk_driver_is_xclipse530(void);
     if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_radv()) {
         static int told;
         if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with RADV (the game crashed at "
                          "its first access to it) - shader global memory through CPU copies\n");
+        return false;
+    }
+    if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_xclipse530()) {
+        static int told;
+        if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with the Xclipse 530's driver (the "
+                         "game crashed at its first atomic access to it) - shader global memory through CPU copies\n");
         return false;
     }
     return g_vk.mem_fd && (e ? atoi(e) != 0 : g_settings.heap_file);
