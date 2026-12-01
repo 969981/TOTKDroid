@@ -525,7 +525,8 @@ VkFormat vk_view_format(NvnTexture *t, VkFormat vf) {
 static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t rs_group, uint32_t tw, uint32_t th,
                                 uint32_t levels, uint32_t samples) {
     // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): a mipmapped texture the game only samples starts
-    // at its second level - a quarter of the memory. Not render targets, linear, small, or uncompressed ones.
+    // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
+    // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
     static int half = -1;
     if (half < 0) {
         extern bool vk_low_ram(void);
@@ -534,6 +535,9 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
         if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
     }
     bool depthfmt = renderer_format_is_depth(t->format);
+    // Only block-compressed ones (BC / ASTC: colours, materials, most of the memory): an uncompressed one may be data
+    // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
+    // Link missing (Galaxy Tab A9+, 2026-11-13).
     bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
     if (half && compressed && !depthfmt && rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
         samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128)
@@ -1992,7 +1996,7 @@ static void upload_texels_written(NvnTexture *t, TexBackend *b) {
 
 // GPU-to-GPU clone from an already-uploaded immutable live texture (avoids re-transcoding BC->ASTC when the
 // game creates a fresh texture object while an identical one is still live or awaiting retire frames).
-static TexBackend *tex_live_clone(NvnTexture *t, const TexCacheKey *key, int tp, uint64_t frame) {
+static TexBackend *tex_live_clone(NvnTexture *t, const TexCacheKey *key, int tp, uint64_t frame, bool gen_ok, uint32_t gen0) {
     if (!tex_live_clone_on()) return NULL;
     NvnTexture *src_t = NULL;
     TexBackend *sb = NULL;
@@ -2048,9 +2052,7 @@ static TexBackend *tex_live_clone(NvnTexture *t, const TexCacheKey *key, int tp,
     b->tp = tp;
     b->checked_frame = frame;
     b->full_frame = frame;
-    extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
-    uint32_t now = 0;
-    if (vk_pages_changed(t->addr, key->total_bytes, 0, &now) >= 0) b->wgen = now;
+    if (gen_ok) b->wgen = gen0;  // (taken before the key was hashed)
     tc_stat_clones++;
     tc_stat_saved_bytes += key->total_bytes;
     return b;
@@ -2068,44 +2070,51 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
             if (tp <= 0) {
                 bool fast = tex_fast_hash();
                 const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
+                // The page generation is taken before hashing, as upload_texture does: a CPU write while hashing is
+                // then seen by the texture's next check. One that lands during the hash makes the hash unreliable:
+                // no cache lookup and no prehash, the normal upload below.
+                extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+                uint32_t gen0 = 0, gen1 = 0;
+                bool gen_ok = vk_pages_changed(t->addr, total, 0, &gen0) >= 0;
                 uint64_t h = fast ? tex_hash_big(mem, total) : hash_full(mem, total);
                 uint64_t sh = fast ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
-                TexCacheKey key = tex_cache_make_key(t, total, h, sh, tex_cache_skip_for(t));
-                uint64_t frame = vk_frame_counter();
-                b = tex_cache_take(&key, tp, frame);
-                if (b) {
-                    vk_collect_dead();
-                    extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
-                    uint32_t now = 0;
-                    if (vk_pages_changed(t->addr, total, 0, &now) >= 0) b->wgen = now;
-                    t->backend = b;
-                    live_add(t, b);
-                    if (prof_up_ns != ~0ull) {
-                        extern uint64_t prof_up_cum;
-                        uint64_t d = SDL_GetTicksNS() - t0;
-                        prof_up_ns += d, prof_up_cum += d;
+                if (!gen_ok || vk_pages_changed(t->addr, total, gen0, &gen1) == 0) {
+                    TexCacheKey key = tex_cache_make_key(t, total, h, sh, tex_cache_skip_for(t));
+                    uint64_t frame = vk_frame_counter();
+                    b = tex_cache_take(&key, tp, frame);
+                    if (b) {
+                        vk_collect_dead();
+                        if (gen_ok) b->wgen = gen0;
+                        t->backend = b;
+                        live_add(t, b);
+                        if (prof_up_ns != ~0ull) {
+                            extern uint64_t prof_up_cum;
+                            uint64_t d = SDL_GetTicksNS() - t0;
+                            prof_up_ns += d, prof_up_cum += d;
+                        }
+                        return b;
                     }
-                    return b;
-                }
-                b = tex_live_clone(t, &key, tp, frame);
-                if (b) {
-                    if (prof_up_ns != ~0ull) {
-                        extern uint64_t prof_up_cum;
-                        uint64_t d = SDL_GetTicksNS() - t0;
-                        prof_up_ns += d, prof_up_cum += d;
+                    b = tex_live_clone(t, &key, tp, frame, gen_ok, gen0);
+                    if (b) {
+                        if (prof_up_ns != ~0ull) {
+                            extern uint64_t prof_up_cum;
+                            uint64_t d = SDL_GetTicksNS() - t0;
+                            prof_up_ns += d, prof_up_cum += d;
+                        }
+                        return b;
                     }
-                    return b;
-                }
-                tc_stat_misses++;
-                b = tex_backend(t);
-                if (!b->uploaded) {
-                    upload_texture_ex(t, b, true, h, sh, tp);
-                    if (prof_up_ns != ~0ull) {
-                        extern uint64_t prof_up_cum;
-                        uint64_t d = SDL_GetTicksNS() - t0;
-                        prof_up_ns += d, prof_up_cum += d;
+                    tc_stat_misses++;
+                    b = tex_backend(t);
+                    if (!b->uploaded) {
+                        upload_texture_ex(t, b, true, h, sh, tp);
+                        if (gen_ok) b->wgen = gen0;  // (not the later one upload_texture_ex took)
+                        if (prof_up_ns != ~0ull) {
+                            extern uint64_t prof_up_cum;
+                            uint64_t d = SDL_GetTicksNS() - t0;
+                            prof_up_ns += d, prof_up_cum += d;
+                        }
+                        return b;
                     }
-                    return b;
                 }
             }
         }
