@@ -305,15 +305,33 @@ static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (b) free(b - SNAP_HDR);
 }
 
+static void snap_span(Snap *s, uint64_t start, uint64_t end) {
+    size_t bytes = end - start;
+    if (!bytes) return;
+    if (s->n + bytes > s->cap) {
+        size_t need = s->n + bytes;
+        s->cap = need * 2 > 0x10000 ? need * 2 : 0x10000;
+        s->b = snap_buf_grow(s->b, s->cap);
+    }
+    memcpy(s->b + s->n, (const void *)(uintptr_t)start, bytes);
+    s->n += bytes;
+}
+
 static void snap_add(Snap *s, uint64_t p, int depth) {
+    uint64_t start = p;
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
-        if (r->op == CMD_END) return;
-        if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
-        if (!r->size) return;
+        if (r->op == CMD_END || (!r->size && r->op != CMD_JUMP)) break;
+        if (r->op == CMD_JUMP) {
+            snap_span(s, start, p);
+            start = p = r->x[0];
+            continue;
+        }
         if (r->op == CMD_CALL && depth < 8) {
+            snap_span(s, start, p);
             const uint64_t *h = (const uint64_t *)r->extra;
             for (uint64_t i = 0; i < r->x[0]; i++) snap_add(s, h[i], depth + 1);
+            start = p + r->size;
         } else {
             if (r->op == CMD_CALL) s->deep = true;
             if (r->op == CMD_FENCE_SYNC && r->x[1]) {
@@ -324,15 +342,10 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 }
                 s->f[s->nf++] = r->x[1];
             }
-            if (s->n + r->size > s->cap) {
-                s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
-                s->b = snap_buf_grow(s->b, s->cap);
-            }
-            memcpy(s->b + s->n, r, r->size);
-            s->n += r->size;
         }
         p += r->size;
     }
+    snap_span(s, start, p);
 }
 static uint8_t *snap_list(uint64_t handle, Snap *fences) {
     Snap s = {0};

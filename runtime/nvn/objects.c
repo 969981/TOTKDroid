@@ -1522,6 +1522,7 @@ static void register_texture(Cpu *c) {
         return;
     }
     if (old && (always || !same)) vk_async_drain();
+    if (!same) e->sampled_view = 0;
 #endif
     if (old != t) {
         pthread_mutex_lock(&g_live_lock);

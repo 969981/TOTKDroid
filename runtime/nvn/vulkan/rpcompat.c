@@ -3,7 +3,7 @@
 // classic render pass - a VkRenderPass made from the attachments' formats, samples, load / store operations and
 // layouts, and a VkFramebuffer from their views, both kept for reuse (what yuzu, Citra and Ryujinx do throughout).
 // Pipelines are made against a render pass compatible with their attachments' formats (vk_rp_compat). Every render
-// pass has the same self-dependency, so any two with the same formats and samples stay compatible.
+// pass on a given device uses the same dependency policy, so matching formats and samples stay compatible.
 // LARECOMP_NO_DYNAMIC_RENDERING=1 (device.c) takes this path on any driver: tested on Adreno.
 #include <pthread.h>
 #include <stdatomic.h>
@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "vk.h"
+#include "replay.h"
 
 #define RP_INIT_CAP 1024       // (power of two; grows on > 50% load - BOTWRecomp c1a29d93: a hashed table, not a 512-entry scan)
 #define FB_MAX 8192            // (a power of two: open addressing)
@@ -81,6 +82,14 @@ static VkRenderPass make_rp(const RpKey *k) {
                                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = a,
                                  .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
+#ifdef __ANDROID__
+    // Inter-pass barriers are recorded outside the pass. This backend records no
+    // by-region barrier inside a classic pass, including during feedback handling.
+    if (plat_is_mt6899()) {
+        ci.dependencyCount = 0;
+        ci.pDependencies = NULL;
+    }
+#endif
     VkRenderPass rp = VK_NULL_HANDLE;
     VkResult r = vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp);
     if (r != VK_SUCCESS) LOG("[vk] render pass (%u colors, depth/stencil %d) failed: %d\n", k->ncolor, k->ds, r);
@@ -285,8 +294,11 @@ void vk_rp_collect(uint64_t done) {
 
 // ---- begin / end
 void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
-                        VkSampleCountFlagBits samples) {
-    if (g_vk.dyn_render) { vkCmdBeginRendering(cb, ri); return; }
+                        VkSampleCountFlagBits samples, bool replay) {
+    if (g_vk.dyn_render) {
+        if (!replay || !rpCmdBeginRendering(cb, ri)) vkCmdBeginRendering(cb, ri);
+        return;
+    }
     RpKey k;
     memset(&k, 0, sizeof k);
     k.ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
@@ -323,11 +335,15 @@ void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
     if (!fb) return;  // (logged: the draws until vk_end_rendering are recorded outside a pass, and fail)
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                 .renderArea = ri->renderArea, .clearValueCount = nv, .pClearValues = clears};
-    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (replay) rpCmdBeginClassic(cb, &bi);
+    else vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
 }
 
-void vk_end_rendering(VkCommandBuffer cb) {
-    if (g_vk.dyn_render) vkCmdEndRendering(cb);
-    else if (begun) vkCmdEndRenderPass(cb);
+void vk_end_rendering(VkCommandBuffer cb, bool replay) {
+    if (g_vk.dyn_render) {
+        if (replay) rpCmdEndRendering(cb); else vkCmdEndRendering(cb);
+    } else if (begun) {
+        if (replay) rpCmdEndClassic(cb); else vkCmdEndRenderPass(cb);
+    }
     begun = false;
 }

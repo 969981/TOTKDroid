@@ -13,6 +13,7 @@ void rt_fatal_message(const char *format, ...) { (void)format; abort(); }
 uint64_t plat_now_ns(void) { return 0; }
 const FormatInfo *nvn_format_info(uint32_t f) { (void)f; static const FormatInfo fi = {0}; return &fi; }
 void tegra_layout_init(TexLayout *t) { (void)t; }
+uint64_t tegra_layer_size(const TexLayout *t) { (void)t; return 0; }
 uint64_t tegra_total_size(const TexLayout *t) { (void)t; return 0; }
 
 // A guest texture object (192 opaque bytes, objects.c; its first word holds the host pointer) initialized from a
@@ -82,7 +83,10 @@ int main(void) {
     register_texture(&c);
     c.x[1] = 1;
     register_texture(&c);
+    entries[0].sampled_view = 31;
+    entries[1].sampled_view = 47;
     register_texture(&c);  // replacing a slot with the same texture must not add a reference
+    assert(entries[1].sampled_view == 47);
     assert(a->refs == 3);
     finalize(&ah);
     finalize(&ah_copy);  // a shallow guest copy must not release ownership twice
@@ -91,6 +95,7 @@ int main(void) {
     c.x[0] = (uintptr_t)&dh; c.x[1] = 0; c.x[2] = (uintptr_t)&bh;
     register_texture(&c);
     assert(a->refs == 2 && destroyed == 0 && entries[1].tex == a);
+    assert(entries[0].sampled_view == 0 && entries[1].sampled_view == 47);
     test_frame = 20;
     hle_nvnTexturePoolFinalize(&c);
     assert(!dh && !entries[0].tex && !entries[1].tex && destroyed == 0);

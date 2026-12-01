@@ -655,6 +655,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->fmt_listed = false;
     if (vk_fmt_list() && !depthfmt && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {  // (render targets: UBWC)
         ci.pNext = &fl;
+        // A single listed format already precludes reinterpretation. Let Mali
+        // choose its native layout for this image while keeping both sRGB views on twins.
+        if (plat_is_mt6899() && fl.viewFormatCount == 1) ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         b->fmt_listed = true;
         b->fmt_twin = fl_fmts[1];
     }
@@ -666,7 +669,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        ci.flags &= ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        ci.flags = flags & ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 #ifdef __ANDROID__
         ci.pNext = NULL;
         b->fmt_listed = false;

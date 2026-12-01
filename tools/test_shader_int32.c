@@ -6,6 +6,22 @@ typedef struct { uint64_t w; int kind; } Case;
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    // The graphics driver block supplies exactly three words per storage descriptor.
+    // All other in-range static reads must fold to zero, including the padding word.
+    for (int stage = STAGE_VERTEX; stage <= STAGE_FRAGMENT; stage++) {
+        int base = stage == STAGE_VERTEX ? 0x110 : 0x510;
+        for (int off = 0; off < 0x800; off += 4) {
+            ShaderInfo info = {0};
+            Ctx ctx = {.info = &info, .stage = stage, .glsl = true};
+            char ref[128];
+            cbuf_ref(&ctx, 0, off, NULL, ref);
+            bool live = off >= base && off < base + 256 && (off % 16) != 12;
+            bool folded = !strcmp(ref, "0u");
+            if (live != (info.cbuf_mask != 0) || folded != !live) return 11;
+            cbuf_ref(&ctx, 0, off, "r0", ref);
+            if (!(info.cbuf_dynamic & 1) || !strstr(ref, "cbr(")) return 12;
+        }
+    }
     Case cases[256]; int count = 0;
     for (int flags = 0; flags < 8; flags++)
         cases[count++] = (Case){0x1c00000000000000ull | (uint64_t)(flags & 1) << 52 |
@@ -39,6 +55,7 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/math.cpp", argv[1]);
     FILE *math = fopen(path, "w"); if (!math) return 3;
     fputs("#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\nusing uint = uint32_t;\n"
+          "uint min(uint a,uint b) { return a<b?a:b; }\n"
           "uint uaddCarry(uint a,uint b,uint &c) { uint64_t n=uint64_t(a)+b; c=uint(n>>32); return uint(n); }\n", math);
     fputs(glsl_int32_helpers, math);
     fputs("struct Result {uint value, carry, address; bool valid;};\n", math);
@@ -97,8 +114,8 @@ int main(int argc, char **argv) {
         "if(field(w,53,1))n+=cc;expected=uint(n);if(field(w,52,1))ec=uint(n>>32)&1;}\n"
         "if(c.kind==1){uint a=field(w,51,1)?-r[1]:r[1],b=field(w,50,1)?-r[2]:r[2],d=field(w,49,1)?-r[3]:r[3];"
         "uint64_t n=uint64_t(a)+b+d+(field(w,48,1)?cc:0);expected=uint(n);if(field(w,47,1))ec=uint(n>>32)&1;}\n"
-        "if(c.kind==2)expected=uint(((uint64_t(r[3])<<32)|r[1])>>(r[2]&31));\n"
-        "if(c.kind==3)expected=uint((((uint64_t(r[3])<<32)|r[1])<<(r[2]&31))>>32);\n"
+        "if(c.kind==2)expected=uint(((uint64_t(r[3])<<32)|r[1])>>min(r[2],32u));\n"
+        "if(c.kind==3)expected=uint((((uint64_t(r[3])<<32)|r[1])<<min(r[2],32u))>>32);\n"
         "if(c.kind==4){int64_t off=int64_t(int32_t(field(w,20,24)<<8)>>8);uint64_t a=uint64_t(r[1])|(field(w,45,1)?uint64_t(r[2])<<32:0);"
         "addr=a+uint64_t(off)-0x340000000ull;valid=addr<0xD0000000ull;}\n"
         "auto got=c.run(r[0],r[1],r[2],r[3],cc); if(c.kind==4){if(got.valid!=valid||got.address!=uint(addr))return 1;}"

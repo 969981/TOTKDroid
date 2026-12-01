@@ -177,6 +177,16 @@ static const char *pred(Ctx *c, int p, bool neg, char *buf) {
 #define P(p, n) pred(c, (p), (n), alloca(16))
 
 static const char *cbuf_ref(Ctx *c, int idx, int64_t off, const char *dyn, char *buf) {
+    // The Vulkan graphics driver block only contains 16 storage-buffer descriptors
+    // (address, size and one zero padding word). Fold known zeros before reflection.
+    if (c->glsl && idx == 0 && !dyn && off >= 0 && off < 0x800 &&
+        (c->stage == STAGE_VERTEX || c->stage == STAGE_FRAGMENT)) {
+        int base = c->stage == STAGE_FRAGMENT ? 0x510 : 0x110;
+        if (off < base || off >= base + 0x100 || (off & 12) == 12) {
+            strcpy(buf, "0u");
+            return buf;
+        }
+    }
     c->info->cbuf_mask |= 1u << idx;
     if (off + 16 > (int64_t)c->info->cbuf_size[idx]) c->info->cbuf_size[idx] = (uint32_t)((off + 16 + 255) & ~255);
     if (dyn) c->info->cbuf_dynamic |= 1u << idx;
@@ -1756,7 +1766,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     } else if (OPM(0x1c00000000000000ull, 0xfe00000000000000ull)) {  // IADD32I (CC bit 52, X bit 53)
         bool wcc = bits(w, 52, 1), x = bits(w, 53, 1);
         if (wcc || x) c->uses_cc = true;
-        if (c->glsl && maxwell_no_int64) {
+        if (!wcc) {
+            // No instruction consumes the upper word. Unsigned addition produces
+            // exactly the low 32 bits for both signs and either incoming carry.
+            sp(&c->body, "    { uint sum = %s%s + 0x%08xu%s;\n",
+               bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32), x ? " + cc" : "");
+        } else if (c->glsl && maxwell_no_int64) {
             sp(&c->body, "    { uint ca, cb; uint sum = uaddCarry(%s%s, 0x%08xu, ca); sum = uaddCarry(sum, %s, cb);\n",
                 bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32), x ? "cc" : "0u");
             if (wcc) sp(&c->body, "      cc = (ca + cb) & 1u;\n");
@@ -3344,8 +3359,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
         uint32_t n = info->cbuf_size[i] / 16;
-        if (c->cbuf_need[i] > n) n = c->cbuf_need[i];
-        if ((info->cbuf_dynamic & (1u << i)) && n < 4096) n = 4096;
+        if (info->cbuf_dynamic & (1u << i)) {
+            if (n < 4096) n = 4096;
+        } else if (c->cbuf_need[i]) {
+            n = c->cbuf_need[i];  // Static indices only. Keep the CPU-side upload and fixup sizes.
+        }
         if (!n) n = 1;
         sp(&s, "layout(std140, set = %d, binding = %d) uniform CB%d { uvec4 cb%d[%u]; };\n", set, i, i, i, n);
         if (info->cbwin_mask >> i & 1u) {  // (maxwell_cb_window: shader.h)

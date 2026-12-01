@@ -167,6 +167,18 @@ static inline void run(uint64_t *p, uint64_t h) {
         rp_real.vkCmdPushConstants(cb, (VkPipelineLayout)(uintptr_t)p[2], (VkShaderStageFlags)p[3], aux, v, d);
         break;
     }
+    case RP_BEGIN_CLASSIC: {
+        _Static_assert(sizeof(VkRect2D) == 16 && sizeof(VkClearValue) == 16, "classic replay packet layout");
+        VkClearValue clears[9];
+        VkRenderPassBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = (VkRenderPass)(uintptr_t)p[2], .framebuffer = (VkFramebuffer)(uintptr_t)p[3],
+            .clearValueCount = aux, .pClearValues = aux ? clears : NULL};
+        memcpy(&begin.renderArea, p + 4, sizeof begin.renderArea);
+        if (aux) memcpy(clears, p + 6, aux * sizeof *clears);
+        rp_real.vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        break;
+    }
+    case RP_END_CLASSIC: rp_real.vkCmdEndRenderPass(cb); break;
     case RP_BEGIN_RENDERING: {
         VkRenderingInfo ri;
         VkRenderingAttachmentInfo at[10];
@@ -325,10 +337,10 @@ void vk_rp_frame(void) {
         {   // the replay thread's time by packet type
             static const char *nm[] = {"wrap", "u32", "face", "stencil op", "depth bias", "blend", "viewport", "scissor", "pipe",
                                        "sets", "ib", "vb", "draw", "draw idx", "push", "begin", "end", "barrier",
-                                       "dispatch", "copy i2b", "mem barrier", "vi"};
+                                       "dispatch", "copy i2b", "mem barrier", "vi", "begin classic", "end classic"};
             char b[1024];
             int n = 0;
-            for (int k = 1; k < 22 && n < 900; k++)
+            for (int k = 1; k < (int)(sizeof nm / sizeof nm[0]) && n < 900; k++)
                 if (st_op_n[k]) n += snprintf(b + n, sizeof b - n, " %s %.0f/%.3fms/max%.0fus", nm[k], (double)st_op_n[k] / frames,
                                               st_op_ns[k] / 1e6 / frames, st_op_max[k] / 1e3);
             LOG("[replay]   per frame:%s\n", b);

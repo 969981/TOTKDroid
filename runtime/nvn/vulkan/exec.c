@@ -140,6 +140,23 @@ static uint32_t pass_dup_null;  // (color slots left unbound: their image is bou
 static struct { uint64_t key; uint8_t written; } det_tab[DET_TAB];
 static uint64_t pass_key;      // (the open pass's, 0: none)
 static uint8_t pass_detached;  // color slots left out of the open pass
+enum { PASS_VERTEX_READ = 1, PASS_DEPTH_WRITE = 2 };
+static struct { uint64_t key; unsigned flags; } pass_usage[2048];
+// Hints may strengthen a wait or enable storage. A collision only discards a hint.
+static unsigned pass_hints;
+static bool pass_learning(void) {
+#ifdef __ANDROID__
+    return plat_is_mt6899();
+#else
+    return false;
+#endif
+}
+static void learn_pass_use(unsigned flags) {
+    if (!pass_key || !pass_learning()) return;
+    unsigned i = (unsigned)(pass_key >> 32) & 2047;
+    if (pass_usage[i].key != pass_key) { pass_usage[i].key = pass_key; pass_usage[i].flags = 0; }
+    pass_usage[i].flags |= flags;
+}
 static bool det_clear_next;    // (a clear begins the next pass: everything attached)
 static uint64_t stat_det_passes, stat_det_slots, stat_det_miss;
 static uint64_t g_cur_fs_hash;  // (below)
@@ -2547,6 +2564,7 @@ static bool dnone_recent_split(const NvnTexture *t) {
     return false;
 }
 static void dnone_note_split(const NvnTexture *t) {
+    learn_pass_use(PASS_DEPTH_WRITE);
     static unsigned next;
     dnone_split[next++ & 31] = (typeof(dnone_split[0])){t, renderer_present_count()};
 }
@@ -2954,8 +2972,7 @@ void vk_end_pass(void) { vk_end_pass_at(0); }
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
-    if (g_vk.dyn_render && rp_on) rpCmdEndRendering(vk_cmd_rp());  // (a packet for the replay thread, replay.h)
-    else vk_end_rendering(vk_cmd());
+    vk_end_rendering(rp_on ? vk_cmd_rp() : vk_cmd(), rp_on);
     in_pass = false;
     det_note(pass_key, (uint8_t)(pass_written & 0xFF));  // (what it drew into or cleared: the next such pass, begin_pass)
     pass_key = 0;
@@ -3053,6 +3070,8 @@ static void begin_pass(void) {
     det_clear_next = false;
     vk_end_pass();  // (notes what the pass that ends wrote under its own key)
     pass_key = new_key;
+    unsigned hint_slot = (unsigned)(new_key >> 32) & 2047;
+    pass_hints = new_key && pass_learning() && pass_usage[hint_slot].key == new_key ? pass_usage[hint_slot].flags : 0;
     pass_detached = new_detached;
     if (new_key) {
         stat_det_passes++;
@@ -3129,7 +3148,7 @@ static void begin_pass(void) {
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
-    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next;
+    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next && !(pass_hints & PASS_VERTEX_READ);
     pass_frag_only = frag_only;
     pass_vs_reads_next = false;
     if (no_barrier || AB("nobarrier") == 1) {
@@ -3365,9 +3384,11 @@ static void begin_pass(void) {
     }
     rec_pass((uint32_t)nlclear);
     pass_dnone = false;
-    if (has_d && !has_s && pass_open_dw == 0 && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && depth_none_on() &&
-        !dnone_recent_split(st.rt.depth)) {
-        da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // (depth the pass only reads: depth_none_on)
+    if (has_d && pass_open_dw == 0 && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        (!has_s || sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) && depth_none_on() &&
+        !(pass_hints & PASS_DEPTH_WRITE) && !dnone_recent_split(st.rt.depth)) {
+        da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+        if (has_s) sa.storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // keep both aspects read-only together
         pass_dnone = true;
         stat_dnone++;
         static uint64_t next;
@@ -3383,9 +3404,8 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
-    if (!g_vk.dyn_render || !rpCmdBeginRendering(cb, &ri))
-        vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                           (VkSampleCountFlagBits)pass_samples);
+    vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                       (VkSampleCountFlagBits)pass_samples, rp_on);
     if (g_debug_frame) {  // (LARECOMP_DEBUG_RT=<n>: the pass's color target n where it has one, else its first)
         static int rt_i = -1;
         if (rt_i < 0) rt_i = getenv("LARECOMP_DEBUG_RT") ? atoi(getenv("LARECOMP_DEBUG_RT")) & 7 : 0;
@@ -3652,7 +3672,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         noatt_dims(&nw, &nh);
         if (nw > pass_w || nh > pass_h) st.rt_dirty = true;
     }
-    if (in_pass && pass_dnone && depth) st.rt_dirty = true, stat_dnone_split++, dnone_note_split(st.rt.depth);  // (a depth clear: stored again)
+    if (in_pass && pass_dnone && (depth || (stencil && pass_stencil))) st.rt_dirty = true, stat_dnone_split++, dnone_note_split(st.rt.depth);  // (a depth clear: stored again)
     rec_clear(index);
     if (index >= 0 && index < st.rt.ncolor && (mask & 0xF) == 0xF && keep_screen_skip(st.rt.color[index])) return;  // (#76)
     if (index >= 0 && index < 8 && det_on()) {  // (a color target left out of the open pass: it ends, the next has it)
@@ -4642,6 +4662,7 @@ typedef struct {
 
 typedef struct {
     PipeKey k;
+    bool no_fragment;
     uint64_t hash;
     VkPipeline pipe;
     _Atomic int state;   // 0 building, 1 ready, 2 failed
@@ -4976,7 +4997,8 @@ static void build_pipeline(void *arg) {
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = k->ncolor,
                                         .pColorAttachmentFormats = k->color, .depthAttachmentFormat = k->depth,
                                         .stencilAttachmentFormat = k->stencil};
-    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = fs_elide(k) ? 1u : 2u,
+    pp->no_fragment = fs_elide(k);
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = pp->no_fragment ? 1u : 2u,
                                        .pStages = stages, .pVertexInputState = g_vk.dyn_vi ? NULL : &vi, .pInputAssemblyState = &ia,
                                        .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
                                        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
@@ -5535,6 +5557,25 @@ static uint32_t draw_writes(const Prog *pr) {
         if (st.rt.color[i] && ((pr->fs_out_mask >> (i * 4)) & 0xF) && ((st.channel_mask >> (i * 4)) & 0xF)) w |= 1u << i;
     if (st.rt.depth && ((st.ds[0] && st.ds[1]) || stencil_writes())) w |= 1u << 8;
     return w;
+}
+
+// Uploads end with a full barrier before graphics starts. Only GPU-written images
+// and memory can require another vertex-stage wait between two graphics passes.
+static bool vertex_pass_dependency(const Prog *pr) {
+    if (pr->vi->uses_gmem) return true;
+    if (!pr->vi->ntex) return false;
+    if (!pass_learning()) return true;
+    for (int i = 0; i < pr->vi->ntex; i++) {
+        ShaderTexture *slot = &pr->vi->tex[i];
+        NvnTexture *t = shader_texture_object(0, slot);
+        if (!t) continue;
+        const TexBackend *b = t->backend;
+        if (slot->is_image || !b || !b->uploaded || b->gpu_owned || t == st.rt.depth) return true;
+        for (int c = 0; c < st.rt.ncolor; c++) if (t == st.rt.color[c]) return true;
+        for (int a = 0; a < naliases; a++) if (aliases[a].dst == t) return true;
+        for (int a = 0; a < nstale; a++) if (stale[a].dst == t) return true;
+    }
+    return false;
 }
 
 static void resolve_feedback(Prog *pr, uint32_t draw_written) {
@@ -9195,6 +9236,24 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             extern uint64_t vk_frame_counter(void);
             static int nomemo = -1;
             if (nomemo < 0) nomemo = getenv("LARECOMP_VK_NO_TEX_MEMO") != NULL;
+#ifdef __ANDROID__
+            uint64_t frame = vk_frame_counter();
+            if (!nomemo && e->sampled_view && e->sampled_type == st_->type && e->sampled_generation == vk_view_gen) {
+                if (e->sampled_frame != frame) {
+                    // Recheck guest uploads and allocation scale on first use each frame.
+                    // An image recreation or alias change invalidates the cached view.
+                    vk_tex(naliases || nstale ? alias_read(e->tex) : e->tex, false);
+                }
+                if (e->sampled_generation == vk_view_gen) view = (VkImageView)e->sampled_view;
+            }
+            if (!view) {
+                view = vk_view(naliases || nstale ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
+                e->sampled_view = (uintptr_t)view;
+                e->sampled_type = (uint8_t)st_->type;
+                e->sampled_generation = vk_view_gen;
+            }
+            e->sampled_frame = frame;
+#else
             static struct { NvnTexture *tex; uint64_t vh, frame; uint32_t gen; uint8_t type, has_view; VkImageView view; } memo[1024];
             uint64_t vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0, frame = vk_frame_counter();
             uint32_t ms = (uint32_t)((((uintptr_t)e->tex >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 1023);
@@ -9206,6 +9265,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].view = view;
             }
+#endif
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
             if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
@@ -10299,13 +10359,17 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     {   // (depth the pass only reads: depth_none_on) a draw writing depth into a pass that won't store it ends it first
-        bool writes_depth = st.ds[0] && st.ds[1];
+        bool writes_depth = (st.ds[0] && st.ds[1]) ||
+                            (st.rt.depth && renderer_format_has_stencil(st.rt.depth->format) && stencil_writes());
         if (in_pass && pass_dnone && writes_depth) st.rt_dirty = true, stat_dnone_split++, dnone_note_split(st.rt.depth);
         pass_open_dw = writes_depth;
         // (pass barriers held to fragment work: a vertex stage reading textures or memory another pass or dispatch may
         // have just written begins its pass behind a full barrier - ending one held to fragment work)
-        if (frag_barrier_on() && (pr->vi->ntex > 0 || pr->vi->uses_gmem)) {
-            if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
+        if (frag_barrier_on() && vertex_pass_dependency(pr)) {
+            if (in_pass && pass_frag_only && !st.rt_dirty) {
+                learn_pass_use(PASS_VERTEX_READ);
+                st.rt_dirty = true; stat_frag_restarts++;
+            }
             pass_vs_reads_next = true;
         }
         begin_pass();
@@ -10598,10 +10662,10 @@ static void draw_(CmdRec *r, bool indexed) {
     PROF_T0();
 #ifdef __ANDROID__
     uint64_t prof_tg_ = prof ? SDL_GetTicksNS() : 0;
-    if (gcopy_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))  // (the table both stages' sets use)
+    if (gcopy_mode && (pr->vi->uses_gmem_map || (!pp->no_fragment && pr->fi->uses_gmem_map)))  // (the table both stages' sets use)
         gcopy_prepare((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u),
                       pr->vi->uses_gmem_store || pr->fi->uses_gmem_store);
-    else if (gwin_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
+    else if (gwin_mode && (pr->vi->uses_gmem_map || (!pp->no_fragment && pr->fi->uses_gmem_map)))
         gwin_prepare((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));
     if (prof) prof_gcopy += SDL_GetTicksNS() - prof_tg_;
 #endif
@@ -10611,7 +10675,8 @@ static void draw_(CmdRec *r, bool indexed) {
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
-    for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+    int sampled = !pp->no_fragment || st.rt.ncolor ? pr->fi->ntex : 0;  // color-pass viewport logic also uses the scales
+    for (int i = 0; i < sampled && i < 64; i++) {
         float sc[2]; uint32_t wh[2];
         texture_info(1, pr->fi, i, &fii[i], sc, wh);
         tex_sc[1][i][0] = sc[0]; tex_sc[1][i][1] = sc[1]; tex_wh[1][i][0] = wh[0]; tex_wh[1][i][1] = wh[1];
@@ -10687,7 +10752,7 @@ static void draw_(CmdRec *r, bool indexed) {
     apply_scissor();
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
-    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf);
+    VkDescriptorSet fset = pp->no_fragment ? VK_NULL_HANDLE : stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf);
     up_fix.sx = 0;
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
@@ -10697,7 +10762,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // offsets. Materials frequently keep the fragment set while an object's transform changes.
     bool known = ss_on && (ss.known & SS_SETS) && ss.layout == pr->layout && ss.vertex_dyn == ndv && ss.ndyn == nd;
     bool same_v = known && ss.sets[0] == vset && !memcmp(ss.dyn, dyn, ndv * sizeof *dyn);
-    bool same_f = known && ss.sets[1] == fset && !memcmp(ss.dyn + ndv, dyn + ndv, ndf * sizeof *dyn);
+    bool same_f = pp->no_fragment || (known && ss.sets[1] == fset && !memcmp(ss.dyn + ndv, dyn + ndv, ndf * sizeof *dyn));
     if (!same_v || !same_f) {
         uint32_t first = same_v ? 1 : 0, count = !same_v && !same_f ? 2 : 1;
         uint32_t start = same_v ? ndv : 0, end = same_f ? ndv : nd;
@@ -11696,7 +11761,7 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, false);
     VkDescriptorSet ds = vk_alloc_set(post_set_layout);
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
@@ -11716,7 +11781,7 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     ss_forget();  // (static-VI pipeline and another layout: draws bind their state again; from BOTWRecomp 8146cfa)
     vkCmdDraw(cb, 3, 1, 0, 0);
-    vk_end_rendering(cb);
+    vk_end_rendering(cb, false);
 }
 
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
@@ -11968,7 +12033,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     const VkFormat rgba8 = VK_FORMAT_R8G8B8A8_UNORM;
-    vk_begin_rendering(cb, &ri, &rgba8, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    vk_begin_rendering(cb, &ri, &rgba8, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, false);
     VkPipeline p = present_pipeline_a(VK_FORMAT_R8G8B8A8_UNORM, strstr(path, "pass_") != NULL);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(b), VK_IMAGE_LAYOUT_GENERAL};
@@ -11985,7 +12050,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
     ss_forget();  // (static-VI pipeline and another layout: draws bind their state again; from BOTWRecomp 8146cfa)
     vkCmdDraw(cb, 3, 1, 0, 0);
-    vk_end_rendering(cb);
+    vk_end_rendering(cb, false);
     vk_full_barrier(cb);
     VkSpan out = vk_readback((uint64_t)w * h * 4);
     VkBufferImageCopy c = {.bufferOffset = out.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};

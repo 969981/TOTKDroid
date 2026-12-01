@@ -77,8 +77,14 @@ static uint64_t shadow_at(uint64_t guest) {
 }
 
 // The chunk records go to: cb->gmem (guest address; 0: host memory at cb->mem), cb->size and cb->used in game bytes.
-static uint64_t write_at(const NvnCmdBuf *cb) {
-    return cb->gmem ? shadow_at(cb->gmem + cb->used) : cb->mem + cb->used * SHADOW_K;
+static uint64_t write_at(NvnCmdBuf *cb) {
+    if (!cb->gmem) return cb->mem + cb->used * SHADOW_K;
+    uint64_t addr = cb->gmem + cb->used, page = addr & ~(SHADOW_PAGE - 1);
+    if (!cb->shadow_base || page != cb->shadow_page) {
+        cb->shadow_base = shadow_at(page);
+        cb->shadow_page = page;
+    }
+    return cb->shadow_base + (addr - page) * SHADOW_K;
 }
 
 // The list being recorded goes on at `to` (a jump to it).

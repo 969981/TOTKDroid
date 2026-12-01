@@ -60,6 +60,13 @@ typedef struct {
     NvnTexture *tex;
     NvnTextureView view;
     bool has_view;
+#ifdef __ANDROID__
+    // Render-side memo. A queued registration replaces the entire slot, including these fields.
+    uintptr_t sampled_view;
+    uint64_t sampled_frame;
+    uint32_t sampled_generation;
+    uint8_t sampled_type;
+#endif
 } NvnTexEntry;
 
 typedef struct NvnDescPool {
@@ -102,6 +109,7 @@ typedef struct NvnSync {
 
 // ---- command recording (stored in guest command memory)
 typedef struct {
+    uint64_t shadow_page, shadow_base;  // host mapping of the current 64 KiB guest command page
     uint64_t gmem;   // where records go (runtime/nvn/cmdbuf.c): the guest address of the current chunk, 0: host memory
     uint64_t mem;    // (host memory: its address)
     uint64_t size;   // chunk size (game bytes)
