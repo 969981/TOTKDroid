@@ -110,12 +110,6 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // GPU; 720 lines: 13.2 -> 14.7 fps in the world (2026-11-14)
         extern bool vk_low_ram(void);
         double auto_lines = vk_low_ram() ? 720 : 1080;
-#ifdef __ANDROID__
-        // The MT6899 can present the animated title at 1080 lines. Give the more expensive
-        // field passes a 720-line output budget when both resolution controls are automatic.
-        if (out_auto && g_game_version == GAME_V_143 && g_settings.res_mode == RES_DYNAMIC &&
-            plat_is_mt6899() && !totk_title_stage()) auto_lines = 720;
-#endif
         double out_lines = env_lines > 0 ? env_lines : out_auto ? auto_lines : g_settings.out_lines;
         if (out_lines > 0 && sy * 1080.0 > out_lines) { double k = out_lines / (sy * 1080.0); sx *= k; sy *= k; }
     }
@@ -139,9 +133,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         hs = h * 1080.0 / SCENE_LINES;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
-        // The dynamic controller's 100% is the final image. A taller physical screen
-        // otherwise raises its minimum even when Auto already caps the output.
-        double base = out_auto && mode != RES_DYNAMIC ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
+        double base = out_auto ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
         else if (mode == RES_Q75) share = 0.75;
         else if (mode == RES_Q25) share = 0.25;

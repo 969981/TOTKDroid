@@ -722,8 +722,6 @@
  "Für Geräte mit 4 GB RAM oder weniger, auf denen Android das Spiel schließt, wenn der Speicher ausgeht: kleinere GPU-Puffer, komprimierte Texturen in halber Größe und der Zeichen-Thread auf einem schnellen Kern. Braucht weniger Speicher und ist auf solchen Geräten schneller; Texturen können etwas weicher aussehen. Automatisch: auf diesem Gerät an. Gilt nach dem Neustart von TOTKDroid."},
 {"For devices with 4 GB of RAM or less, where Android closes the game when memory runs out: smaller GPU buffers, compressed textures at half size, and the drawing thread on a fast core. Uses less memory and is faster on such devices; textures can look a little softer. Automatic: off for this device (more than 4 GB). Applies when TOTKDroid restarts.",
  "Für Geräte mit 4 GB RAM oder weniger, auf denen Android das Spiel schließt, wenn der Speicher ausgeht: kleinere GPU-Puffer, komprimierte Texturen in halber Größe und der Zeichen-Thread auf einem schnellen Kern. Braucht weniger Speicher und ist auf solchen Geräten schneller; Texturen können etwas weicher aussehen. Automatisch: auf diesem Gerät aus (mehr als 4 GB). Gilt nach dem Neustart von TOTKDroid."},
-{"With Dynamic resolution, Auto uses up to 1080p on the title screen and 720p during gameplay.",
- "Bei dynamischer Auflösung verwendet die Automatik auf dem Titelbildschirm bis zu 1080p und im Spiel bis zu 720p."},
 {"Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the last passes at more lines cost it frames.",
  "Automatisch: höchstens 720p, wenn RAM sparen an ist - auf diesen Geräten ist die GPU die Grenze, und die letzten Durchgänge mit mehr Zeilen kosten sie Bilder."},
 {"Import Lossless.dll",

@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __ANDROID__
-#include "../../settings.h"
 #include <sys/mman.h>
 #ifndef MADV_COLD  // (older NDK headers: Linux 5.4's advice values)
 #define MADV_COLD 20
@@ -629,16 +628,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
         // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
         static int half = -1;
-#ifdef __ANDROID__
-        static bool mobile_bc;
-#endif
         if (half < 0) {
             extern bool vk_low_ram(void);
             const char *e = getenv("LARECOMP_HALF_TEXTURES");
             half = e ? atoi(e) != 0 : vk_low_ram();
-#ifdef __ANDROID__
-            mobile_bc = !e && plat_is_mt6899();
-#endif
             if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
         }
         b->skip = 0;
@@ -646,15 +639,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
         // Link missing (Galaxy Tab A9+, 2026-11-13).
         bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-        bool smaller = half;
-#ifdef __ANDROID__
-        // BC needs software conversion on this Mali. The top mip of a large world material
-        // dominated uploads on camera turns at 720p. Text, render targets and native ASTC keep their levels.
-        smaller |= mobile_bc && b->bc_vf != VK_FORMAT_UNDEFINED && tw >= 512 && th >= 512 &&
-                   g_settings.low_ram < 0 && g_settings.out_lines == OUT_AUTO && g_settings.res_mode == RES_DYNAMIC &&
-                   g_game_version == GAME_V_143 && !totk_title_stage();
-#endif
-        if (smaller && compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
+        if (half && compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
             samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128) {
             tw >>= 1, th >>= 1, levels--, b->skip = 1;
         }
