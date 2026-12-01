@@ -80,6 +80,13 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            // Side-by-side installation for the opt-in HUD separation experiment.
+            if (providers.gradleProperty("totkHudTest").getOrElse("false") == "true") {
+                applicationIdSuffix = ".hudtest"
+                versionNameSuffix = "-hudtest"
+            }
+        }
         getByName("release") {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")

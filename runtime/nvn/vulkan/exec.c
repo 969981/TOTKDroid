@@ -41,12 +41,16 @@
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
+#include "hud_layer_policy.h"
 
 // LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
 static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
 int vk_ab(const char *what);
 #define AB(what) (ab_n == 0 ? -1 : vk_ab(what))
 static uint64_t hash_words(uint64_t h, const void *p, size_t n);
+static void hud_invalidate_target(NvnTexture *target);
+static void hud_capture_reset(void);
+static bool hud_capture_tracking(void);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
@@ -3646,6 +3650,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
 
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+    if (index >= 0 && index < st.rt.ncolor && mask) hud_invalidate_target(st.rt.color[index]);
     if (in_pass && pass_noatt) {
         uint32_t nw, nh;
         noatt_dims(&nw, &nh);
@@ -8798,6 +8803,7 @@ static int compute_reset(void);  // (below compute_program)
 // still state 0 after that (nothing, short of a bug) stays allocated out of the index, as before: the rule below is
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
+    hud_capture_reset();
     jobs_drain();
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
@@ -9334,6 +9340,9 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         if (cp && wait_cs) wait_built_job(&cp->p.state, NULL, cp, cp->code_addr);
     }
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
+    if (hud_capture_tracking())
+        for (int i = 0; i < cp->si->ntex; i++)
+            if (cp->si->tex[i].is_image) hud_invalidate_target(shader_texture_object(5, &cp->si->tex[i]));
     {   extern uint64_t nvn_watch_texaddr(void);  // (and the images it stores to)
         uint64_t wa = nvn_watch_texaddr();
         for (int i = 0; wa && i < cp->si->ntex; i++) {
@@ -9488,6 +9497,9 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 }
 
 static void draw_(CmdRec *r, bool indexed);
+static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
+                           bool indexed, uint32_t count, uint32_t inst, uint32_t first,
+                           int32_t base_vertex, uint32_t base_inst);
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
 static void skip_note(const char *what) {
@@ -10606,8 +10618,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
-    if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
+    hud_after_draw(pr, pp, &cur_vi, fii, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
+    if (g_debug_frame) pick_after_draw();
     stat_draws++;
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {
@@ -10926,6 +10939,7 @@ static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, const FormatIn
 }
 
 static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     snap_reason = "buf2tex"; snapshots_invalidate(NULL);
     NvnTexture *t = (NvnTexture *)(uintptr_t)dst->tex;
     {   extern uint64_t nvn_watch_texaddr(void);
@@ -11046,6 +11060,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
 }
 
 static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t flags) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     {   extern uint64_t nvn_watch_texaddr(void);
         NvnTexture *ws = (NvnTexture *)(uintptr_t)src->tex, *wd = (NvnTexture *)(uintptr_t)dst->tex;
         uint64_t wa = nvn_watch_texaddr();
@@ -11275,7 +11290,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 7 };
+enum { POST_IMAGES = 12 };
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -11294,7 +11309,8 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .flags = plain ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                                 .format = f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         (i >= 7 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0)};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
@@ -11368,6 +11384,8 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
 }
+
+#include "hud_layers.inc"
 
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
 // size in the window (its crop is drawn into the viewport).

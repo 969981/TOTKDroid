@@ -8,6 +8,8 @@
 // (LSFG/, Download/, Documents/Emulation/bios, Switch2/, the storage's root, the app's data folder), or named by
 // LARECOMP_LSFG_DLL. Without TOTK_LSFG (a build without the GPL folder) the setting reports "not in this build".
 // LARECOMP_LSFG=0/1, LARECOMP_LSFG_MULT=2..4, LARECOMP_LSFG_FLOW=0 (auto) / 25..100: over the settings (tests).
+// LARECOMP_LSFG_HUD=1: hud_layers.inc prepares clean-scene generations at the final game copy, while its transient
+// bindings are live; the present consumes these textures after their original NVN list has been submitted.
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -38,6 +40,7 @@ static int env_int(const char *name, int def) {
     return e && *e ? atoi(e) : def;
 }
 static bool fg_on(void) { return env_int("LARECOMP_LSFG", g_settings.lsfg ? 1 : 0) != 0; }
+uint64_t renderer_present_count(void);
 
 #ifndef TOTK_LSFG
 int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
@@ -47,6 +50,7 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
     return 0;
 }
 bool vk_fg_built(void) { return false; }
+void vk_fg_prepare(TexBackend *b) { (void)b; }
 #else
 bool vk_fg_built(void) { return true; }
 
@@ -61,8 +65,17 @@ static struct {
     lsfg_pacer pacer;
     uint64_t count, last_ns;
     uint32_t warm_streak;
+    bool hud_input;
     double interval;  // the game's frame interval, smoothed (s)
 } F;
+static struct {
+    bool valid;
+    uint64_t frame;
+    VkImage image;
+    int count;
+    double hold;
+    TexBackend *gen[LSFG_MAX_GENERATIONS];
+} prepared;
 
 static void unavailable(const char *why) {
     F.state = -1;
@@ -185,6 +198,7 @@ static void teardown(void) {
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) out_free(i);
     lsfg_pacer_reset(&F.pacer);
     F.count = 0, F.warm_streak = 0;
+    prepared.valid = false;
 }
 
 // An output as a texture the present draws as it draws the game's (vk_present_draw: upscaling and all)
@@ -192,6 +206,7 @@ static bool out_new(VkExtent2D e, int i) {
     TexBackend *t = &F.out[i];
     memset(t, 0, sizeof *t);
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                            .flags = env_int("LARECOMP_LSFG_HUD", 0) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                             .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {e.width, e.height, 1}, .mipLevels = 1,
                             .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -235,8 +250,8 @@ static double refresh_s(void) {
 
 // The game's image b about to be shown: the generated frames before it (gen, at most 3; their count returned) and how
 // long each image of this game frame should stay (*hold, s). The work is recorded into the frame's command buffer.
-// Render thread (vk_present_now).
-int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
+// Render thread: either the present, or the opt-in HUD split's final-copy hook.
+static int fg_compute_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
     *hold = 0;
     if (!fg_on()) {
         if (F.chain) { teardown(); LOG("[lsfg] off\n"); }
@@ -244,6 +259,16 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
         return 0;
     }
     if (!load()) return 0;
+    TexBackend *scene = vk_hud_scene(b);
+    bool hud_input = scene != NULL;
+    if (hud_input != F.hud_input) {
+        // Clean scenes and fully composited frames cannot share optical-flow history.
+        lsfg_pacer_reset(&F.pacer);
+        F.count = 0;
+        F.warm_streak = 0;
+        F.hud_input = hud_input;
+    }
+    if (scene) b = scene;
     uint64_t now = SDL_GetTicksNS();
     if (F.last_ns) {  // (the game's frame interval: what the generated frames share out)
         double dt = (now - F.last_ns) / 1e9;
@@ -291,6 +316,18 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
                    VK_FILTER_NEAREST);
     if (warm) lsfg_chain_shared(F.chain, cb, count);
     for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
+    if (hud_input) {
+        for (size_t g = 0; g < ng; g++) {
+            if (!vk_hud_compose(&F.out[g])) {
+                // Never present the encoded scene when capture lifetime validation fails.
+                ng = 0;
+                lsfg_pacer_reset(&F.pacer);
+                F.count = 0;
+                F.warm_streak = 0;
+                break;
+            }
+        }
+    }
     vk_full_barrier(cb);  // (the outputs, for the window's draws after this)
     for (size_t g = 0; g < ng; g++) gen[g] = &F.out[g];
     if (ng) *hold = period / (double)(ng + 1);
@@ -300,6 +337,28 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
                                                          : "on, waiting for a steady frame rate");
     status(s);
     return (int)ng;
+}
+
+// HUD preparation happens before exec_list submits the final copy, so its GPU
+// buffers/descriptor sets are still valid. Presentation only consumes textures.
+void vk_fg_prepare(TexBackend *b) {
+    if (!fg_on() || !b) return;
+    prepared.count = fg_compute_frame(b, &prepared.hold, prepared.gen);
+    prepared.frame = renderer_present_count();
+    prepared.image = b->image;
+    prepared.valid = true;
+}
+
+int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
+    if (prepared.valid && fg_on() && b && prepared.frame == renderer_present_count() &&
+        prepared.image == b->image && vk_hud_present_ready(b)) {
+        prepared.valid = false;
+        *hold = prepared.hold;
+        for (int i = 0; i < prepared.count; i++) gen[i] = prepared.gen[i];
+        return prepared.count;
+    }
+    prepared.valid = false;
+    return fg_compute_frame(b, hold, gen);
 }
 #endif
 #endif
