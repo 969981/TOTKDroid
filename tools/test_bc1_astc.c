@@ -28,6 +28,9 @@ int main(int argc, char **argv) {
     const char *kind[3] = {"4 colours", "3 colours", "3 colours + transparent"};
     int worst[2][3] = {{0}}, alpha_bad[2][3] = {{0}}, illegal = 0;
     long count[3] = {0};
+    // Lock the actual ASTC encoding as well as the decoded colour tolerance. The
+    // reference is the first 65,536 blocks encoded by the scalar weight packer.
+    uint64_t checksum = 14695981039346656037ull;
     for (long i = 0; i < n; i++) {
         uint8_t bc[8], astc[16], ref[64], out[64];
         uint64_t r = rnd();
@@ -44,6 +47,8 @@ int main(int argc, char **argv) {
         count[k]++;
         bcdec_bc1(bc, ref, 16);
         bc1_to_astc(bc, astc, 1);
+        if (i < 65536)
+            for (size_t j = 0; j < sizeof astc; j++) checksum = (checksum ^ astc[j]) * 1099511628211ull;
         for (int s = 0; s < 2; s++) {
             if (!astc_decode_block(astc, 4, 4, s, out)) {
                 if (illegal++ < 5) printf("illegal block (kind %d): bc1 %016llx\n", k, (unsigned long long)r);
@@ -60,6 +65,10 @@ int main(int argc, char **argv) {
         }
     }
     int fail = illegal > 0;
+    if (n >= 65536 && checksum != 0x3f8ccf6256576c01ull) {
+        printf("ASTC bytes changed (checksum %016llx)\n", (unsigned long long)checksum);
+        fail = 1;
+    }
     for (int k = 0; k < 3; k++)
         for (int s = 0; s < 2; s++) {
             printf("%-24s %s: %ld blocks, largest colour difference %d, alpha wrong on %d texels\n", kind[k],
