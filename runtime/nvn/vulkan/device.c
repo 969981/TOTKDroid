@@ -2442,6 +2442,19 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
 // game's first access to it (exec.c vk_heap_file_asked)
 bool vk_driver_is_radv(void) {

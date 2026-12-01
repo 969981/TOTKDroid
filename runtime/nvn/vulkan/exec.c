@@ -3941,6 +3941,20 @@ static uint32_t loop_guard(void) {
     maxwell_loop_guard = (unsigned)guard;
     return (uint32_t)guard;
 }
+// (maxwell_cb1_opaque, shader.h) Arm's proprietary drivers r42-r47, whose compiler gets `(x << 2) >> 4` wrong (erratum
+// 3787671): 17 of 1222 TOTK shaders have that pair, each in an indexed read of cbuf 1 (the jump tables').
+// LARECOMP_CB1_OPAQUE=0 / 1: off / on any GPU
+static bool cb1_opaque(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int vk_driver_arm_major(void);
+        const char *e = getenv("LARECOMP_CB1_OPAQUE");
+        int r = vk_driver_arm_major();
+        on = e ? atoi(e) != 0 : r >= 42 && r <= 47;
+        if (on) LOG("[vk] shaders: constant tables' offsets hidden from the compiler (driver r%d)\n", r);
+    }
+    return on > 0;
+}
 static void trans_cfg_get(MwTransCfg *c) {
     memset(c, 0, sizeof *c);
     uint32_t f = 0, e = 0;
@@ -3962,6 +3976,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (!getenv("LARECOMP_BITWISE_HALF")) f |= MW_TF_NATIVE_HALF;
     if (!getenv("LARECOMP_SAFE_MATH")) f |= MW_TF_FAST_MINMAX;
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
+    if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4003,6 +4018,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_native_half = (c->flags & MW_TF_NATIVE_HALF) != 0;
     maxwell_fast_minmax = (c->flags & MW_TF_FAST_MINMAX) != 0;
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
+    maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
 }
 #endif
 
@@ -9199,6 +9215,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
+    maxwell_cb1_opaque = cb1_opaque();
     loop_guard();
 #endif
     ShaderKey k = {0};
