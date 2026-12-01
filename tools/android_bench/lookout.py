@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from measure import PACKAGE, collect, prepare_dex, temperatures
+from measure import PACKAGE, collect, prepare_dex, prepare_result_dir, temperatures
 
 ACTIVITY = "com.totkrecompandroid.TOTKRecompAndroidActivity"
 REFERENCES = {
@@ -151,7 +151,7 @@ def main():
         if not matches(scene, refs[scene], crop(path, REFERENCES[scene][1])):
             raise CameraMismatch("Starting camera does not match the " + scene + " reference")
 
-    args.output.mkdir(parents=True, exist_ok=False)
+    prepare_result_dir(args.output, require_new=True)
     token = uuid.uuid4().hex
     folder = "lookout-bench-" + token
     remote_dex = "/data/local/tmp/lookout-" + token + ".jar"

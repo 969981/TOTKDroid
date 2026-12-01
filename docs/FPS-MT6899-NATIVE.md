@@ -1,6 +1,6 @@
 # MT6899 frame timing at the original image settings
 
-The device measurements on this page were recorded on the MT6899 optimization series based on upstream `154c3d9`.
+The device measurements on this page were recorded on the MT6899 optimization series based on upstream `154c3d9`. After rebasing onto `2b77f91`, verification included the Android arm64 release library, a byte comparison of 4,194,304 BC1 blocks against the upstream reference encoder, and the shader, descriptor and write-back regressions.
 
 The physical test device is an iQOO Z10 Turbo (MT6899, Mali-G720 MC7) running Tears of the Kingdom 1.4.3 in the Android monitor build. The display is 2800 × 1260. Automatic output on this model is 2400 × 1080. The original dynamic internal resolution remains active. The renderer logged a 1400 × 627 scene upscaled with SGSR 1. The game controls its shadow resolution, cascade count, point lights and far plane. Its FXAA and the full texture mip chains are enabled. Frame generation is off.
 
@@ -23,7 +23,9 @@ The first series displayed 933 frames in 30.005 seconds (31.095 FPS). The repeat
 
 The Vulkan recorder can queue classic render-pass commands. The renderer reuses sampled texture views and learns which passes need a vertex-stage wait or writable depth/stencil storage. Sample-only images uploaded before graphics can use a narrower wait. Render targets with one legal view format can use an immutable image format. Shader translation folds statically known zero driver constants, sizes constant-indexed uniform declarations to their actual reads and uses a 32-bit add when the guest reads only the low word. The runtime keeps the game's floating-point precision and render settings.
 
-Run the hot square series with the frame-rate setting at 60, the original image settings and the Chinese manual-save reference images. The reference directory also contains `system.png`, `reload-menu.png` and `reload-confirm.png` for in-game reloads.
+Set the frame-rate limit to 60 and keep the original image settings. Capture your own reference PNGs in `android/out/lookout-references/`. Use `title-final.png` for the title, `lookout-slot.png` for the selected manual slot, `lookout-loaded.png` for the tower entrance and `square-ready.png` for the outward-facing starting camera. For hot runs, add `system.png`, `reload-menu.png` and `reload-confirm.png` from the Chinese system tab, manual slot selection and load confirmation. The runner checks the slot thumbnail and timestamp against these images.
+
+The runner places a Git ignore file in each new results directory so that screenshots, logs and per-frame records stay local. For standalone measurements in an existing directory, use `android/out/`.
 
 ```sh
 python3 tools/android_bench/lookout.py android/out/my-warm-square \

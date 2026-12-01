@@ -15,6 +15,17 @@ from pathlib import Path
 PACKAGE = "com.totkrecompandroid.monitor"
 
 
+def prepare_result_dir(directory, *, require_new=False):
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError:
+        if require_new or not directory.is_dir():
+            raise
+    else:
+        # A new result directory can contain a player's save thumbnail and device logs.
+        (directory / ".gitignore").write_text("*\n", encoding="ascii")
+
+
 def prepare_dex(sdk, dest):
     def version(path):
         return tuple(int(s) for s in re.findall(r"\d+", path.name))
@@ -41,7 +52,6 @@ def temperatures(shell):
     if status:
         readings["thermal_status"] = int(status.group(1))
     return readings
-
 
 
 def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
@@ -100,7 +110,7 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
         previous = set(batch)
         stamps.update(batch)
 
-    prefix.parent.mkdir(parents=True, exist_ok=True)
+    prepare_result_dir(prefix.parent)
     if deadline is not None:
         time.sleep(max(0, deadline - time.monotonic() - 1.5))
     initial_temperatures = temperatures(shell)
@@ -193,7 +203,7 @@ def main():
     if args.still:
         collect(adb, args.package, None, args.prefix, args.still)
         return
-    args.prefix.parent.mkdir(parents=True, exist_ok=True)
+    prepare_result_dir(args.prefix.parent)
     with tempfile.TemporaryDirectory(dir=args.prefix.parent) as tmp:
         jar = Path(tmp) / "lookout.jar"
         prepare_dex(args.sdk, jar)

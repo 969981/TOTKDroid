@@ -80,6 +80,8 @@ load, `queue ~%` estimates the fraction of the sampling interval occupied by thi
 On phones that hide the SoC sensor from apps, open the game and run `adb shell -T sh -s < android/monitor_soc.sh`
 to sample the system thermal service. The sampler runs on the phone until the game process exits. Stale readings expire.
 
+For the iQOO Z10 Turbo, see the measured frame times and instructions for repeating the warm Lookout Landing route. [MT6899 results](docs/FPS-MT6899-NATIVE.md)
+
 ## Support the project
 
 TOTKDroid is a free, independent project. If you enjoy it and would like to support its development, you can sponsor
