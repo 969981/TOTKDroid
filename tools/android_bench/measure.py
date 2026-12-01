@@ -61,16 +61,8 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
     for line in shell("dumpsys SurfaceFlinger --list").splitlines():
         if "SurfaceView[" + pkg + "/" in line and "(BLAST)" in line:
             matches.append(line.partition("{")[-1].split(" parentId=")[0].rstrip("}"))
-    if len(matches) != 1:
-        raise RuntimeError("Expected one foreground game buffer layer: " + str(matches))
-    layer = matches[0]
-    command = "dumpsys SurfaceFlinger --latency " + shlex.quote(layer)
-    stamps = {}
-    previous = set()
-
-    def sample():
-        nonlocal previous
-        lines = shell(command).splitlines()
+    def history(name):
+        lines = shell("dumpsys SurfaceFlinger --latency " + shlex.quote(name)).splitlines()
         batch = {}
         for line in lines[1:]:
             if not line.strip():
@@ -78,6 +70,29 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
             desired, actual, ready = map(int, line.split())
             if 0 < actual < 2**63 - 1 and desired > 0 and ready > 0:
                 batch[actual] = (desired, ready)
+        return batch
+
+    if len(matches) > 1:
+        # A replaced activity may leave its old BLAST layer in the list. Only the
+        # current game surface continues to acquire actual presentation timestamps.
+        latest = {name: max(history(name), default=0) for name in matches}
+        for _ in range(4):
+            time.sleep(.25)
+            current = {name: max(history(name), default=0) for name in matches}
+            advancing = [name for name in matches if current[name] > latest[name]]
+            if len(advancing) == 1:
+                matches = advancing
+                break
+            latest = current
+    if len(matches) != 1:
+        raise RuntimeError("Expected one presenting game buffer layer: " + str(matches))
+    layer = matches[0]
+    stamps = {}
+    previous = set()
+
+    def sample():
+        nonlocal previous
+        batch = history(layer)
         if not batch:
             return
         if previous and not previous.intersection(batch):
