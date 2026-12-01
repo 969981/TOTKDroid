@@ -131,7 +131,8 @@ def main():
                               "cmd input keyboard keyevent --duration 140 KEYCODE_1")
                     result = collect(adb, PACKAGE, remote_dex, prefix, deadline=visible + 30, check_start=check_start)
                 tags = ("[vk-cap] gpu ", "[post] scene ", "[totk] rendering:", "[totk] stage placement:",
-                        "[vk] t=", "[vk] async:", "[vk] barriers", "[android] render thread on")
+                        "[vk] t=", "[vk] async:", "[vk] title FIFO", "[replay]", "[android] replay thread on",
+                        "[android] render thread on")
                 lines = shell("cat " + shlex.quote(log)).splitlines()
                 prefix.with_suffix(".log").write_text("\n".join(line for line in lines if line.startswith(tags)) + "\n")
                 result["thermal_before_launch"] = before_launch

@@ -2157,6 +2157,15 @@ NVN(nvnQueuePresentTexture) {
         {   extern int g_present_vsyncs;  // (output_scale.c: dynamic resolution's frame time target)
             g_present_vsyncs = n;
         }
+#ifdef __ANDROID__
+        extern bool vk_title_fifo_paced(void);
+        if (on && n == 1 && totk_title_stage() && vk_title_fifo_paced()) {
+            // A presenting 60 Hz FIFO already supplies one tick per displayed buffer.
+            // A second independent software tick occasionally misses the next scanout.
+            g_present_vsync_wait_ns = 0;
+            last_vs = __atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED);
+        } else
+#endif
         if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;
             // after a long frame the grid starts again. framepace.c sets the game's clock from when it went out.

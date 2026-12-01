@@ -22,6 +22,36 @@
 VkG g_vk;
 static SDL_Window *window;
 static atomic_bool ui_ready;
+#ifdef __ANDROID__
+static bool title_display_timing, window_fifo;
+static uint64_t title_refresh_checked;
+static bool title_refresh_60;
+static _Atomic uint64_t title_fifo_last_present;
+
+bool vk_title_fifo_paced(void) {
+    uint64_t last = atomic_load_explicit(&title_fifo_last_present, memory_order_acquire);
+    return last && plat_now_ns() - last < 50000000ull;
+}
+
+static void title_note_present(VkResult result) {
+    if ((result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) || !window_fifo || !title_display_timing || !totk_title_stage()) {
+        atomic_store_explicit(&title_fifo_last_present, 0, memory_order_release);
+        return;
+    }
+    uint64_t now = plat_now_ns();
+    if (!title_refresh_checked || now - title_refresh_checked >= 250000000ull) {
+        VkRefreshCycleDurationGOOGLE refresh = {0};
+        bool known = vkGetRefreshCycleDurationGOOGLE &&
+                     vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &refresh) == VK_SUCCESS;
+        bool at_60 = known && refresh.refreshDuration >= 16600000 && refresh.refreshDuration <= 16750000;
+        if (at_60 != title_refresh_60)
+            LOG("[vk] title FIFO pacing %s (display interval %.3f ms)\n", at_60 ? "on" : "off", refresh.refreshDuration / 1e6);
+        title_refresh_60 = at_60;
+        title_refresh_checked = now;
+    }
+    atomic_store_explicit(&title_fifo_last_present, title_refresh_60 ? now : 0, memory_order_release);
+}
+#endif
 static VkDebugUtilsMessengerEXT messenger;
 
 // Diagnostic byte search helper used on request (e.g. LARECOMP_FIND_HEX).
@@ -527,6 +557,10 @@ static void create_device(void) {
     const char *ext[48];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#ifdef __ANDROID__
+    title_display_timing = plat_is_mt6899() && has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (title_display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
+#endif
 #ifdef __ANDROID__
     // (below 1.3: pick_device checked the required ones are there; an optional group goes in only whole - dynamic
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
@@ -1228,6 +1262,11 @@ static void create_swapchain(void) {
         .compositeAlpha = alpha, .presentMode = present_mode(), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+#ifdef __ANDROID__
+    window_fifo = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR;
+    title_refresh_checked = 0;
+    atomic_store_explicit(&title_fifo_last_present, 0, memory_order_release);
+#endif
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
 #ifdef __ANDROID__
     prerot_release();
@@ -1553,6 +1592,9 @@ void vk_frame_end(const char *shot_path) {
     WdMark wd_mark = vk_wd_enter(WD_R_QUEUE_PRESENT, seq);  // (freeze watchdog)
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+#ifdef __ANDROID__
+    title_note_present(r);
+#endif
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
 #endif
