@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from measure import PACKAGE, collect, prepare_dex
+from measure import PACKAGE, collect, prepare_dex, temperatures
 
 ACTIVITY = "com.totkrecompandroid.TOTKRecompAndroidActivity"
 REFERENCES = {
@@ -57,6 +57,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sdk", type=Path, default=os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT"))
     parser.add_argument("--serial")
+    parser.add_argument("--max-start-skin", type=float, help="Wait in Android before each cold launch until the thermal HAL reports this skin temperature or lower")
+
     args = parser.parse_args()
     if not args.sdk or args.repeat < 1:
         parser.error("Supply an Android SDK and a positive repeat count")
@@ -97,6 +99,14 @@ def main():
                 shell("chmod 444 " + remote_dex)
             for i in range(args.repeat):
                 shell("am force-stop " + PACKAGE)
+                before_launch = temperatures(shell)
+                if args.max_start_skin is not None:
+                    until = time.monotonic() + 600
+                    while before_launch.get("SKIN", float("inf")) > args.max_start_skin:
+                        if "SKIN" not in before_launch or time.monotonic() > until:
+                            raise RuntimeError("The device did not reach the requested starting skin temperature")
+                        time.sleep(10)
+                        before_launch = temperatures(shell)
                 env = "LARECOMP_NO_LAUNCHER=1,LARECOMP_SAVE_DIR=" + folder + ",LARECOMP_SAVE_SEED=save,LARECOMP_LOG_FILE=" + log
                 shell("am start -W -n " + PACKAGE + "/" + ACTIVITY + " --es env " + shlex.quote(env))
                 screen = tmp / "screen.png"
@@ -124,6 +134,8 @@ def main():
                         "[vk] t=", "[vk] async:", "[vk] barriers", "[android] render thread on")
                 lines = shell("cat " + shlex.quote(log)).splitlines()
                 prefix.with_suffix(".log").write_text("\n".join(line for line in lines if line.startswith(tags)) + "\n")
+                result["thermal_before_launch"] = before_launch
+                prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
                 records.append(result)
         finally:
             shell("am force-stop " + PACKAGE)
@@ -141,6 +153,12 @@ def main():
     seconds = sum(record["seconds"] for record in records)
     summary = {"route": args.route, "repeat": len(records), "frames": total, "seconds": seconds,
                "fps": round(total / seconds, 3), "runs": [record["fps"] for record in records]}
+    summary["phases"] = {}
+    for label in records[0]["phases"]:
+        phases = [record["phases"][label] for record in records]
+        frames = sum(phase["frames"] for phase in phases)
+        duration = sum(phase["seconds"] for phase in phases)
+        summary["phases"][label] = {"frames": frames, "seconds": duration, "fps": round(frames / duration, 3)}
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 

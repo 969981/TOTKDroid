@@ -29,6 +29,21 @@ def prepare_dex(sdk, dest):
                         str(Path(tmp) / "LookoutRoute.class")], check=True)
 
 
+def temperatures(shell):
+    try:
+        report = shell("dumpsys thermalservice")
+    except (subprocess.SubprocessError, OSError):
+        return {}
+    current = report.partition("Current temperatures from HAL:")[2].split("Current cooling devices", 1)[0]
+    readings = {name: float(value) for value, name in
+                re.findall(r"Temperature\{mValue=([\d.]+), mType=\d+, mName=(SOC|SKIN|BATTERY),", current)}
+    status = re.search(r"(?m)^Thermal Status: (\d+)", report)
+    if status:
+        readings["thermal_status"] = int(status.group(1))
+    return readings
+
+
+
 def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
     def shell(cmd):
         return subprocess.check_output(adb + ["shell", cmd], text=True, timeout=12).strip()
@@ -36,19 +51,6 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
     def screenshot(suffix):
         with prefix.with_name(prefix.name + suffix).open("wb") as stream:
             subprocess.run(adb + ["exec-out", "screencap", "-p"], stdout=stream, check=True)
-
-    def temperatures():
-        try:
-            report = shell("dumpsys thermalservice")
-        except (subprocess.SubprocessError, OSError):
-            return {}
-        current = report.partition("Current temperatures from HAL:")[2].split("Current cooling devices", 1)[0]
-        readings = {name: float(value) for value, name in
-                    re.findall(r"Temperature\{mValue=([\d.]+), mType=\d+, mName=(SOC|SKIN|BATTERY),", current)}
-        status = re.search(r"(?m)^Thermal Status: (\d+)", report)
-        if status:
-            readings["thermal_status"] = int(status.group(1))
-        return readings
 
     if not re.fullmatch(r"[a-zA-Z0-9_.]+", pkg):
         raise ValueError("Invalid package")
@@ -86,7 +88,7 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
     prefix.parent.mkdir(parents=True, exist_ok=True)
     if deadline is not None:
         time.sleep(max(0, deadline - time.monotonic() - 1.5))
-    initial_temperatures = temperatures()
+    initial_temperatures = temperatures(shell)
     screenshot("-start.png")
     if check_start:
         check_start(prefix.with_name(prefix.name + "-start.png"))
@@ -149,7 +151,7 @@ def collect(adb, pkg, dex, prefix, still=0, deadline=None, check_start=None):
     elapsed = sum(d["seconds"] for d in result.values())
     record = {"package": pkg, "pid": pid, "layer": layer, "frames": frame_count, "seconds": elapsed,
               "fps": round(frame_count / elapsed, 3), "phases": result,
-              "thermal_before": initial_temperatures, "thermal_after": temperatures()}
+              "thermal_before": initial_temperatures, "thermal_after": temperatures(shell)}
     with prefix.with_suffix(".csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["actual_present_ns", "desired_present_ns", "ready_ns", "phase"])
