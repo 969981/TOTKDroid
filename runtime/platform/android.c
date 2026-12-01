@@ -992,7 +992,8 @@ void plat_render_worker_affinity(void) {
 // cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
 // 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
 // (vulkan/exec.c vk_low_ram) and the MT6899; LARECOMP_RENDER_BIG=1 / 0.
-void plat_render_thread_pin(void) {
+static void pin_render_cores(bool replay) {
+    extern bool vk_rp_enabled(void);
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
     if (e ? !atoi(e) : !vk_low_ram() && !plat_is_mt6899()) return;
@@ -1011,18 +1012,21 @@ void plat_render_thread_pin(void) {
     cpu_set_t set;
     CPU_ZERO(&set);
     int k = 0;
-    // MT6899 has three 3.0 GHz cores beside the 3.25 GHz prime. Driver-created
-    // workers inherit this mask too and need somewhere to run while the renderer records.
-    long threshold = plat_is_mt6899() ? best * 9 / 10 : best;
+    // Leave the prime core for NVN translation; the other high-performance cores
+    // record Vulkan commands. With replay disabled the renderer can use either group.
+    bool paired = plat_is_mt6899() && vk_rp_enabled();
+    long threshold = plat_is_mt6899() && (replay || !paired) ? best * 9 / 10 : best;
     for (int c = 0; c < n; c++)
-        if (mhz[c] >= threshold) {
+        if (mhz[c] >= threshold && (!replay || mhz[c] < best)) {
             CPU_SET(c, &set);
             k++;
         }
     if (!best || k == 0 || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on %d performance cores (peak %ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] %s thread on %d performance cores (peak %ld MHz): %s\n", replay ? "replay" : "render", k, best / 1000, r ? strerror(errno) : "ok");
 }
+void plat_render_thread_pin(void) { pin_render_cores(false); }
+void plat_replay_thread_pin(void) { pin_render_cores(true); }
 
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);

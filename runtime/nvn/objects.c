@@ -2173,7 +2173,15 @@ NVN(nvnQueuePresentTexture) {
             extern void vk_tl(const char *what, uint64_t a, uint64_t b);
             vk_tl("game: vsync wait (count, want)", g_vsync_count, want);
 #endif
-            while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want) usleep(500);
+#ifdef __ANDROID__
+            // Wake on the timer signal itself to avoid the half-millisecond polling
+            // jitter in the animated title's 16.67 ms frame budget.
+            if (plat_is_mt6899() && totk_title_stage()) {
+                extern void vi_wait_for_vsync(uint64_t want);
+                vi_wait_for_vsync(want);
+            } else
+#endif
+                while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want) usleep(500);
 #ifdef __ANDROID__
             vk_tl("game: vsync wait end", g_vsync_count, 0);
 #endif

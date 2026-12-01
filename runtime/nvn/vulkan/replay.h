@@ -43,6 +43,7 @@ extern RpReal rp_real;
 extern bool rp_on;  // packets now (vk_rp_latch: switched only with the ring empty, between submissions)
 void vk_rp_install(void);         // device.c, after compat_aliases: the checks in front of volk's pointers
 bool vk_rp_installed(void);
+bool vk_rp_enabled(void);
 void vk_rp_latch(bool want);      // exec.c, between submissions
 void vk_rp_drain_at(void *ra);    // until the replay thread has recorded every packet (ra: who asked, for the log)
 #define vk_rp_drain() vk_rp_drain_at(__builtin_return_address(0))
@@ -335,6 +336,7 @@ static inline bool rpCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo
     return true;
 }
 #else
+static inline bool vk_rp_enabled(void) { return false; }
 #define rp_on false
 static inline bool rpCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) { (void)cb, (void)ri; return false; }
 #define rpCmdEndRendering vkCmdEndRendering

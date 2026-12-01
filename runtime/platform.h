@@ -38,6 +38,7 @@ void plat_write_prepare(uint64_t addr, uint64_t size);
 #ifdef __ANDROID__
 bool plat_is_mt6899(void);
 void plat_render_worker_affinity(void);
+void plat_replay_thread_pin(void);
 #endif
 enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = 3 };
 int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success

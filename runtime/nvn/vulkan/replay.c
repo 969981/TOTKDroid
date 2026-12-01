@@ -240,7 +240,7 @@ static void *rp_main(void *arg) {
             }
             int r = sched_setaffinity(0, sizeof set, &set);
             LOG("[replay] on cores %s: %s\n", e, r ? "failed" : "ok");
-        }
+        } else if (plat_is_mt6899()) plat_replay_thread_pin();
     }
     uint64_t r = 0;
     for (;;) {
@@ -451,10 +451,20 @@ static VKAPI_ATTR void VKAPI_CALL shim_vkFreeCommandBuffers(VkDevice d, VkComman
     rp_real.vkFreeCommandBuffers(d, p, n, c);
 }
 
+bool vk_rp_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("LARECOMP_VK_REPLAY");
+        enabled = e ? atoi(e) != 0 : plat_is_mt6899();
+    }
+    return enabled != 0;
+}
+
 void vk_rp_install(void) {
-    const char *e = getenv("LARECOMP_VK_REPLAY"), *ab = getenv("LARECOMP_AB");
-    bool want = (e && atoi(e) != 0) || (ab && strstr(ab, ":replay"));
+    const char *ab = getenv("LARECOMP_AB");
+    bool want = vk_rp_enabled() || (ab && strstr(ab, ":replay"));
     if (!want || vkCmdDraw == shim_vkCmdDraw) return;  // (off, or already in: device.c may run this again)
+    if (plat_is_mt6899()) spin_ns = 350000;
     if (getenv("LARECOMP_VK_REPLAY_SPIN_US")) spin_ns = (uint64_t)atoll(getenv("LARECOMP_VK_REPLAY_SPIN_US")) * 1000;
     log_on = getenv("LARECOMP_VK_REPLAY_LOG") != NULL;
 #define RP_SAVE(f) rp_real.f = f; if (f) f = shim_##f;

@@ -9,10 +9,23 @@ static uint32_t vsync_r, vsync_w;
 static KEvent *vsync_event;
 uint32_t vi_vsync_handle(void) { return vsync_r; }
 volatile uint64_t g_vsync_count;  // vsyncs signalled so far (runtime/hle/framepace.c)
+#ifdef __ANDROID__
+static pthread_mutex_t vsync_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vsync_tick = PTHREAD_COND_INITIALIZER;
+
+void vi_wait_for_vsync(uint64_t want) {
+    if (__atomic_load_n(&g_vsync_count, __ATOMIC_ACQUIRE) >= want) return;
+    pthread_mutex_lock(&vsync_lock);
+    while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want)
+        pthread_cond_wait(&vsync_tick, &vsync_lock);
+    pthread_mutex_unlock(&vsync_lock);
+}
+#endif
 uint64_t g_native_window;
 
 static void *vsync_thread(void *arg) {
 #ifdef __ANDROID__
+    const bool notify_waiters = plat_is_mt6899();
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
     (void)arg;
@@ -28,7 +41,15 @@ static void *vsync_thread(void *arg) {
             if (warned++ < 20) LOG("[vi] vsync timer late by %llums (host throttling?)\n", (unsigned long long)((now - next) / 1000000));
             next = now;  // don't burst-signal to catch up
         }
-        __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+        if (notify_waiters) {
+            pthread_mutex_lock(&vsync_lock);
+            __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&vsync_tick);
+            pthread_mutex_unlock(&vsync_lock);
+        } else
+#endif
+            __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
 #ifdef __ANDROID__
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (LARECOMP_FRAME_TIMELINE)
         vk_tl("vi: vsync event (count)", g_vsync_count, 0);

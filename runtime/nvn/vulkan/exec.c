@@ -1301,10 +1301,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     VK_CHECK(vkEndCommandBuffer(s->main));  // (after the replay thread's packets: replay.c's check in front of it)
     drvt_add(DT_END, te);
     {   // the replay thread (replay.h) on or off from the next submission: LARECOMP_VK_REPLAY / LARECOMP_AB=<frames>:replay
-        static int env = -1;
-        if (env < 0) env = getenv("LARECOMP_VK_REPLAY") && atoi(getenv("LARECOMP_VK_REPLAY")) != 0;
         int ab = vk_rp_installed() ? AB("replay") : -1;
-        vk_rp_latch(ab >= 0 ? ab == 1 : env);
+        vk_rp_latch(ab >= 0 ? ab == 1 : vk_rp_enabled());
         vk_rp_frame();
     }
     cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
@@ -3114,7 +3112,7 @@ static void begin_pass(void) {
             // GPU time and stayed at 30 even indoors; a whole frame at once, it chose 60 there)
             extern bool vk_driver_is_qualcomm(void);
             const char *e = getenv("LARECOMP_VK_CHUNK_US");
-            chunk = e ? atol(e) : plat_is_mt6899() ? 5000 : vk_driver_is_qualcomm() ? 0 : 2000;
+            chunk = e ? atol(e) : plat_is_mt6899() ? (vk_rp_enabled() ? 8000 : 5000) : vk_driver_is_qualcomm() ? 0 : 2000;
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
@@ -5707,14 +5705,17 @@ static VkSpan constant_zero_span(uint64_t size, bool vertex_default) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
             .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
         VmaAllocationInfo info;
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &zero_buffer, &zero_memory, &info) == VK_SUCCESS) {
+        VkBuffer buffer;
+        VmaAllocation memory;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &buffer, &memory, &info) == VK_SUCCESS) {
             if (info.pMappedData) {
                 memset(info.pMappedData, 0, ZERO_UNIFORM_BYTES);
                 memcpy((uint8_t *)info.pMappedData + ZERO_UNIFORM_BYTES, vertex, sizeof vertex);
-                VK_CHECK(vmaFlushAllocation(g_vk.vma, zero_memory, 0, VK_WHOLE_SIZE));
+                VK_CHECK(vmaFlushAllocation(g_vk.vma, memory, 0, VK_WHOLE_SIZE));
+                zero_buffer = buffer;
+                zero_memory = memory;
             } else {
-                vmaDestroyBuffer(g_vk.vma, zero_buffer, zero_memory);
-                zero_buffer = VK_NULL_HANDLE;
+                vmaDestroyBuffer(g_vk.vma, buffer, memory);
             }
         }
     }
@@ -8734,6 +8735,9 @@ static uint64_t vc_budget(void) {
 typedef struct { uint64_t lo, hi, used_seq, frame; uint32_t gen, epoch; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
 #define VC_KEEP_FRAMES 2
 static VcEnt vc_tab[VC_TAB];
+// A stream already queued in this submission stays live until the GPU is done.
+// Keep the immediately reused page ranges in a small table that fits in L1.
+static struct { uint64_t lo, hi, seq; uint32_t epoch; VkBuffer buf; } vc_hot[64];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
@@ -8892,7 +8896,16 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     uint64_t lo = (addr - VC_BASE) & ~(VC_PAGE - 1), hi = (addr - VC_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     uint64_t pend = vk_pending_seq(), frame = renderer_present_count();
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
+    uint32_t hash = (uint32_t)(h ^ (h >> 32));
+    unsigned hot = hash & 63u;
+    if (vc_hot[hot].seq == pend && vc_hot[hot].epoch == vc_epoch &&
+        vc_hot[hot].lo == lo && vc_hot[hot].hi == hi) {
+        *buf = vc_hot[hot].buf;
+        *off = addr - VC_BASE - lo;
+        prof_vc_hits++;
+        return true;
+    }
+    uint32_t slot = hash & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
     VcEnt *e = NULL;
     for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
         VcEnt *c = &vc_tab[slot];
@@ -8950,6 +8963,10 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         vc_pend[vc_npend++] = (uint32_t)(e - vc_tab);
     }
     e->frame = frame;
+    if (!e->gpu) {
+        vc_hot[hot].lo = lo; vc_hot[hot].hi = hi; vc_hot[hot].seq = pend;
+        vc_hot[hot].epoch = vc_epoch; vc_hot[hot].buf = e->buf;
+    }
     prof_vc_hits++;
     *buf = e->buf;
     *off = addr - VC_BASE - lo;
@@ -9066,14 +9083,14 @@ static int compute_reset(void);  // (below compute_program)
 void vk_exec_reset(void) {
 #ifdef __ANDROID__
     finish_uniform_copy();
+    if (uniform_copy.buffer) vmaDestroyBuffer(g_vk.vma, uniform_copy.buffer, uniform_copy.memory);
+    uniform_copy.buffer = VK_NULL_HANDLE;
+#endif
     if (zero_buffer) {
         vmaDestroyBuffer(g_vk.vma, zero_buffer, zero_memory);
         zero_buffer = VK_NULL_HANDLE;
         zero_memory = VK_NULL_HANDLE;
     }
-    if (uniform_copy.buffer) vmaDestroyBuffer(g_vk.vma, uniform_copy.buffer, uniform_copy.memory);
-    uniform_copy.buffer = VK_NULL_HANDLE;
-#endif
     jobs_drain();
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
@@ -9148,6 +9165,7 @@ void vk_exec_reset(void) {
     for (int i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
         if (vc_tab[i].buf) vmaDestroyBuffer(g_vk.vma, vc_tab[i].buf, vc_tab[i].mem);
     memset(vc_tab, 0, sizeof vc_tab);
+    memset(vc_hot, 0, sizeof vc_hot);
     vc_npend = 0;
     vc_free_dead(true);
     vc_bytes = 0;
@@ -10775,9 +10793,20 @@ static void draw_(CmdRec *r, bool indexed) {
             if (base_vertex > 0) max_index += (uint32_t)base_vertex;
         }
     }
-    if (use_index && ss_need(SS_IB, ss.ib == ib.buf && ss.io == ib.off && ss.it == itype_vk)) {
-        ss.ib = ib.buf; ss.io = ib.off; ss.it = itype_vk;
-        rpCmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
+    uint32_t first_index = 0;
+    if (use_index) {
+        // Select a submesh with firstIndex so consecutive draws through the same
+        // physical index buffer can retain their Vulkan binding.
+        VkDeviceSize offset = ib.off;
+        uint32_t index_size = itype_vk == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+        if (offset % index_size == 0 && offset / index_size <= UINT32_MAX - icount) {
+            first_index = (uint32_t)(offset / index_size);
+            offset = 0;
+        }
+        if (ss_need(SS_IB, ss.ib == ib.buf && ss.io == offset && ss.it == itype_vk)) {
+            ss.ib = ib.buf; ss.io = offset; ss.it = itype_vk;
+            rpCmdBindIndexBuffer(cb, ib.buf, offset, itype_vk);
+        }
     }
 
     // ---- vertex streams: the range this draw can read, copied once per submission
@@ -10926,7 +10955,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     // ---- draw
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
-    else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    else rpCmdDrawIndexed(cb, icount, inst, first_index, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
@@ -12000,7 +12029,7 @@ static void split_long_pass(void) {
         extern bool vk_driver_is_qualcomm(void);
         const char *e = getenv("LARECOMP_VK_SPLIT_US");
         // Long geometry passes can leave the GPU waiting for command recording in Lookout Landing.
-        split = e ? atol(e) : plat_is_mt6899() ? 4000 : vk_driver_is_qualcomm() ? 0 : 3000;
+        split = e ? atol(e) : plat_is_mt6899() ? (vk_rp_enabled() ? 0 : 4000) : vk_driver_is_qualcomm() ? 0 : 3000;
     }
     extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
