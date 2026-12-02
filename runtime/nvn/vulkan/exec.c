@@ -3438,6 +3438,7 @@ static void pass_size(int *w, int *h) {
 #define TOTK_MINIMAP_FS 0xe600a2a0b0efca20ull  // (2026-11-03, the 100% save on the Great Hyrule surface)
 #define TOTK_HEART_FS 0x943c952a24af2f9dull  // (shared by many panes: told by its place and size)
 #define TOTK_TALK_FS 0x0ull
+#define TOTK_TEXT_SHADOW_FS 0x7234786660b77508ull  // a text's blurred shadow: its rectangle's matrix in cb3[2..5]
 bool vk_minimap_known(void) { return TOTK_MINIMAP_FS != 0; }
 
 static bool g_wide_backdrop;  // (this draw is a layout pane showing a target widened to the window: cbuf_info, scissor_rect)
@@ -5942,6 +5943,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
+        static uint64_t map_frame;  // (TOTK's map was drawn in it: below)
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
@@ -5989,7 +5991,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // one before, the layout spreads out with the terrain: each pane goes g times farther from the middle
                 // keeping its shape (past the 16:9 side, 960: moved by the margin it gained), a piece reaching past
                 // the sides (the frame's bands, -1125..1125) stretches whole, and text keeps its origin.
-                static uint64_t map_frame;
                 uint64_t pf = renderer_present_count();
                 if (size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                     fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f)
@@ -6013,6 +6014,28 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 else m[7] += dy / 540.0f;
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
+            }
+        }
+        // A text's blurred shadow goes with its text (above): the clock's stayed at the bottom when the clock went up with
+        // the minimap (#138), and on the wide image each was beside its text
+        if (g_game_version == 143 && size == 0x100 && g_cur_fs_hash == TOTK_TEXT_SHADOW_FS && t0 &&
+            vk_texture_scale_group(t0) == RS_OUT && f[8] > 0 && f[9] == 0 && f[10] == 0 && f[12] == 0 && f[13] > 0 &&
+            f[14] == 0 && f[20] == 0 && f[21] == 0 && f[22] == 0 && f[23] == 1.0f) {
+            extern bool widescreen_allowed(void);
+            extern float widescreen_hud_top(float x, float y);
+            float dy = widescreen_hud_top(f[11] * 960.0f, f[15] * 540.0f), g = widescreen_factor();
+            bool wide = widescreen_allowed() && g > 1.001f;
+            if (wide || dy != 0) {
+                float m[64];
+                memcpy(m, f, sizeof m);
+                if (wide) {
+                    bool map = map_frame && renderer_present_count() - map_frame <= 1 && wide_map_on();
+                    for (int i = 8; i < 12; i++) m[i] /= g;
+                    if (map) m[11] = f[11];
+                    else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
+                }
+                m[15] += dy / 540.0f;
+                return ubo_span(vk_transient_copy(m, size, 256), size);
             }
         }
         if (widescreen_ui_centred() && t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f &&
