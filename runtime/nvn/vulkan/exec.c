@@ -46,7 +46,27 @@
 #include "hud_geometry.h"
 static bool hud_record_boundary;
 static VkDescriptorBufferInfo hud_boundary_cb3;
+// Track these two tiny ranges even on devices with no OS page-write tracking.
+static _Atomic unsigned hud_gpu_written_meshes;
 #endif
+
+static inline void hud_note_heap_gpu_write(uint64_t lo, uint64_t hi) {
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    unsigned writes = totk_hud_mesh_gpu_writes(lo, hi);
+    if (writes) atomic_fetch_or_explicit(&hud_gpu_written_meshes, writes, memory_order_relaxed);
+#else
+    (void)lo; (void)hi;
+#endif
+}
+
+static inline void hud_note_guest_gpu_write(uint64_t addr, uint64_t size) {
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    if (addr >= HEAP_BASE && size <= UINT64_MAX - addr)
+        hud_note_heap_gpu_write(addr - HEAP_BASE, addr - HEAP_BASE + size);
+#else
+    (void)addr; (void)size;
+#endif
+}
 
 // LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
 static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
@@ -2781,6 +2801,9 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
                    .pitch = (t->flags & 0x10) ? t->stride : (t->flags & 0x40) ? nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb) : 0,
                    .bh = l.block_height_log2, .fmt = t->format, .off = off, .size = small ? WB_MAX : WB_SLOT,
                    .order = ++wb_order, .busy = true};
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    hud_note_guest_gpu_write(t->addr, tegra_total_size(&t->layout));
+#endif
     atomic_store(&g_wb_seq, e->seq);
     if (wb_cpu_small_on() && t->pool && (t->pool->flags & 0x6u) && tegra_total_size(&t->layout) <= WB_CPU_SMALL_MAX)
         atomic_store(&g_wb_small_seq, e->seq);
@@ -6390,6 +6413,7 @@ static bool gpu_buffer_copy(uint64_t src, uint64_t dst, uint64_t size) {
     vk_full_barrier(cb);
     gmem_note_read(src, size);
     gmem_note_write(dst, size);
+    hud_note_guest_gpu_write(dst, size);
     if (hch_size || g_vk.host_import) vc_mark_gpu(dst - HEAP_BASE, dst + size - HEAP_BASE);  // (write-tracked heap: no fault for GPU copy)
     bcopy_pend[bcopy_npend].lo = dst; bcopy_pend[bcopy_npend].hi = dst + size;
     bcopy_pend[bcopy_npend++].seq = vk_pending_seq();
@@ -7219,6 +7243,10 @@ static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_
 // Copies between the heap (its offsets: srcOffset from it, or dstOffset into it) and another buffer, by the heap's
 // blocks when it is in blocks (hch): each region cut where a block ends, each block's own buffer
 static void heap_copy(VkCommandBuffer cb, VkBuffer other, uint32_t n, const VkBufferCopy *cp, bool from_heap) {
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    if (!from_heap)
+        for (uint32_t i = 0; i < n; i++) hud_note_heap_gpu_write(cp[i].dstOffset, cp[i].dstOffset + cp[i].size);
+#endif
     if (!hch_size) {
         if (from_heap) copy_buffer(cb, gmem_buf, other, n, cp);
         else copy_buffer(cb, other, gmem_buf, n, cp);
@@ -8557,6 +8585,7 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
+    hud_note_heap_gpu_write(lo, hi);
     if (!pt_init()) return;
     static int logn = -1;  // (LARECOMP_LOG_VC_GPU=1: the first ranges newly taken as GPU-written, heap offsets)
     if (logn < 0) logn = getenv("LARECOMP_LOG_VC_GPU") ? 40 : 0;
@@ -8810,6 +8839,9 @@ static int compute_reset(void);  // (below compute_program)
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
     hud_capture_reset();
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    atomic_store_explicit(&hud_gpu_written_meshes, 0, memory_order_relaxed);
+#endif
 #ifdef __ANDROID__
     vk_fg_reset();
 #endif
@@ -9518,12 +9550,23 @@ static bool hud_snapshot_vertices(int stream, VkSpan *span, VkSpan indices, VkIn
         base_vertex || base_instance || instances != 1) return false;
     Range v = st.vbuf[stream];
     bool final_copy = g_cur_fs_hash == TOTK_HUD_FINAL_FS;
-    uint64_t size = final_copy ? 64 : 48;
-    if (v.size != size || v.addr < GUEST_LO || v.addr >= GUEST_HI || size > GUEST_HI - v.addr ||
+    uint64_t size = final_copy ? TOTK_HUD_FINAL_BYTES : TOTK_HUD_SCENE_BYTES;
+    unsigned gpu_writes = atomic_load_explicit(&hud_gpu_written_meshes, memory_order_relaxed);
+    if (v.addr < HEAP_BASE || !totk_hud_mesh_cpu_owned(v.addr - HEAP_BASE, v.size, final_copy, gpu_writes) ||
         vc_any_gpu(v.addr, size) || (bcopy_npend && bcopy_pending(v.addr, v.addr + size))) return false;
     VkBuffer buffer;
     VkDeviceSize offset;
     if (gcopy_mode && gres_vertex(v.addr, size, &buffer, &offset)) return false;
+    uint64_t last_store = atomic_load(&g_gmem_store_seq), completed = vk_completed_seq();
+    if (!totk_hud_mesh_gpu_idle(gmem_coherent, last_store, completed)) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[lsfg-hud] original geometry kept: heap coherent %d, last GPU store %llu, completed %llu\n",
+                gmem_coherent, (unsigned long long)last_store, (unsigned long long)completed);
+        }
+        return false;
+    }
     // Bind the validated CPU-authored bytes so an imported vertex buffer cannot change the mesh after this check.
     uint8_t vertices[64];
     memcpy(vertices, (const void *)(uintptr_t)v.addr, size);
@@ -11077,6 +11120,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
     uint64_t total = img * nz;
+    hud_note_guest_gpu_write(dst, total);
     VkSpan out = vk_readback(total);
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,

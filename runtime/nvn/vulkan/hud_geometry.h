@@ -7,14 +7,36 @@
 #define TOTK_HUD_SCENE_FS 0x0dcc1cadc2817e2full
 #define TOTK_HUD_FINAL_FS 0x541c3f6c644a6d2aull
 
+// CPU-authored fullscreen meshes observed in the TOTK 1.4.3 guest heap.
+enum { TOTK_HUD_FINAL_OFFSET = 0x1aa63100, TOTK_HUD_SCENE_OFFSET = 0x1aa63150,
+       TOTK_HUD_FINAL_BYTES = 64, TOTK_HUD_SCENE_BYTES = 48 };
+
+static inline unsigned totk_hud_mesh_gpu_writes(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 0;
+    unsigned writes = 0;
+    if (lo < TOTK_HUD_FINAL_OFFSET + TOTK_HUD_FINAL_BYTES && hi > TOTK_HUD_FINAL_OFFSET) writes |= 1;
+    if (lo < TOTK_HUD_SCENE_OFFSET + TOTK_HUD_SCENE_BYTES && hi > TOTK_HUD_SCENE_OFFSET) writes |= 2;
+    return writes;
+}
+
+static inline bool totk_hud_mesh_cpu_owned(uint64_t offset, uint64_t size, bool final_copy, unsigned gpu_writes) {
+    return final_copy ? offset == TOTK_HUD_FINAL_OFFSET && size == TOTK_HUD_FINAL_BYTES && !(gpu_writes & 1)
+                      : offset == TOTK_HUD_SCENE_OFFSET && size == TOTK_HUD_SCENE_BYTES && !(gpu_writes & 2);
+}
+
+static inline bool totk_hud_mesh_gpu_idle(bool coherent, uint64_t last_store, uint64_t completed) {
+    // Global shader stores can reach beyond their declared storage buffers.
+    return coherent && last_store <= completed;
+}
+
 typedef struct {
     uint64_t vertex_hash, stream_hash;
     uint32_t count, instances, first, base_instance;
     int32_t base_vertex;
-    uint32_t attributes, streams, constant_buffers, attribute0, attribute1, stride0;
+    uint32_t attributes, streams, constant_buffers, attribute0, attribute1, stride0, divisor0;
     const uint16_t *indices;
     const void *transform;
-    bool indexed_triangles;
+    bool indexed_triangles, depth_minus_one, flip_y, front_ccw;
 } TotkHudGeometry;
 
 static inline bool totk_hud_mesh_matches(uint64_t stream_hash, const uint16_t *index, uint32_t count, bool final_copy) {
@@ -27,7 +49,8 @@ static inline bool totk_hud_mesh_matches(uint64_t stream_hash, const uint16_t *i
 
 static inline bool totk_hud_geometry_matches(const TotkHudGeometry *g, bool final_copy) {
     if (!g->indexed_triangles || g->instances != 1 || g->first || g->base_vertex || g->base_instance ||
-        g->streams != 1 || g->attribute0 != 0x29 || g->stride0 != 16 ||
+        g->streams != 1 || g->attribute0 != 0x29 || g->stride0 != 16 || g->divisor0 ||
+        !g->depth_minus_one || g->flip_y || !g->front_ccw ||
         !totk_hud_mesh_matches(g->stream_hash, g->indices, g->count, final_copy)) return false;
     if (final_copy) {
         // The final vertex shader takes clip coordinates from CB3 rows 2–5.

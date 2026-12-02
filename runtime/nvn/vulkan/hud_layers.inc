@@ -150,7 +150,7 @@ static bool hud_boundary_fullscreen(const Prog *pr, const Pipe *pp, const VkDynV
     if (!hud_record_boundary || !indexed || !indices || ss.it != VK_INDEX_TYPE_UINT16 ||
         ss.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || ss.cull != VK_CULL_MODE_BACK_BIT ||
         !pp->k.poly_fill || st.poly[1] != 1 || st.prim_restart) return false;
-    uint64_t size = final_copy ? 64 : 48;
+    uint64_t size = final_copy ? TOTK_HUD_FINAL_BYTES : TOTK_HUD_SCENE_BYTES;
     const void *vertices = hud_transient_bytes(ss.vb[0], ss.vo[0], size);
     if (!vertices) return false;
     const void *matrix = NULL;
@@ -164,7 +164,9 @@ static bool hud_boundary_fullscreen(const Prog *pr, const Pipe *pp, const VkDynV
         .count = count, .instances = inst, .first = first, .base_vertex = base_vertex, .base_instance = base_inst,
         .attributes = pr->vi->attr_mask, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
         .constant_buffers = pr->vi->cbuf_mask, .attribute0 = st.attrib[0], .attribute1 = st.attrib[1],
-        .stride0 = st.stream[0][0], .indices = indices, .transform = matrix, .indexed_triangles = true,
+        .stride0 = st.stream[0][0], .divisor0 = g_vk.dyn_vi ? vi->divisor[0] : pp->k.divisor[0],
+        .indices = indices, .transform = matrix, .indexed_triangles = true, .depth_minus_one = pr->vkey.depth_minus_one,
+        .flip_y = pr->vkey.flip_y, .front_ccw = ss.ff == VK_FRONT_FACE_COUNTER_CLOCKWISE,
     };
     return totk_hud_geometry_matches(&shape, final_copy);
 }

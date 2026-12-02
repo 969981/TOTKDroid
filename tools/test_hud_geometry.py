@@ -19,11 +19,12 @@ int main(void) {
     const float fullscreen[] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1};
     TotkHudGeometry scene = {.vertex_hash = 0x03d6a23f65b194c3ull, .stream_hash = 0x557a3b98dc08bfb7ull,
         .count = 3, .instances = 1, .attributes = 3, .streams = 1, .attribute0 = 0x29,
-        .attribute1 = 0x18011, .stride0 = 16, .indices = indices, .indexed_triangles = true};
+        .attribute1 = 0x18011, .stride0 = 16, .indices = indices, .indexed_triangles = true,
+        .depth_minus_one = true, .front_ccw = true};
     TotkHudGeometry final = {.vertex_hash = 0xd101c594e94a8db9ull, .stream_hash = 0x542774091763f1c3ull,
         .count = 6, .instances = 1, .attributes = 1, .streams = 1, .constant_buffers = 8,
         .attribute0 = 0x29, .stride0 = 16, .indices = indices, .transform = fullscreen,
-        .indexed_triangles = true};
+        .indexed_triangles = true, .depth_minus_one = true, .front_ccw = true};
     assert(totk_hud_geometry_matches(&scene, false));
     assert(totk_hud_geometry_matches(&final, true));
     assert(!totk_hud_geometry_matches(&scene, true));
@@ -54,6 +55,31 @@ int main(void) {
     partial = scene;
     partial.indexed_triangles = false;
     assert(!totk_hud_geometry_matches(&partial, false));
+    partial = scene;
+    partial.divisor0 = 1;  /* one vertex per instance makes the triangle degenerate */
+    assert(!totk_hud_geometry_matches(&partial, false));
+    partial = final;
+    partial.depth_minus_one = false;  /* the game's clip Z of -1 must be converted for Vulkan */
+    assert(!totk_hud_geometry_matches(&partial, true));
+    partial = final;
+    partial.front_ccw = false;  /* culling removes the quad */
+    assert(!totk_hud_geometry_matches(&partial, true));
+    partial = final;
+    partial.flip_y = true;
+    assert(!totk_hud_geometry_matches(&partial, true));
+
+    /* Unknown direct ranges stay in the original renderer, even with no tracked writes. */
+    assert(!totk_hud_mesh_cpu_owned(0x1aa63154, 48, false, 0));
+    assert(totk_hud_mesh_cpu_owned(0x1aa63150, 48, false, 0));
+    assert(totk_hud_mesh_cpu_owned(0x1aa63100, 64, true, 0));
+    unsigned written = totk_hud_mesh_gpu_writes(0x1aa63113, 0x1aa63119);
+    assert(!totk_hud_mesh_cpu_owned(0x1aa63100, 64, true, written));
+    assert(totk_hud_mesh_cpu_owned(0x1aa63150, 48, false, written));
+    written |= totk_hud_mesh_gpu_writes(0x1aa63178, 0x1aa63190);
+    assert(!totk_hud_mesh_cpu_owned(0x1aa63150, 48, false, written));
+    assert(totk_hud_mesh_gpu_idle(true, 110, 110));
+    assert(!totk_hud_mesh_gpu_idle(true, 110, 109));
+    assert(!totk_hud_mesh_gpu_idle(false, 110, 110));
     return 0;
 }
 '''
