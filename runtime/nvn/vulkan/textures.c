@@ -234,10 +234,10 @@ static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint
 // between three helper threads and the caller (the render thread), each writing its own rows of the output. The decode
 // ran on the render thread alone - on the Great Sky Island in the Mali simulation ~490 ms of its every 2 s went to the
 // texture uploads, most of it this (2026-11-21). Under BC_PAR_MIN blocks: in one piece. LARECOMP_BC_THREADS=0: one
-// piece always, the default on Mali with little cores (cpu_capacity < 512): on the Pixel 9 Pro (Tensor G4) the helpers run on the little A520 cores (71% of
+// piece always, the default on Mali with little cores (cpu_capacity < 300): on the Pixel 9 Pro (Tensor G4) the helpers run on the little A520 cores (cap 188, 71% of
 // their samples) while the render thread is on the X4, so each split level waited for a slow straggler woken from
 // idle - camera pans had 4 frames > 50 ms a run with the helpers, 0 without (route replay, 3 + 3 runs, 2026-11-28;
-// GPU unchanged). LARECOMP_BC_THREADS=1: the helpers on any GPU.
+// GPU unchanged). A 300 cutoff keeps helpers on Dimensity 9300/9400 Cortex-A720 cores (cap ~494-509). LARECOMP_BC_THREADS=1: the helpers on any GPU.
 #include <semaphore.h>
 enum { BC_PARTS = 4, BC_PAR_MIN = 1024 };
 static struct {
@@ -271,7 +271,7 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
             long cap = 0;
             snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
             FILE *f = fopen(path, "re");
-            if (f) { if (fscanf(f, "%ld", &cap) == 1 && cap > 0 && cap < 512) little_cores = true; fclose(f); }
+            if (f) { if (fscanf(f, "%ld", &cap) == 1 && cap > 0 && cap < 300) little_cores = true; fclose(f); }
         }
 #endif
         const char *e = getenv("LARECOMP_BC_THREADS");
