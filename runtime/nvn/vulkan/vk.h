@@ -85,7 +85,7 @@ extern VkG g_vk;
 
 // ---- rendering: dynamic rendering, or classic render passes without it (rpcompat.c)
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
-void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
 void vk_end_rendering(VkCommandBuffer cb);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
@@ -199,6 +199,7 @@ void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *vie
 VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)
 VkSampler vk_default_sampler(bool linear);
+VkSampler vk_try_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
 void vk_defer_image(VkImage img, VmaAllocation mem);
@@ -209,6 +210,7 @@ uint64_t vk_frame_counter(void);
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)
 VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear, copy, present)
+VkShaderModule vk_try_builtin_shader(const char *name);
 
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

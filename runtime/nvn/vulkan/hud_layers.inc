@@ -101,13 +101,17 @@ static bool hud_render_into(VkCommandBuffer cb, TexBackend *dst, const HudGpuDra
             return false;
         }
     } else view = vk_image_view(dst, VK_IMAGE_VIEW_TYPE_2D, format, 0, 1, 0, 1, identity, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!view) return false;
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = {{0, 0}, {dst->width, dst->height}}, .layerCount = 1,
         .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    vk_begin_rendering(cb, &ri, &format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    if (!vk_begin_rendering(cb, &ri, &format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
+        if (temporary) vkDestroyImageView(g_vk.dev, view, NULL);
+        return false;
+    }
     hud_replay(cb, draw);
     vk_end_rendering(cb);
     if (temporary) vk_defer_view(view);
@@ -174,8 +178,7 @@ TexBackend *vk_hud_encode(TexBackend *scene) {
     if (!encoded) return NULL;
     VkImageView src[1] = {post_view(scene)};
     const float pc[8] = {0};
-    post_pass(vk_cmd(), "hud_encode.frag", src, 1, encoded, pc, false);
-    return encoded;
+    return post_pass(vk_cmd(), "hud_encode.frag", src, 1, encoded, pc, false, true) ? encoded : NULL;
 }
 
 static void hud_begin_scene(TexBackend *scene) {
@@ -196,7 +199,10 @@ static void hud_begin_scene(TexBackend *scene) {
     const float pc[8] = {0};
     for (int i = 0; i < hud.generations; i++) {
         VkImageView src[2] = {post_view(hud.encoded[i]), original};
-        post_pass(vk_cmd(), "hud_decode.frag", src, 2, hud.decoded[i], pc, false);
+        if (!post_pass(vk_cmd(), "hud_decode.frag", src, 2, hud.decoded[i], pc, false, true)) {
+            hud_invalidate_target(hud.target);
+            return;
+        }
     }
 }
 
@@ -204,7 +210,7 @@ static bool hud_copy_source(Prog *pr, const VkDescriptorImageInfo *texture) {
     if (pr->fi->ntex != 1 || pr->fi->tex[0].type != TEXTYPE_2D || pr->fi->tex[0].is_image ||
         shader_texture_object(1, &pr->fi->tex[0]) != hud.target || scene_up.t == hud.target) return false;
     TexBackend *scene = hud.target->backend;
-    if (!scene || scene->image != hud.target_image || !texture->sampler) return false;
+    if (!scene || scene->image != hud.target_image || !texture->sampler || !texture->imageView) return false;
     if (texture->imageView == post_view(scene)) return true;
     // A B10G11R11 view with alpha explicitly set to one also reads the same texels.
     const VkComponentMapping rgb_one = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
@@ -234,9 +240,12 @@ static bool hud_finish_draw(Prog *pr, VkSampler sampler, HudGpuDraw draw, VkForm
     if (seq != vk_pending_seq()) return false;
     VkCommandBuffer cb = vk_cmd();
     for (int i = 0; i < hud.generations; i++) {
-        VkDescriptorSet fragment = vk_alloc_set(pr->set_layout[1]);
+        VkImageView source = post_view(hud.decoded[i]);
+        if (!source) return false;
+        VkDescriptorSet fragment = alloc_set(pr->set_layout[1], true);
+        if (!fragment) return false;
         for (uint32_t j = 0; j < ncopy; j++) copies[j].dstSet = fragment;
-        VkDescriptorImageInfo image = {sampler, post_view(hud.decoded[i]), VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo image = {sampler, source, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = fragment,
             .dstBinding = scene_binding, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &image};
