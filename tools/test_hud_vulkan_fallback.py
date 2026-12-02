@@ -53,6 +53,8 @@ static unsigned fail_input, fail_view, fail_pipeline, fail_begin, fail_sampler, 
 static unsigned fail_pipeline_attempt, pipeline_attempts;
 static VkResult pool_result, alloc_result;
 static VkDescriptorSetLayout post_set_layout = (VkDescriptorSetLayout)4;
+static VkDescriptorSetLayout original_set_layout = (VkDescriptorSetLayout)6;
+static VkDescriptorPool partial_pool = (VkDescriptorPool)9;
 static VkPipelineLayout post_layout = (VkPipelineLayout)5;
 #define VK_CHECK(r) do { if ((r) != VK_SUCCESS) abort(); } while (0)
 #define FATAL(...) abort()
@@ -67,6 +69,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice dev, const VkDesc
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice dev, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *set) {
     allocations++;
+    if (info->descriptorPool == partial_pool && *info->pSetLayouts == post_set_layout) return VK_ERROR_OUT_OF_POOL_MEMORY;
     if (force_exhaust) {
         const VkResult errors[] = {VK_SUCCESS, VK_ERROR_OUT_OF_POOL_MEMORY, VK_ERROR_FRAGMENTED_POOL};
         return errors[force_exhaust--];
@@ -116,6 +119,19 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer cb, uint32_t nv, uint32_t n
 }
 /* PRODUCTION */
 static void test_scene_invalidation(void);
+static void check_partial_pool(unsigned current, unsigned count) {
+    state = (Sub){.cur_pool = current, .npools = count};
+    state.pools[current] = partial_pool;
+    unsigned prior_creates = pools_created;
+    pool_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(!alloc_set(post_set_layout, true));
+    /* The original set needs fewer samplers and still fits at the saved cursor. */
+    assert(state.cur_pool == current && state.npools == count);
+    assert(pools_created == prior_creates + (count < 16));
+    assert(vk_alloc_set(original_set_layout));
+    assert(state.cur_pool == current && state.npools == count);
+    pool_result = VK_SUCCESS;
+}
 static void check_post_failure(unsigned *injected, bool attempted_begin) {
     TexBackend target = {1920, 1080, VK_FORMAT_R8G8B8A8_UNORM};
     const float constants[8] = {0};
@@ -146,9 +162,12 @@ int main(void) {
     check_post_failure(&fail_sampler, false);
     check_post_failure(&fail_begin, true);
     test_scene_invalidation();
+    check_partial_pool(15, 16);
+    check_partial_pool(0, 1);
+    state = (Sub){0};
     force_exhaust = 2; /* retire a fragmented pool and an exhausted pool, then retry */
     assert(alloc_set(post_set_layout, true));
-    assert(state.cur_pool == 2 && state.npools == 3);
+    assert(state.cur_pool == 0 && state.npools == 3);
     state.cur_pool = state.npools = 16;
     unsigned before = pools_created;
     assert(!alloc_set(post_set_layout, true));
@@ -249,6 +268,7 @@ static bool vk_frame_begin(const float black[4]) {
     assert(!acquired);
     acquires++;
     if (scenario == 1 && !changed) recreate();
+    if ((scenario == 4 && acquires == 3) || (scenario == 5 && acquires == 1)) recreate();
     if (scenario == 3 && acquires == 1) return false;
     acquired = true;
     return true;
@@ -256,7 +276,7 @@ static bool vk_frame_begin(const float black[4]) {
 static int vk_fg_frame(TexBackend *b, TexBackend **out, uint64_t *hold, uint64_t vsync) {
     out[0] = out[1] = b;
     *hold = 16;
-    return captured ? 2 : 0;
+    return captured && scenario != 5 ? 2 : 0;
 }
 static VkCommandBuffer vk_cmd(void) { return VK_NULL_HANDLE; }
 static void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float *pv) {
@@ -291,6 +311,10 @@ int main(void) {
     assert(acquires == 2 && generated == 1 && original == 1 && original_generation == 2 && resets == 1 && invalidations == 1);
     reset(3, true); simulate();
     assert(acquires == 2 && generated == 0 && original == 1 && resets == 1 && invalidations == 1);
+    reset(4, true); simulate();
+    assert(acquires == 3 && generated == 2 && original == 1 && original_generation == 2 && resets == 1 && invalidations == 1);
+    reset(5, true); simulate();
+    assert(acquires == 1 && generated == 0 && original == 1 && original_generation == 2 && resets == 1 && invalidations == 1);
     reset(1, false); simulate();
     assert(acquires == 3 && generated == 2 && original == 1 && !resets && !invalidations);
     return 0;
@@ -417,6 +441,7 @@ static void simulate(void) {
             "    uint64_t t0 = SDL_GetTicksNS();\n", "    (void)SDL_GetTicksNS();\n") + """
     if (have) {
         assert(acquired);
+        if (scenario == 4 || scenario == 5) assert(!g_present_at);
         original++;
         original_generation = swapchain_generation;
         vk_frame_end(NULL);

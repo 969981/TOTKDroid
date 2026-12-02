@@ -1523,8 +1523,9 @@ void renderer_wait_seq(uint64_t seq) {
 
 static VkDescriptorSet alloc_set(VkDescriptorSetLayout layout, bool optional) {
     Sub *s = sub();
-    for (;;) {
-        if (s->cur_pool == s->npools) {
+    // A failed fit for an optional set need not exhaust a pool for later original draws.
+    for (unsigned pool_index = s->cur_pool;; pool_index++) {
+        if (pool_index == s->npools) {
             if (s->npools == 16) {
                 if (optional) return VK_NULL_HANDLE;
                 FATAL("descriptor pools exhausted\n");
@@ -1542,7 +1543,7 @@ static VkDescriptorSet alloc_set(VkDescriptorSetLayout layout, bool optional) {
             s->pools[s->npools++] = pool;
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                          .descriptorPool = s->pools[s->cur_pool], .descriptorSetCount = 1, .pSetLayouts = &layout};
+                                          .descriptorPool = s->pools[pool_index], .descriptorSetCount = 1, .pSetLayouts = &layout};
         VkDescriptorSet set;
         uint64_t t0 = drvt_t0();
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
@@ -1552,7 +1553,7 @@ static VkDescriptorSet alloc_set(VkDescriptorSetLayout layout, bool optional) {
             if (r == VK_ERROR_DEVICE_LOST) VK_CHECK(r);
             return VK_NULL_HANDLE;
         }
-        s->cur_pool++;
+        if (!optional) s->cur_pool = pool_index + 1;
     }
 }
 
