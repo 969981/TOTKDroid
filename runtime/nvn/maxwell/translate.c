@@ -182,8 +182,9 @@ static const char *cbuf_ref(Ctx *c, int idx, int64_t off, const char *dyn, char 
     if (off + 16 > (int64_t)c->info->cbuf_size[idx]) c->info->cbuf_size[idx] = (uint32_t)((off + 16 + 255) & ~255);
     if (dyn) c->info->cbuf_dynamic |= 1u << idx;
     if (!dyn && idx < 18 && off >= 0 && (uint32_t)(off >> 4) + 1 > c->cbuf_need[idx]) c->cbuf_need[idx] = (uint32_t)(off >> 4) + 1;
-    // (maxwell_cb1_opaque: shader.h) n * (n + 1) is even: a zero, but only at run time
-    const char *z = dyn && idx == 1 && maxwell_cb1_opaque && c->glsl ? " + ((cb1[0][0] * (cb1[0][0] + 1u)) & 1u)" : "";
+    // (maxwell_cb1_opaque: shader.h) n * (n + 1) is even: a zero, but only at run time. In the top bit: as bit 0 a compiler
+    // sees that `idx << 2` leaves it clear and that `>> 4` drops it, and folds the pair as before
+    const char *z = dyn && idx == 1 && maxwell_cb1_opaque && c->glsl ? " + (((cb1[0][0] * (cb1[0][0] + 1u)) & 1u) << 31)" : "";
     if (dyn && off < 0) sprintf(buf, "cbr(cb%d, (%s) - %lldu%s)", idx, dyn, -(long long)off, z);  // (LDC's signed offsets)
     else if (dyn) sprintf(buf, "cbr(cb%d, (%s) + %lldu%s)", idx, dyn, (long long)off, z);
     else if (off < 0) sprintf(buf, "0u");  // (before the buffer: nothing there)
