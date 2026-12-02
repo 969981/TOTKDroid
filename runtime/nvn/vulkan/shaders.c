@@ -372,7 +372,7 @@ static const char *builtin_src(const char *name, int *stage) {
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
     if (!strcmp(name, "hud_encode.frag")) { *stage = STAGE_FRAGMENT; return hud_encode_glsl; }
-    if (!strcmp(name, "hud_compose.frag")) { *stage = STAGE_FRAGMENT; return hud_compose_glsl; }
+    if (!strcmp(name, "hud_decode.frag")) { *stage = STAGE_FRAGMENT; return hud_decode_glsl; }
     if (!strcmp(name, "post.vert")) {
         *stage = STAGE_VERTEX;
         return "#version 450\n"
