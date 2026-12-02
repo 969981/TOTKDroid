@@ -249,7 +249,7 @@ static sem_t bc_done;
 static int bc_par = -1;
 static void *bc_worker(void *arg) {
     int i = (int)(intptr_t)arg;
-    vk_fp_thread("vk-bcdec");
+    vk_host_thread_init("vk-bcdec");
     for (;;) {
         sem_wait(&bc_job[i].go);
         if (bc_job[i].bpp) bc_decode_rows(bc_job[i].bc, bc_job[i].blocks, bc_job[i].wb, bc_job[i].hb, bc_job[i].bsize, bc_job[i].out, bc_job[i].bpp);
@@ -1400,7 +1400,7 @@ static sem_t hash_done;
 static int hash_par = -1;
 static void *hash_worker(void *arg) {
     int i = (int)(intptr_t)arg;
-    vk_fp_thread("vk-hash");
+    vk_host_thread_init("vk-hash");
     for (;;) {
         sem_wait(&hash_job[i].go);
         hash_job[i].h = tex_hash_full(hash_job[i].p, hash_job[i].n);
@@ -1461,7 +1461,7 @@ static int tcheck_started;
 uint64_t prof_tex_helper_jobs, prof_tex_helper_hits;  // (LARECOMP_VK_PROF-style counters: queued, found differing)
 static void *tcheck_main(void *arg) {
     (void)arg;
-    vk_fp_thread("vk-tcheck");
+    vk_host_thread_init("vk-tcheck");
     pthread_mutex_lock(&tcheck_lock);
     for (;;) {
         while (tcheck_head == tcheck_tail) pthread_cond_wait(&tcheck_more, &tcheck_lock);

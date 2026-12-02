@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "vk.h"
+#include "replay.h"
 
 #define RP_INIT_CAP 1024       // (power of two; grows on > 50% load - BOTWRecomp c1a29d93: a hashed table, not a 512-entry scan)
 #define FB_MAX 8192            // (a power of two: open addressing)
@@ -283,10 +284,21 @@ void vk_rp_collect(uint64_t done) {
     pthread_mutex_unlock(&lock);
 }
 
+static bool classic_replay_enabled(void) {
+#ifdef __ANDROID__
+    return plat_mt6899_recording();
+#else
+    return false;
+#endif
+}
+
 // ---- begin / end
 void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
-                        VkSampleCountFlagBits samples) {
-    if (g_vk.dyn_render) { vkCmdBeginRendering(cb, ri); return; }
+                        VkSampleCountFlagBits samples, bool replay) {
+    if (g_vk.dyn_render) {
+        if (!replay || !rpCmdBeginRendering(cb, ri)) vkCmdBeginRendering(cb, ri);
+        return;
+    }
     RpKey k;
     memset(&k, 0, sizeof k);
     k.ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
@@ -323,11 +335,15 @@ void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
     if (!fb) return;  // (logged: the draws until vk_end_rendering are recorded outside a pass, and fail)
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                 .renderArea = ri->renderArea, .clearValueCount = nv, .pClearValues = clears};
-    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (replay && classic_replay_enabled()) rpCmdBeginClassic(cb, &bi);
+    else vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
 }
 
-void vk_end_rendering(VkCommandBuffer cb) {
-    if (g_vk.dyn_render) vkCmdEndRendering(cb);
-    else if (begun) vkCmdEndRenderPass(cb);
+void vk_end_rendering(VkCommandBuffer cb, bool replay) {
+    if (g_vk.dyn_render) {
+        if (replay) rpCmdEndRendering(cb); else vkCmdEndRendering(cb);
+    } else if (begun) {
+        if (replay && classic_replay_enabled()) rpCmdEndClassic(cb); else vkCmdEndRenderPass(cb);
+    }
     begun = false;
 }

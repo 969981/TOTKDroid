@@ -65,6 +65,9 @@ bool vk_async_on(void) {
         const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
         on = !e || atoi(e) != 0;
         const char *a = getenv("LARECOMP_VK_ASYNC_AHEAD");
+#ifdef __ANDROID__
+        if (!a && plat_mt6899_recording()) ahead = 2;
+#endif
         if (a && atoi(a) > 0) ahead = atoi(a);
         if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
     }
@@ -82,7 +85,7 @@ static uint64_t render_cpu_ns(void) {
 
 static void *render_main(void *arg) {
     (void)arg;
-    vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - vk_fpenv.h)
+    vk_host_thread_init("vk-render");  // (made from a game thread: its FPCR - vk_fpenv.h)
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
 #ifdef __ANDROID__
