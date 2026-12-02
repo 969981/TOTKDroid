@@ -43,6 +43,7 @@ extern RpReal rp_real;
 extern bool rp_on;  // packets now (vk_rp_latch: switched only with the ring empty, between submissions)
 void vk_rp_install(void);         // device.c, after compat_aliases: the checks in front of volk's pointers
 bool vk_rp_installed(void);
+bool vk_rp_enabled(void);
 void vk_rp_latch(bool want);      // exec.c, between submissions
 void vk_rp_drain_at(void *ra);    // until the replay thread has recorded every packet (ra: who asked, for the log)
 #define vk_rp_drain() vk_rp_drain_at(__builtin_return_address(0))
@@ -53,7 +54,7 @@ int vk_rp_tid(void);              // (the replay thread, for the ADPF session; 0
 // command buffer
 #define RP_WORDS (1u << 17)  // (1 MB: ~25,000 packets, several frames' worth of draws)
 enum { RP_WRAP, RP_U32, RP_FACE_U32, RP_STENCIL_OP, RP_DEPTH_BIAS, RP_BLEND, RP_VIEWPORT, RP_SCISSOR, RP_PIPE, RP_SETS,
-       RP_IB, RP_VB, RP_DRAW, RP_DRAW_IDX, RP_PUSH, RP_BEGIN_RENDERING, RP_END_RENDERING, RP_FULL_BARRIER, RP_DISPATCH, RP_COPY_I2B, RP_MEM_BARRIER, RP_VI };
+       RP_IB, RP_VB, RP_DRAW, RP_DRAW_IDX, RP_PUSH, RP_BEGIN_RENDERING, RP_END_RENDERING, RP_FULL_BARRIER, RP_DISPATCH, RP_COPY_I2B, RP_MEM_BARRIER, RP_VI, RP_BEGIN_CLASSIC, RP_END_CLASSIC };
 extern uint64_t rp_ring[RP_WORDS];
 extern uint64_t rp_w;  // the producer's position (published: rp_wpub, by rp_commit)
 extern uint64_t rp_free_end;  // (the producer's: where the ring was known free up to, the last time it looked)
@@ -263,6 +264,29 @@ static inline void rpCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layou
     rp_publish(n);
 }
 // ---- between passes (exec.c begin_pass / vk_end_pass, with dynamic rendering): the end, the full barrier, the begin
+// The guest classic-pass builder supplies at most eight colors and one depth/stencil view.
+static inline void rpCmdBeginClassic(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi) {
+    if (!rp_on || bi->pNext || bi->clearValueCount > 9) {
+        if (rp_on) vk_rp_drain();
+        vkCmdBeginRenderPass(cb, bi, VK_SUBPASS_CONTENTS_INLINE);
+        return;
+    }
+    uint32_t n = bi->clearValueCount, words = 6 + n * 2;
+    uint64_t *p = rp_reserve(words, cb);
+    p[0] = RP_HDR(RP_BEGIN_CLASSIC, words, n, 0);
+    p[2] = (uint64_t)(uintptr_t)bi->renderPass;
+    p[3] = (uint64_t)(uintptr_t)bi->framebuffer;
+    __builtin_memcpy(p + 4, &bi->renderArea, sizeof bi->renderArea);
+    if (n) __builtin_memcpy(p + 6, bi->pClearValues, n * sizeof(VkClearValue));
+    rp_publish(words);
+}
+static inline void rpCmdEndClassic(VkCommandBuffer cb) {
+    if (!rp_on) { vkCmdEndRenderPass(cb); return; }
+    uint64_t *p = rp_reserve(2, cb);
+    p[0] = RP_HDR(RP_END_CLASSIC, 2, 0, 0);
+    rp_publish(2);
+    rp_commit();
+}
 static inline void rpCmdEndRendering(VkCommandBuffer cb) {
     if (!rp_on) { vkCmdEndRendering(cb); return; }
     uint64_t *p = rp_reserve(2, cb);
@@ -335,6 +359,9 @@ static inline bool rpCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo
     return true;
 }
 #else
+#define rpCmdBeginClassic(cb, bi) vkCmdBeginRenderPass(cb, bi, VK_SUBPASS_CONTENTS_INLINE)
+#define rpCmdEndClassic vkCmdEndRenderPass
+static inline bool vk_rp_enabled(void) { return false; }
 #define rp_on false
 static inline bool rpCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) { (void)cb, (void)ri; return false; }
 #define rpCmdEndRendering vkCmdEndRendering

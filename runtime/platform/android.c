@@ -16,12 +16,14 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -34,6 +36,19 @@
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
+
+bool plat_mt6899_recording(void) {
+    static atomic_int cached;
+    int value = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!value) {
+        char board[PROP_VALUE_MAX] = {0};
+        __system_property_get("ro.board.platform", board);
+        const char *enable = getenv("LARECOMP_MT6899_RECORDING");
+        value = enable && atoi(enable) && !strcmp(board, "mt6899") ? 1 : -1;
+        atomic_store_explicit(&cached, value, memory_order_relaxed);
+    }
+    return value == 1;
+}
 
 // ---- the log in a file as well (Settings > Prelaunch > Driver compatibility, to send with a report; from
 // LASRecompAndroid): totkrecomp-log.txt in the folder the player picked (TOTKRecompAndroidActivity.openLog, the run
@@ -951,14 +966,23 @@ static void uclamp_min_thread(void) {
         LOG("[android] uclamp.min %d for the game's threads: %s\n", want, r ? strerror(errno) : "ok");
 }
 
+void plat_render_worker_affinity(void) {
+    if (!plat_mt6899_recording()) return;
+    // A Vulkan helper can be created by the pinned renderer. Use the app's normal CPU mask
+    // so parallel BC decoding, hashing and compilation do not serialize on the render core.
+    cpu_set_t app;
+    if (sched_getaffinity(getpid(), sizeof app, &app) == 0) sched_setaffinity(0, sizeof app, &app);
+}
+
 // The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
 // cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
 // 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
-// (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
-void plat_render_thread_pin(void) {
+// (vulkan/exec.c vk_low_ram) and the MT6899; LARECOMP_RENDER_BIG=1 / 0.
+static void pin_render_cores(bool replay) {
+    extern bool vk_rp_enabled(void);
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
-    if (e ? !atoi(e) : !vk_low_ram()) return;
+    if (e ? !atoi(e) : !vk_low_ram() && !plat_mt6899_recording()) return;
     long best = 0, mhz[64] = {0};
     int n = 0;
     for (int c = 0; c < 64; c++) {
@@ -974,15 +998,21 @@ void plat_render_thread_pin(void) {
     cpu_set_t set;
     CPU_ZERO(&set);
     int k = 0;
+    // Leave the prime core for NVN translation; the other high-performance cores
+    // record Vulkan commands. With replay disabled the renderer can use either group.
+    bool paired = plat_mt6899_recording() && vk_rp_enabled();
+    long threshold = plat_mt6899_recording() && (replay || !paired) ? best * 9 / 10 : best;
     for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
+        if (mhz[c] >= threshold && (!replay || mhz[c] < best)) {
             CPU_SET(c, &set);
             k++;
         }
     if (!best || k == 0 || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] %s thread on %d performance cores (peak %ld MHz): %s\n", replay ? "replay" : "render", k, best / 1000, r ? strerror(errno) : "ok");
 }
+void plat_render_thread_pin(void) { pin_render_cores(false); }
+void plat_replay_thread_pin(void) { pin_render_cores(true); }
 
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
