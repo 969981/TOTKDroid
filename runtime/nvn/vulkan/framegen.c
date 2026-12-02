@@ -296,7 +296,10 @@ static double refresh_s(void) {
 static int fg_compute_frame(TexBackend *b, HudLayerInput input, double *hold, TexBackend *gen[3]) {
     *hold = 0;
     bool hud_input = input == HUD_INPUT_SCENE;
-    if (!b || !b->image || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->samples != 1) return -1;
+    if (!b || !b->image || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->samples != 1) {
+        reset_history();
+        return -1;
+    }
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
@@ -325,9 +328,7 @@ static int fg_compute_frame(TexBackend *b, HudLayerInput input, double *hold, Te
     double tnow = now / 1e9;
     lsfg_plan plan = lsfg_pacer_plan(&F.pacer, LSFG_MAX_GENERATIONS, mult, 0, tnow);
     uint64_t count = F.count++;
-    int warm = plan.warm && count + 1 >= 2;
-    F.warm_streak = warm ? F.warm_streak + 1 : 0;
-    size_t ng = warm && F.warm_streak >= 2 ? plan.generations : 0;
+    size_t ng = lsfg_history_generations(&F.warm_streak, plan);
     if (ng > LSFG_MAX_GENERATIONS) ng = LSFG_MAX_GENERATIONS;
     // (one image a refresh: no more generated frames than the refreshes a game frame leaves room for)
     double r = refresh_s(), period = F.interval > 0 ? F.interval : 1.0 / 30;
@@ -335,15 +336,17 @@ static int fg_compute_frame(TexBackend *b, HudLayerInput input, double *hold, Te
     if (ng && r > 0) {
         double n = period / r;  // (30 fps on 120 Hz: 4; on 60 Hz: 2)
         size_t fit = n < 1.9 ? 0 : (size_t)(n + 0.1) - 1;
-        if (ng > fit) ng = fit, F.pacer.issued = ng;
+        if (ng > fit) ng = fit;
     }
+    F.pacer.issued = ng;
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);  // (the game's writes to its image)
     VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}},
                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}}};
     vkCmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                    VK_FILTER_NEAREST);
-    if (warm) lsfg_chain_shared(F.chain, cb, count);
+    if (ng) lsfg_chain_shared(F.chain, cb, count);
+    else if (plan.warm) lsfg_chain_prime(F.chain, cb, count);
     for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
     vk_full_barrier(cb);  // (the outputs, for decoding or the window's draws)
     for (size_t g = 0; g < ng; g++) gen[g] = &F.out[g];
@@ -374,6 +377,8 @@ void vk_fg_hud_finish(TexBackend *presented) {
     prepared.image = presented->image;
     prepared.valid = true;
 }
+
+void vk_fg_hud_discard(void) { reset_history(); }
 
 int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
     *hold = 0;

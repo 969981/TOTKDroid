@@ -2,7 +2,7 @@
 // it as a second public rendering API. All capture/replay work stays on the GPU.
 #if defined(__ANDROID__) && defined(TOTK_LSFG)
 #include "lsfg/lsfg.h"
-enum { HUD_ENCODED = 7, HUD_DECODED_FIRST = 8 };
+enum { HUD_ENCODED = POST_HUD_FIRST, HUD_DECODED_FIRST = HUD_ENCODED + 1 };
 _Static_assert(HUD_DECODED_FIRST + LSFG_MAX_GENERATIONS <= POST_IMAGES, "HUD post images exceed storage");
 typedef struct {
     __typeof__(ss) state;
@@ -137,8 +137,41 @@ static bool hud_fullscreen(const TexBackend *b) {
            ss.sc.extent.width == b->width && ss.sc.extent.height == b->height;
 }
 
+static const void *hud_transient_bytes(VkBuffer buffer, VkDeviceSize offset, uint64_t size) {
+    for (int i = 0; i < nchunks; i++)
+        if (chunks[i].buf == buffer && offset <= chunks[i].used && size <= chunks[i].used - offset)
+            return chunks[i].ptr + offset;
+    return NULL;
+}
+
+static bool hud_boundary_fullscreen(const Prog *pr, const Pipe *pp, const VkDynVi *vi, const void *indices,
+                                    bool indexed, uint32_t count, uint32_t inst, uint32_t first,
+                                    int32_t base_vertex, uint32_t base_inst, bool final_copy) {
+    if (!hud_record_boundary || !indexed || !indices || ss.it != VK_INDEX_TYPE_UINT16 ||
+        ss.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || ss.cull != VK_CULL_MODE_BACK_BIT ||
+        !pp->k.poly_fill || st.poly[1] != 1 || st.prim_restart) return false;
+    uint64_t size = final_copy ? 64 : 48;
+    const void *vertices = hud_transient_bytes(ss.vb[0], ss.vo[0], size);
+    if (!vertices) return false;
+    const void *matrix = NULL;
+    if (final_copy && hud_boundary_cb3.range >= 0x60)
+        matrix = hud_transient_bytes(hud_boundary_cb3.buffer, hud_boundary_cb3.offset + 0x20, 0x40);
+    uint64_t address = pr->code[0];
+    if (address < GUEST_LO || address >= GUEST_HI || GUEST_HI - address < 0x230) return false;
+    const TotkHudGeometry shape = {
+        .vertex_hash = hmix(1469598103934665603ull, (const void *)(uintptr_t)(address + 0x30), 0x200),
+        .stream_hash = hmix(1469598103934665603ull, vertices, size),
+        .count = count, .instances = inst, .first = first, .base_vertex = base_vertex, .base_instance = base_inst,
+        .attributes = pr->vi->attr_mask, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
+        .constant_buffers = pr->vi->cbuf_mask, .attribute0 = st.attrib[0], .attribute1 = st.attrib[1],
+        .stride0 = st.stream[0][0], .indices = indices, .transform = matrix, .indexed_triangles = true,
+    };
+    return totk_hud_geometry_matches(&shape, final_copy);
+}
+
 TexBackend *vk_hud_encode(TexBackend *scene) {
     TexBackend *encoded = post_image(HUD_ENCODED, scene->width, scene->height, VK_FORMAT_R8G8B8A8_UNORM);
+    if (!encoded) return NULL;
     VkImageView src[1] = {post_view(scene)};
     const float pc[8] = {0};
     post_pass(vk_cmd(), "hud_encode.frag", src, 1, encoded, pc, false);
@@ -152,10 +185,16 @@ static void hud_begin_scene(TexBackend *scene) {
         return;
     }
     if (!hud.generations) return;
+    for (int i = 0; i < hud.generations; i++) {
+        hud.decoded[i] = post_image(HUD_DECODED_FIRST + i, scene->width, scene->height, scene->format);
+        if (hud.decoded[i]) continue;
+        for (int j = 0; j < i; j++) post_image_discard(hud.decoded[j]);
+        hud_invalidate_target(hud.target);
+        return;
+    }
     const VkImageView original = post_view(scene);
     const float pc[8] = {0};
     for (int i = 0; i < hud.generations; i++) {
-        hud.decoded[i] = post_image(HUD_DECODED_FIRST + i, scene->width, scene->height, scene->format);
         VkImageView src[2] = {post_view(hud.encoded[i]), original};
         post_pass(vk_cmd(), "hud_decode.frag", src, 2, hud.decoded[i], pc, false);
     }
@@ -210,7 +249,7 @@ static bool hud_finish_draw(Prog *pr, VkSampler sampler, HudGpuDraw draw, VkForm
 }
 
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
-                           uint32_t writes, bool indexed, uint32_t count, uint32_t inst, uint32_t first,
+                           const void *indices, uint32_t writes, bool indexed, uint32_t count, uint32_t inst, uint32_t first,
                            int32_t base_vertex, uint32_t base_inst) {
     if (g_game_version != GAME_V_143 || !vk_fg_hud_enabled()) return;
     uint64_t frame = renderer_present_count();
@@ -232,8 +271,8 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
     if (!(writes & 1)) return;
     // Verified in Odin 3 captures: this draw composites scene+bloom, immediately
     // followed by NPC labels and the stamina wheel in the SAME rendering pass.
-    if (g_cur_fs_hash == 0x0dcc1cadc2817e2full && vk_texture_scale_group(target) == RS_OUT &&
-        target->format == 0x3f && count <= 6 && !st.rt.depth && !(pp->k.blend_on & 1) &&
+    if (g_cur_fs_hash == TOTK_HUD_SCENE_FS && vk_texture_scale_group(target) == RS_OUT &&
+        target->format == 0x3f && !st.rt.depth && !(pp->k.blend_on & 1) &&
         (pp->k.write_mask[0] & 7) == 7 &&
         st.viewport[0][0] == 0 && st.viewport[0][1] == 0 &&
         st.viewport[0][2] == target->width && st.viewport[0][3] == target->height) {
@@ -244,7 +283,8 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
         }
         TexBackend *b = target->backend;
         if (!b || b->layers != 1 || b->levels != 1 || b->samples != 1 || b->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-            b->format != pp->k.color[0] || !hud_fullscreen(b) || pr->fi->uses_discard) return;
+            b->format != pp->k.color[0] || !hud_fullscreen(b) || pr->fi->uses_discard ||
+            !hud_boundary_fullscreen(pr, pp, vi, indices, indexed, count, inst, first, base_vertex, base_inst, false)) return;
         vk_end_pass();
         hud.target = target;
         hud.target_image = b->image;
@@ -259,7 +299,7 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
         return;
     }
     if (hud.policy.phase != HUD_LAYER_COLLECTING) return;
-    bool final_copy = g_cur_fs_hash == 0x541c3f6c644a6d2aull;
+    bool final_copy = g_cur_fs_hash == TOTK_HUD_FINAL_FS;
     TexBackend *dst = target->backend;
     if (!dst || (target != hud.target && !final_copy)) return;
     HudGpuDraw draw = {.state = ss, .vi = *vi, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
@@ -274,7 +314,8 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
         hud_layer_output_size(hud.extent.width, hud.extent.height, dst->width, dst->height) &&
         dst->layers == 1 && dst->levels == 1 && pp->k.write_mask[0] == 0xF && hud_fullscreen(dst) && !pr->fi->uses_discard &&
         !st.rt.depth && !(pp->k.blend_on & 1) && hud_simple_draw(pr, pp, true) && hud_copy_source(pr, textures)) {
-        if (hud.policy.draws && hud_finish_draw(pr, textures[0].sampler, draw, pp->k.color[0]) &&
+        if (hud.policy.draws && hud_boundary_fullscreen(pr, pp, vi, indices, indexed, count, inst, first, base_vertex, base_inst, true) &&
+            hud_finish_draw(pr, textures[0].sampler, draw, pp->k.color[0]) &&
             hud_layer_finish(&hud.policy, frame, (uint64_t)(uintptr_t)hud.target, vk_pending_seq())) {
             hud.output = target;
             hud.output_image = dst->image;
@@ -345,7 +386,9 @@ static void hud_capture_reset(void) {}
 static void hud_invalidate_target(NvnTexture *t) { (void)t; }
 static void hud_invalidate_storage_images(int stage, ShaderInfo *info) { (void)stage; (void)info; }
 static void hud_after_draw(Prog *p, Pipe *pp, const VkDynVi *v, const VkDescriptorImageInfo *t,
-                           uint32_t writes, bool ix, uint32_t n, uint32_t inst, uint32_t first, int32_t base, uint32_t bi) {
-    (void)p; (void)pp; (void)v; (void)t; (void)writes; (void)ix; (void)n; (void)inst; (void)first; (void)base; (void)bi;
+                           const void *indices, uint32_t writes, bool ix, uint32_t n, uint32_t inst, uint32_t first,
+                           int32_t base, uint32_t bi) {
+    (void)p; (void)pp; (void)v; (void)t; (void)indices; (void)writes;
+    (void)ix; (void)n; (void)inst; (void)first; (void)base; (void)bi;
 }
 #endif

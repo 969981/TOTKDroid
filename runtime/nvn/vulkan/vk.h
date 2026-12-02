@@ -113,6 +113,7 @@ bool vk_hud_present_ready(struct TexBackend *presented);
 void vk_hud_report(bool ready, int generated);
 int vk_fg_hud_generate(struct TexBackend *scene, struct TexBackend *generated[3]);
 void vk_fg_hud_finish(struct TexBackend *presented);
+void vk_fg_hud_discard(void);
 #endif
 #endif
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)

@@ -34,6 +34,17 @@ typedef struct { size_t generations; int warm; } lsfg_plan;
 lsfg_plan lsfg_pacer_plan(lsfg_pacer *p, size_t capacity, int multiplier, int target_rate, double now);
 void lsfg_pacer_reset(lsfg_pacer *p);
 
+enum { LSFG_ALPHA_HISTORY = 3 };
+// Beta reads every alpha slot, so a gap requires three consecutive alpha writes.
+static inline size_t lsfg_history_generations(uint32_t *warm_frames, lsfg_plan plan) {
+    if (!plan.warm) {
+        *warm_frames = 0;
+        return 0;
+    }
+    if (*warm_frames < LSFG_ALPHA_HISTORY) ++*warm_frames;
+    return *warm_frames == LSFG_ALPHA_HISTORY ? plan.generations : 0;
+}
+
 // ---------- The chain (lsfg_chain.c), Vulkan; needs the replay's device (vka.h) ----------
 #ifdef VK_VERSION_1_0
 enum { LSFG_MAX_GENERATIONS = 3, LSFG_GENERATION_SLOTS = LSFG_MAX_GENERATIONS * (LSFG_MAX_GENERATIONS + 1) / 2 };
@@ -42,6 +53,7 @@ typedef struct lsfg_chain lsfg_chain;
 lsfg_chain *lsfg_chain_new(const lsfg_modules *mods, VkExtent2D ext, float flow_scale, VkImage outs[LSFG_MAX_GENERATIONS], VkImageView out_views[LSFG_MAX_GENERATIONS]);
 void lsfg_chain_free(lsfg_chain *c);   // the GPU must be done with it
 VkImage lsfg_chain_input(lsfg_chain *c, uint64_t count);   // the image game frame count is copied into (GENERAL layout)
+void lsfg_chain_prime(lsfg_chain *c, VkCommandBuffer cb, uint64_t count);  // mipmaps and this frame's alpha slot
 void lsfg_chain_shared(lsfg_chain *c, VkCommandBuffer cb, uint64_t count);                            // after the copy: mipmaps, alpha, beta of frame count
 void lsfg_chain_generate(lsfg_chain *c, VkCommandBuffer cb, uint64_t count, size_t ngen, size_t gen);  // generation gen of ngen between frames count - 1 and count, into outs[gen]
 #endif

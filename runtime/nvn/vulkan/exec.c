@@ -42,6 +42,11 @@
 #include "../../settings.h"
 #include "../../paths.h"
 #include "hud_layer_policy.h"
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+#include "hud_geometry.h"
+static bool hud_record_boundary;
+static VkDescriptorBufferInfo hud_boundary_cb3;
+#endif
 
 // LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
 static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
@@ -9050,6 +9055,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         } else if (is_ubo(b->type) && b->binding < 17) {
             uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+            if (hud_record_boundary && stage == 0 && b->binding == 3) hud_boundary_cb3 = bi[n];
+#endif
             if (prof > 0) prof_cbuf += plat_now_ns() - tc_;
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
@@ -9500,8 +9508,30 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 
 static void draw_(CmdRec *r, bool indexed);
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
-                           uint32_t writes, bool indexed, uint32_t count, uint32_t inst, uint32_t first,
+                           const void *indices, uint32_t writes, bool indexed, uint32_t count, uint32_t inst, uint32_t first,
                            int32_t base_vertex, uint32_t base_inst);
+
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+static bool hud_snapshot_vertices(int stream, VkSpan *span, VkSpan indices, VkIndexType type, uint32_t count,
+                                  int32_t base_vertex, uint32_t base_instance, uint32_t instances) {
+    if (!hud_record_boundary || stream != 0 || type != VK_INDEX_TYPE_UINT16 || !indices.ptr ||
+        base_vertex || base_instance || instances != 1) return false;
+    Range v = st.vbuf[stream];
+    bool final_copy = g_cur_fs_hash == TOTK_HUD_FINAL_FS;
+    uint64_t size = final_copy ? 64 : 48;
+    if (v.size != size || v.addr < GUEST_LO || v.addr >= GUEST_HI || size > GUEST_HI - v.addr ||
+        vc_any_gpu(v.addr, size) || (bcopy_npend && bcopy_pending(v.addr, v.addr + size))) return false;
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    if (gcopy_mode && gres_vertex(v.addr, size, &buffer, &offset)) return false;
+    // Bind the validated CPU-authored bytes so an imported vertex buffer cannot change the mesh after this check.
+    uint8_t vertices[64];
+    memcpy(vertices, (const void *)(uintptr_t)v.addr, size);
+    if (!totk_hud_mesh_matches(hmix(1469598103934665603ull, vertices, size), indices.ptr, count, final_copy)) return false;
+    *span = vk_transient_copy(vertices, size, 16);
+    return true;
+}
+#endif
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
 static void skip_note(const char *what) {
@@ -10296,6 +10326,12 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
     memset(cbw_patch, 0, sizeof cbw_patch);  // (cbwin_bind fills them while the sets are written)
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    hud_record_boundary = indexed && (g_cur_fs_hash == TOTK_HUD_SCENE_FS || g_cur_fs_hash == TOTK_HUD_FINAL_FS) &&
+                          g_game_version == GAME_V_143 && st.rt.ncolor == 1 && st.rt.color[0] &&
+                          vk_texture_scale_group(st.rt.color[0]) == RS_OUT && vk_fg_hud_enabled();
+    hud_boundary_cb3 = (VkDescriptorBufferInfo){0};
+#endif
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
@@ -10490,7 +10526,12 @@ static void draw_(CmdRec *r, bool indexed) {
         if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
-        } else {
+        }
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+        else if (!hud_snapshot_vertices(s, &sp, ib, itype_vk, icount, base_vertex, base_inst, inst)) {
+#else
+        else {
+#endif
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
@@ -10621,7 +10662,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     pass_written |= draw_w;
-    hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
+    hud_after_draw(pr, pp, &cur_vi, fii, ib.ptr, draw_w, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
     stat_draws++;
     cum_draws++;
@@ -11293,16 +11334,18 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
 // 7-10: the encoded LSFG input and three separate generated scenes for HUD replay.
-enum { POST_IMAGES = 11 };
+enum { POST_HUD_FIRST = 7, POST_IMAGES = 11 };
+static void post_image_discard(TexBackend *d) {
+    if (!d->image) return;
+    vk_views_forget(d);
+    vk_defer_image(d->image, d->mem);
+    memset(d, 0, sizeof *d);
+}
+
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
-    if (d->image && (d->width != w || d->height != h || d->format != f)) {
-        vk_views_forget(d);
-        vk_defer_image(d->image, d->mem);
-        d->image = VK_NULL_HANDLE;
-        d->mem = VK_NULL_HANDLE;
-    }
+    if (d->image && (d->width != w || d->height != h || d->format != f)) post_image_discard(d);
     if (!d->image) {
         // (the scene's EASU output, A2B10G10R10: compressed (UBWC) on Turnip, RCAS's texelFetch of it read 16x4 blocks
         // of zeros - black dashes in the grass, about one a frame on the Adreno 830; uncompressed with a mutable
@@ -11314,7 +11357,17 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+        VkImage image;
+        VmaAllocation mem;
+        VkResult result = vmaCreateImage(g_vk.vma, &ci, &ai, &image, &mem, NULL);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && i >= POST_HUD_FIRST) {
+            static int warnings;
+            if (warnings++ < 4) LOG("[lsfg-hud] image %ux%u format %d allocation failed: %d\n", w, h, f, result);
+            return NULL;
+        }
+        VK_CHECK(result);
+        d->image = image;
+        d->mem = mem;
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
