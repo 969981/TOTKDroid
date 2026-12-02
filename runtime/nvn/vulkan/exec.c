@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -7400,13 +7401,31 @@ static void gfast_finish(VkCommandBuffer cb) {
 // drawn by a vertex shader that reads its vertices that way (nothing of it showed).
 // (shadow, bseq: the arena's; pre: outside it, the range as it was when copied for the GPU - gcopy_back_changed)
 typedef struct { const uint8_t *src; uint64_t addr, len, seq; uint8_t *shadow; const uint64_t *bseq; uint8_t *pre; const uint32_t *wseq; } GcBack;
-#define GC_BACK_MAX 1024  // (full, a store never reached guest memory, silently: gc_back_full)
-static GcBack gc_back[GC_BACK_MAX];
-static int gc_nback;
-static void gc_back_full(uint64_t lo, uint64_t len) {
-    static unsigned n;
-    if (n++ < 20 || !(n & 255)) LOG("[gcopy] no room for a store's write-back: %llx, %llu bytes lost (%u so far)\n",
-                                    (unsigned long long)lo, (unsigned long long)len, n);
+static GcBack *gc_back;
+static int gc_nback, gc_back_capacity;
+
+// Called with gc_lock held. Every queued entry owns a store that must reach guest memory.
+static void append_writeback(GcBack entry) {
+    if (gc_nback == gc_back_capacity) {
+        if (gc_back_capacity > INT_MAX / 2) FATAL("too many pending GPU writebacks\n");
+        int capacity = gc_back_capacity ? gc_back_capacity * 2 : 1024;
+        GcBack *larger = realloc(gc_back, (size_t)capacity * sizeof *gc_back);
+        if (!larger) FATAL("cannot allocate %d pending GPU writebacks\n", capacity);
+        gc_back = larger;
+        gc_back_capacity = capacity;
+    }
+    gc_back[gc_nback++] = entry;
+}
+
+// Partial overlaps stay ordered. All exact repeats in the same submission share
+// the final contents of the same resident slot, even with other entries in between.
+static void append_resident_writeback(GcBack entry) {
+    for (int i = gc_nback - 1; i >= 0 && gc_back[i].seq == entry.seq; i--) {
+        if (gc_back[i].src == entry.src && gc_back[i].addr == entry.addr &&
+            gc_back[i].len == entry.len && gc_back[i].shadow == entry.shadow)
+            return;
+    }
+    append_writeback(entry);
 }
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -8167,15 +8186,8 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             // guest memory (gcopy_retire, at the game's waits)
             pthread_mutex_lock(&gc_lock);
             const uint8_t *bs = ga_ptr + e->off + (lo - e->lo);
-            bool queued = false;  // (each storing draw queued the same range again)
-            for (int q = gc_nback - 1; q >= 0 && !queued && gc_back[q].seq == vk_pending_seq(); q--)
-                queued = gc_back[q].src == bs && gc_back[q].len == hi - lo;
-            if (queued) {}
-            else if (gc_nback == GC_BACK_MAX) gc_back_full(HEAP_BASE + lo, hi - lo);
-            else
-                gc_back[gc_nback++] = (GcBack){ga_ptr + e->off + (lo - e->lo), HEAP_BASE + lo, hi - lo, vk_pending_seq(),
-                                               e->shadow + (lo - e->lo), e->bseq + (lo - e->lo) / 256, NULL,
-                                               e->wseq + (lo - e->lo) / 4};
+            append_resident_writeback((GcBack){.src = bs, .addr = HEAP_BASE + lo, .len = hi - lo, .seq = vk_pending_seq(),
+                .shadow = e->shadow + (lo - e->lo), .bseq = e->bseq + (lo - e->lo) / 256, .wseq = e->wseq + (lo - e->lo) / 4});
             pthread_mutex_unlock(&gc_lock);
             continue;
         }
@@ -8224,6 +8236,9 @@ static void gres_reset(void) {
     gres_gen++;
     pthread_mutex_lock(&gc_lock);
     for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
+    free(gc_back);
+    gc_back = NULL;
+    gc_back_capacity = 0;
     gc_nback = 0;  // (their shadow / bseq pointers and guest addresses belong to the boot being torn down)
     pthread_mutex_unlock(&gc_lock);
     for (int i = 0; i < ga_nres; i++) { free(ga_res[i].shadow); free(ga_res[i].bseq); free(ga_res[i].wseq); }
@@ -8456,11 +8471,11 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
             if (whole < 0) whole = getenv("LARECOMP_GCOPY_WHOLE") && atoi(getenv("LARECOMP_GCOPY_WHOLE"));
             uint8_t *pre = whole ? NULL : malloc(len);
             if (pre) memcpy(pre, (const uint8_t *)gc_span.ptr + off, len);
+            if (!whole && !pre) FATAL("cannot preserve original GPU writeback bytes\n");
             pthread_mutex_lock(&gc_lock);
-            bool room = gc_nback < GC_BACK_MAX && (pre || whole);
-            if (room) gc_back[gc_nback++] = (GcBack){(const uint8_t *)gc_span.ptr + off, HEAP_BASE + r[i].lo, len, seq, NULL, NULL, pre};
+            append_writeback((GcBack){.src = (const uint8_t *)gc_span.ptr + off, .addr = HEAP_BASE + r[i].lo,
+                                      .len = len, .seq = seq, .pre = pre});
             pthread_mutex_unlock(&gc_lock);
-            if (!room) gc_back_full(HEAP_BASE + r[i].lo, len), free(pre);
         }
         off += (len + 255) & ~255ull;
     }
