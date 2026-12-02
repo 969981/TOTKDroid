@@ -4868,24 +4868,26 @@ static bool bump_due(uint32_t *bump_frame) {
     *bump_frame = f ? f : 1;
     return true;
 }
-static bool bump_queue(pthread_mutex_t *lock, Job **head, Job **tail, void *arg) {
+static bool bump_queue(pthread_mutex_t *lock, pthread_cond_t *cond, Job **head, Job **tail, void *arg) {
     Job *j = mw_job_steal(lock, head, tail, arg);
     if (!j) return false;  // (running, done, or never queued)
     pthread_mutex_lock(lock);
     j->next = *head;
     *head = j;
     if (!*tail) *tail = j;
+    pthread_cond_signal(cond);
     pthread_mutex_unlock(lock);
     return true;
 }
 static void build_bump(Pipe *pp) {
     if (!build_bump_on() || !bump_due(&pp->bump_frame)) return;
-    bump_queue(&jobs_lock, &jobs_head, &jobs_tail, pp);
+    bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, pp);
 }
 static void prog_bump(Prog *p) {
     if (!p || !build_bump_on() || !bump_due(&p->bump_frame)) return;
     atomic_store_explicit(&p->urgent, 1, memory_order_relaxed);
-    if (!bump_queue(&jobs_lock, &jobs_head, &jobs_tail, p)) bump_queue(&tjobs_lock, &tjobs_head, &tjobs_tail, p);
+    if (!bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, p))
+        bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
 }
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
