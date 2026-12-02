@@ -1207,7 +1207,9 @@ static bool pass_elide_on(void) {  // opt-in (LARECOMP_BARRIER_ELIDE=1): elide p
 }
 void vk_full_barrier(VkCommandBuffer cb) {
     vtx_hazard = true;  // (begin_pass clears it after its own)
-    pass_dirty_clear();
+    // (not one in the upload buffer: it runs before the main buffer, so before the open pass too - a pass the elision
+    // left unbarriered still needs the next one)
+    if (cb != subs[cur_sub].upload) pass_dirty_clear();
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
@@ -3082,6 +3084,7 @@ static bool no_chunks_now(void) {
     extern bool framepace_in_menu(void);
     return !keep && framepace_in_menu();
 }
+static NvnTexture *alias_peek(NvnTexture *t);
 static bool pass_dirty_has_tex(const NvnTexture *t) {
     if (!t || !t->backend) return false;
     VkImage img = ((const TexBackend *)t->backend)->image;
@@ -5434,6 +5437,14 @@ static NvnTexture *alias_read(NvnTexture *t) {
             alias_drop(i);
             return t;
         }
+    return t;
+}
+
+// the texture alias_read will give for t, without marking the alias read or dropping it (BARRIER_ELIDE's read checks)
+static NvnTexture *alias_peek(NvnTexture *t) {
+    if (!t) return t;
+    for (int i = 0; i < naliases; i++)
+        if (aliases[i].dst == t) return alias_valid(&aliases[i]) ? aliases[i].src : t;
     return t;
 }
 
@@ -10098,11 +10109,11 @@ static void draw_(CmdRec *r, bool indexed) {
         if (pass_elide_on() && pass_ndirty_tex > 0) {
             bool rd = pr->vi->uses_gmem || pr->fi->uses_gmem;
             for (int ti = 0; !rd && ti < pr->fi->ntex; ti++) {
-                NvnTexture *t = shader_texture_object(1, &pr->fi->tex[ti]);
+                NvnTexture *t = alias_peek(shader_texture_object(1, &pr->fi->tex[ti]));
                 if (t && pass_dirty_has_tex(t)) rd = true;
             }
             for (int ti = 0; !rd && ti < pr->vi->ntex; ti++) {
-                NvnTexture *t = shader_texture_object(0, &pr->vi->tex[ti]);
+                NvnTexture *t = alias_peek(shader_texture_object(0, &pr->vi->tex[ti]));
                 if (t && pass_dirty_has_tex(t)) rd = true;
             }
             if (rd) {
@@ -10126,7 +10137,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 ShaderInfo *si = stg ? pr->fi : pr->vi;
                 for (int ti = 0; ti < si->ntex; ti++) {
                     if (stg == 1 && si->tex[ti].is_image) pass_force_barrier_next = true;  // (an image it may store to)
-                    NvnTexture *t = shader_texture_object(stg, &si->tex[ti]);
+                    NvnTexture *t = alias_peek(shader_texture_object(stg, &si->tex[ti]));  // (what stage_set samples)
                     if (!t || !t->backend) { pass_force_barrier_next = true; continue; }
                     if (pass_read_has(t)) continue;
                     if (pass_nread_tex == PASS_DIRTY_MAX) { pass_force_barrier_next = true; continue; }
