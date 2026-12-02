@@ -50,7 +50,7 @@ int vk_ab(const char *what);
 static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 static void hud_invalidate_target(NvnTexture *target);
 static void hud_capture_reset(void);
-static bool hud_capture_tracking(void);
+static void hud_invalidate_storage_images(int stage, ShaderInfo *info);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
@@ -5348,6 +5348,7 @@ static bool alias_make(NvnTexture *src, NvnTexture *dst, TexBackend *s, TexBacke
 
 // textures.c: t is being freed - an alias source hands its contents over first
 void vk_alias_texture_destroyed(NvnTexture *t) {
+    hud_invalidate_target(t);
     for (int i = nstale - 1; i >= 0; i--) if (stale[i].dst == t) stale[i] = stale[--nstale];
     if (naliases) alias_before_write(t, 0, "freed");  // (before the rest: it may leave a new stale destination of t's)
     for (int i = nstale - 1; i >= 0; i--)  // a stale destination goes: nothing to do; its source goes: it catches up now
@@ -8804,6 +8805,9 @@ static int compute_reset(void);  // (below compute_program)
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
     hud_capture_reset();
+#ifdef __ANDROID__
+    vk_fg_reset();
+#endif
     jobs_drain();
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
@@ -9340,9 +9344,6 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         if (cp && wait_cs) wait_built_job(&cp->p.state, NULL, cp, cp->code_addr);
     }
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
-    if (hud_capture_tracking())
-        for (int i = 0; i < cp->si->ntex; i++)
-            if (cp->si->tex[i].is_image) hud_invalidate_target(shader_texture_object(5, &cp->si->tex[i]));
     {   extern uint64_t nvn_watch_texaddr(void);  // (and the images it stores to)
         uint64_t wa = nvn_watch_texaddr();
         for (int i = 0; wa && i < cp->si->ntex; i++) {
@@ -9368,6 +9369,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         for (int i = 0; i < nskip; i++)
             if (st.program->stages[5].code_addr == skip[i]) { stat_skipped++; return; }
     }
+    hud_invalidate_storage_images(5, cp->si);
     if (cp->si->uses_gmem && getenv("LARECOMP_LOG_CS_SBUF")) {  // (debug) the storage buffers bound to gmem dispatches
         static uint64_t seen_cs[16];
         static int seen_n[16];
@@ -9498,7 +9500,7 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 
 static void draw_(CmdRec *r, bool indexed);
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
-                           bool indexed, uint32_t count, uint32_t inst, uint32_t first,
+                           uint32_t writes, bool indexed, uint32_t count, uint32_t inst, uint32_t first,
                            int32_t base_vertex, uint32_t base_inst);
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
@@ -10619,7 +10621,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     pass_written |= draw_w;
-    hud_after_draw(pr, pp, &cur_vi, fii, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
+    hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
     stat_draws++;
     cum_draws++;

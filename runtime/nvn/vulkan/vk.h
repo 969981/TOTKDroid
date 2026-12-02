@@ -102,13 +102,19 @@ uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
-// Experimental TOTK HUD split, opt-in with LARECOMP_LSFG_HUD=1.
-// Both calls record GPU work; NULL/false means use ordinary full-frame generation.
+// TOTK HUD capture prepares scene-only generation inside the original draw list.
 struct TexBackend;
+#ifdef __ANDROID__
+void vk_fg_reset(void);
+#ifdef TOTK_LSFG
+bool vk_fg_hud_enabled(void);
 struct TexBackend *vk_hud_scene(struct TexBackend *presented);
 bool vk_hud_compose(struct TexBackend *generated);
 bool vk_hud_present_ready(struct TexBackend *presented);
+void vk_hud_report(bool ready, int generated);
 void vk_fg_prepare(struct TexBackend *presented);
+#endif
+#endif
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.

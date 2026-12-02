@@ -16,6 +16,7 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "../lsfg_hud_common/menu.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
@@ -681,6 +682,9 @@ static void tab_display(void) {
             if (v > 0) g_settings.lsfg_mult = v + 1;
         }
         if (g_settings.lsfg) {
+            opt_indent(1);
+            if (lsfg_hud_menu(&g_settings.lsfg_hud)) settings_save();
+            opt_indent(-1);
             static const char *fl[] = {"Auto", "25%", "50%", "75%", "100%"};
             static const int flv[] = {0, 25, 50, 75, 100};
             int k = 0;

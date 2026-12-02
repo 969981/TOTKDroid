@@ -81,10 +81,12 @@ android {
 
     buildTypes {
         getByName("debug") {
-            // Side-by-side installation for the opt-in HUD separation experiment.
-            if (providers.gradleProperty("totkHudTest").getOrElse("false") == "true") {
-                applicationIdSuffix = ".hudtest"
-                versionNameSuffix = "-hudtest"
+            // A separate application ID keeps HUD test data isolated.
+            providers.gradleProperty("lsfgHudTestSuffix").orNull?.let { suffix ->
+                require(suffix.matches(Regex("[a-z][a-z0-9]*"))) {
+                    "lsfgHudTestSuffix must match [a-z][a-z0-9]*"
+                }
+                applicationIdSuffix = ".$suffix"
             }
         }
         getByName("release") {

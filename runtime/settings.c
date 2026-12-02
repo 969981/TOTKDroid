@@ -32,6 +32,7 @@ Settings g_settings = {
     .rumble = 100,
     .game_fxaa = 1,
     .shadows = true,
+    .lsfg_hud = false,
     .lsfg_mult = 2,
     .lsfg_flow = 75,
 #ifdef __ANDROID__
@@ -224,6 +225,7 @@ void settings_reset_defaults(void) {
     g_settings.movie_audio = d->movie_audio;
     g_settings.show_fps = d->show_fps;
     g_settings.lsfg = d->lsfg;
+    g_settings.lsfg_hud = d->lsfg_hud;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
     g_settings.motion = d->motion;
@@ -284,6 +286,7 @@ void settings_load(void) {
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
         else if (!strcmp(key, "lsfg")) g_settings.lsfg = atoi(val) != 0;
+        else if (!strcmp(key, "lsfg_hud")) g_settings.lsfg_hud = atoi(val) != 0;
         else if (!strcmp(key, "lsfg_mult")) g_settings.lsfg_mult = atoi(val) < 2 ? 2 : atoi(val) > 4 ? 4 : atoi(val);
         else if (!strcmp(key, "lsfg_flow")) g_settings.lsfg_flow = atoi(val) <= 0 ? 0 : atoi(val) < 25 ? 25 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
@@ -414,7 +417,8 @@ void settings_save(void) {
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
-    fprintf(f, "lsfg = %d\nlsfg_mult = %d\nlsfg_flow = %d\n", g_settings.lsfg, g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "lsfg = %d\nlsfg_hud = %d\nlsfg_mult = %d\nlsfg_flow = %d\n",
+            g_settings.lsfg, g_settings.lsfg_hud, g_settings.lsfg_mult, g_settings.lsfg_flow);
     fprintf(f, "rumble = %d\n", g_settings.rumble);
     fprintf(f, "shadow_res = %d\n", g_settings.shadow_res);
     fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa);

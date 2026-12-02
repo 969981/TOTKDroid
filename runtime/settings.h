@@ -40,7 +40,7 @@ typedef struct {
     bool show_fps;
     // Frame generation (Lossless Scaling's LSFG, the player's own Lossless.dll: nvn/vulkan/framegen.c): on, images per
     // game frame (2-4), the motion estimation's resolution (0 the game's own, or 25-100 %)
-    bool lsfg;
+    bool lsfg, lsfg_hud;  // interpolate only the scene when HUD separation is enabled
     int lsfg_mult, lsfg_flow;
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int rumble;           // the game's vibration, % strength (0 off) on the controller, or the phone without one (hle/input.c)
