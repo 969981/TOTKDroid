@@ -7533,6 +7533,21 @@ static void ga_back_words(uint8_t *g, const uint8_t *now, uint8_t *sh, uint64_t 
     }
 }
 
+static bool resident_lookup_cache_on(void) {
+#ifdef __ANDROID__
+    static atomic_int cached;
+    int value = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!value) {
+        const char *option = getenv("LARECOMP_VK_RESIDENT_LOOKUP_CACHE");
+        value = option && atoi(option) ? 1 : -1;
+        atomic_store_explicit(&cached, value, memory_order_relaxed);
+    }
+    return value > 0;
+#else
+    return false;
+#endif
+}
+
 static void gcopy_retire(uint64_t done) {
     uint64_t lagged;
     {   // LARECOMP_GC_LAG=<n> (test): stores land n submissions late, as on a slow GPU
@@ -7558,6 +7573,15 @@ static void gcopy_retire(uint64_t done) {
             const uint8_t *src = gc_back[i].src;
             ga_invalidate(src, gc_back[i].len);
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
+                // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
+                if (resident_lookup_cache_on() && !(b & 4095) && gc_back[i].len - b >= 4096) {
+                    int k = 0;
+                    while (k < 16 && gc_back[i].bseq[b / 256 + k] <= gc_back[i].seq) k++;
+                    if (k == 16 && !memcmp(src + b, sh + b, 4096)) {
+                        b += 4096 - 256;
+                        continue;
+                    }
+                }
                 uint64_t n = gc_back[i].len - b < 256 ? gc_back[i].len - b : 256;
                 // (a block the CPU's newer data was uploaded into after this submission: the shadow is that data
                 // already while the slot may not have it yet - comparing them took the slot's older bytes for the
@@ -7724,6 +7748,12 @@ static void gres_sync(GaRes *e) {
     uint64_t len = e->hi - e->lo;
     VkCommandBuffer barrier_cb = VK_NULL_HANDLE;
     for (uint64_t b = 0; b < len;) {
+        // Learned ranges are usually unchanged. Compare a page at once while retaining
+        // 256-byte copy and writeback ownership for pages with any differences.
+        if (resident_lookup_cache_on() && !(b & 4095) && len - b >= 4096 && !memcmp(g + b, e->shadow + b, 4096)) {
+            b += 4096;
+            continue;
+        }
         if (!memcmp(g + b, e->shadow + b, 256)) { b += 256; continue; }
         uint64_t s0 = b;
         while (b < len && memcmp(g + b, e->shadow + b, 256)) b += 256;
@@ -8025,19 +8055,33 @@ static uint64_t ga_load_copy(uint64_t at, uint64_t size) {
     return off;
 }
 
+// The plan and its emission look up the same starts for thousands of draws. Both the containing
+// slot and the end of a gap stay valid until a resident slot is created, merged or released.
+typedef struct { uint64_t at, end, gen; GaRes *slot; } GaLookup;
+static const GaLookup *gres_lookup(uint64_t at) {
+    static GaLookup cache[256];
+    GaLookup *hit = &cache[((at >> 8) ^ (at >> 18) ^ (at >> 28)) & 255];
+    if (resident_lookup_cache_on() && hit->end && hit->gen == gres_gen && hit->at == at) return hit;
+    *hit = (GaLookup){at, UINT64_MAX, gres_gen, NULL};
+    for (int k = 0; k < ga_nres; k++) {
+        GaRes *e = &ga_res[k];
+        if (!e->live) continue;
+        if (e->lo <= at && at < e->hi) {
+            hit->slot = e;
+            hit->end = e->hi;
+            break;
+        }
+        if (e->lo > at && e->lo < hit->end) hit->end = e->lo;
+    }
+    return hit;
+}
+
 // The table entries a load range takes (gres_prepare: its resident parts and the gaps between them, one each)
 static int gres_need(uint64_t lo, uint64_t hi) {
     int n = 0;
     for (uint64_t at = lo; at < hi; n++) {
-        GaRes *in = NULL;
-        uint64_t next = hi;
-        for (int k = 0; k < ga_nres; k++) {
-            GaRes *e = &ga_res[k];
-            if (!e->live) continue;
-            if (e->lo <= at && at < e->hi) { in = e; break; }
-            if (e->lo > at && e->lo < next) next = e->lo;
-        }
-        at = in ? (hi < in->hi ? hi : in->hi) : next;
+        uint64_t end = gres_lookup(at)->end;
+        at = end < hi ? end : hi;
     }
     return n;
 }
@@ -8136,16 +8180,11 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             continue;
         }
         for (uint64_t at = lo; at < hi;) {  // loads: resident parts from their slots, the rest copied
-            GaRes *in = NULL;
-            uint64_t next = hi;
-            for (int k = 0; k < ga_nres; k++) {
-                GaRes *e = &ga_res[k];
-                if (!e->live) continue;
-                if (e->lo <= at && at < e->hi) { in = e; break; }
-                if (e->lo > at && e->lo < next) next = e->lo;
-            }
+            const GaLookup *lookup = gres_lookup(at);
+            GaRes *in = lookup->slot;
+            uint64_t next = lookup->end < hi ? lookup->end : hi;
             if (in) {
-                uint64_t end = hi < in->hi ? hi : in->hi;
+                uint64_t end = next;
                 if (end < hi && n == GMAP_MAX - 1) {  // (one table slot left: copy the whole tail rather than overflow)
                     uint64_t off = ga_load_copy(at, hi - at);
                     if (off == ~0ull) { stat_gres_fail[hi - at > GA_SEG ? 3 : 2]++; return false; }
