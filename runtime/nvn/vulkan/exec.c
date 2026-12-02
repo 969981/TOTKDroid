@@ -48,6 +48,8 @@ static bool hud_record_boundary;
 static VkDescriptorBufferInfo hud_boundary_cb3;
 // Track these two tiny ranges even on devices with no OS page-write tracking.
 static _Atomic unsigned hud_gpu_written_meshes;
+static uint64_t hud_host_visible_store, hud_direct_store_seq;
+static uint64_t hud_failed_sync_frame = UINT64_MAX;
 #endif
 
 static inline void hud_note_heap_gpu_write(uint64_t lo, uint64_t hi) {
@@ -310,13 +312,15 @@ static void seq_submitted(uint64_t s) {
     pthread_mutex_unlock(&sw_m);
 }
 // The waiter thread has seen submission seq finish (false: it broke - device lost - or 10 s went by)
-static bool seq_wait_done(uint64_t seq) {
+static bool seq_wait_done_for(uint64_t seq, uint64_t budget_ns) {
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_SEQ_WAIT, seq);  // (freeze watchdog; from BOTWRecomp 3f9d546)
 #endif
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 10;
+    uint64_t ns = until.tv_nsec + budget_ns;
+    until.tv_sec += ns / 1000000000ull;
+    until.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&sw_m);
     int r = 0;
     while (atomic_load(&done_cached) < seq && !seq_thread_broken && r != ETIMEDOUT) r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
@@ -327,6 +331,7 @@ static bool seq_wait_done(uint64_t seq) {
 #endif
     return ok;
 }
+static bool seq_wait_done(uint64_t seq) { return seq_wait_done_for(seq, 10000000000ull); }
 // The fence for submission seq, unsignalled: its slot's last user (seq - SEQ_FENCES) finished first
 static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
@@ -470,6 +475,18 @@ uint64_t vk_wd_timeline_value(void) {
 // (vk_heap_place): what the CPU may read after a fence (nvnSyncWait's sync lag waits for it). Render thread writes.
 static _Atomic uint64_t g_gmem_store_seq;
 uint64_t vk_last_gmem_store_seq(void) { return atomic_load(&g_gmem_store_seq); }
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+static uint64_t hud_last_heap_store(void) {
+    uint64_t seq = vk_last_gmem_store_seq();
+    return seq > hud_direct_store_seq ? seq : hud_direct_store_seq;
+}
+
+static void hud_note_direct_store(const ShaderInfo *shader) {
+    // Direct global shaders on some backends or from the cache may lack the store flag.
+    if (totk_hud_may_store_direct(shader->uses_gmem, shader->uses_gmem_map, shader->uses_gmem_store))
+        hud_direct_store_seq = vk_pending_seq();
+}
+#endif
 static void note_gmem_store(int stage);  // (below: it reads the bound storage buffers)
 static void gmem_flush_pending(void);
 static void gmem_invalidate_done(uint64_t done);
@@ -8841,6 +8858,9 @@ void vk_exec_reset(void) {
     hud_capture_reset();
 #if defined(__ANDROID__) && defined(TOTK_LSFG)
     atomic_store_explicit(&hud_gpu_written_meshes, 0, memory_order_relaxed);
+    hud_host_visible_store = 0;
+    hud_direct_store_seq = 0;
+    hud_failed_sync_frame = UINT64_MAX;
 #endif
 #ifdef __ANDROID__
     vk_fg_reset();
@@ -9470,6 +9490,9 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    hud_note_direct_store(cp->si);
+#endif
     stat_dispatches++;
 #ifdef __ANDROID__
     dchain = gc ? !gfast_n && vk_cmd_rp() == cb : !gcopy_mode && !gfast_n;  // (else a copy mode's ranges keep their barriers)
@@ -9544,9 +9567,68 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
                            int32_t base_vertex, uint32_t base_inst);
 
 #if defined(__ANDROID__) && defined(TOTK_LSFG)
+static uint64_t hud_shader_hash(uint64_t address) {
+    if (address < GUEST_LO || address >= GUEST_HI || GUEST_HI - address < 0x230) return 0;
+    return hmix(1469598103934665603ull, (const void *)(uintptr_t)(address + 0x30), 0x200);
+}
+
+static void hud_sync_boundary_geometry(const CmdRec *r, bool indexed) {
+    if (!gmem_placed || !gmem_coherent || !indexed || g_game_version != GAME_V_143 || st.rt.ncolor != 1 ||
+        !st.rt.color[0] || st.rt.depth || r->x[0] != 4 || r->x[1] || r->x[4] || r->x[5] || r->x[6] > 1 ||
+        (r->x[2] != 3 && r->x[2] != 6)) return;
+    NvnTexture *target = st.rt.color[0];
+    bool final_copy = r->x[2] == 6;
+    Range vertices = st.vbuf[0];
+    unsigned gpu_writes = atomic_load_explicit(&hud_gpu_written_meshes, memory_order_relaxed);
+    if (target->format != (final_copy ? 0x25 : 0x3f) || vertices.addr < HEAP_BASE ||
+        !totk_hud_mesh_cpu_owned(vertices.addr - HEAP_BASE, vertices.size, final_copy, gpu_writes) ||
+        !vk_fg_hud_enabled() || ENV("LARECOMP_VK_COPY_VERTICES") || ENV("LARECOMP_SHADER_SUBST") ||
+        vk_texture_scale_group(target) != RS_OUT ||
+        hud_shader_hash(st.program->stages[1].code_addr) != (final_copy ? TOTK_HUD_FINAL_FS : TOTK_HUD_SCENE_FS) ||
+        hud_shader_hash(st.program->stages[0].code_addr) != (final_copy ? TOTK_HUD_FINAL_VS : TOTK_HUD_SCENE_VS)) return;
+    uint64_t frame = renderer_present_count(), last_store = hud_last_heap_store();
+    if (hud_failed_sync_frame == frame || !totk_hud_mesh_sync_needed(gmem_coherent, last_store, hud_host_visible_store)) return;
+
+    // Published global stores can address any heap range. Make prior writes visible to the CPU before
+    // selecting the original draw's command buffer or allocating any of its descriptors or streams.
+    vk_end_pass();
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+    vkCmdPipelineBarrier2(vk_cmd(), &dependency);
+    uint64_t sequence = vk_pending_seq();
+    bool waiter = seq_thread_on();
+    renderer_submit();
+    const uint64_t budget = 20000000ull;
+    uint64_t start = SDL_GetTicksNS();
+    bool finished;
+    if (waiter) finished = seq_wait_done_for(sequence, budget);
+    else {
+        VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                    .pSemaphores = &g_vk.timeline, .pValues = &sequence};
+        finished = vkWaitSemaphores(g_vk.dev, &wait, budget) == VK_SUCCESS;
+    }
+    uint64_t elapsed = SDL_GetTicksNS() - start;
+    wait_why = "LSFG HUD geometry";
+    wait_account(elapsed);
+    stat_wait_ns += elapsed;
+    cum_wait += elapsed;
+    if (finished) done_note(sequence);
+    if (totk_hud_mesh_sync_result(&hud_host_visible_store, &hud_failed_sync_frame, last_store, frame, finished)) {
+        if (frame % 120 == 119) LOG("[lsfg-hud] geometry sync frame %llu %s: %.2f ms\n",
+                                   (unsigned long long)frame, final_copy ? "output" : "scene", elapsed / 1e6);
+    } else {
+        static unsigned timeouts;
+        if (timeouts++ < 8) LOG("[lsfg-hud] geometry sync frame %llu timed out after %.2f ms\n",
+                                (unsigned long long)frame, elapsed / 1e6);
+    }
+}
+
 static bool hud_snapshot_vertices(int stream, VkSpan *span, VkSpan indices, VkIndexType type, uint32_t count,
                                   int32_t base_vertex, uint32_t base_instance, uint32_t instances) {
-    if (!hud_record_boundary || stream != 0 || type != VK_INDEX_TYPE_UINT16 || !indices.ptr ||
+    if (!hud_record_boundary || ENV("LARECOMP_VK_COPY_VERTICES") || hud_failed_sync_frame == renderer_present_count() ||
+        stream != 0 || type != VK_INDEX_TYPE_UINT16 || !indices.ptr ||
         base_vertex || base_instance || instances != 1) return false;
     Range v = st.vbuf[stream];
     bool final_copy = g_cur_fs_hash == TOTK_HUD_FINAL_FS;
@@ -9557,13 +9639,15 @@ static bool hud_snapshot_vertices(int stream, VkSpan *span, VkSpan indices, VkIn
     VkBuffer buffer;
     VkDeviceSize offset;
     if (gcopy_mode && gres_vertex(v.addr, size, &buffer, &offset)) return false;
-    uint64_t last_store = atomic_load(&g_gmem_store_seq), completed = vk_completed_seq();
-    if (!totk_hud_mesh_gpu_idle(gmem_coherent, last_store, completed)) {
+    uint64_t last_store = hud_last_heap_store();
+    uint64_t completed = gmem_placed ? vk_completed_seq() : 0;
+    if (!gmem_placed || !totk_hud_mesh_gpu_idle(gmem_coherent, last_store, completed) || last_store > hud_host_visible_store) {
         static bool logged;
         if (!logged) {
             logged = true;
-            LOG("[lsfg-hud] original geometry kept: heap coherent %d, last GPU store %llu, completed %llu\n",
-                gmem_coherent, (unsigned long long)last_store, (unsigned long long)completed);
+            LOG("[lsfg-hud] original geometry kept: heap coherent %d, last GPU store %llu, completed %llu, host visible %llu\n",
+                gmem_coherent, (unsigned long long)last_store, (unsigned long long)completed,
+                (unsigned long long)hud_host_visible_store);
         }
         return false;
     }
@@ -9695,6 +9779,9 @@ static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    hud_sync_boundary_geometry(r, indexed);
+#endif
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
@@ -10372,7 +10459,8 @@ static void draw_(CmdRec *r, bool indexed) {
 #if defined(__ANDROID__) && defined(TOTK_LSFG)
     hud_record_boundary = indexed && (g_cur_fs_hash == TOTK_HUD_SCENE_FS || g_cur_fs_hash == TOTK_HUD_FINAL_FS) &&
                           g_game_version == GAME_V_143 && st.rt.ncolor == 1 && st.rt.color[0] &&
-                          vk_texture_scale_group(st.rt.color[0]) == RS_OUT && vk_fg_hud_enabled();
+                          vk_texture_scale_group(st.rt.color[0]) == RS_OUT && vk_fg_hud_enabled() &&
+                          !ENV("LARECOMP_SHADER_SUBST");
     hud_boundary_cb3 = (VkDescriptorBufferInfo){0};
 #endif
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
@@ -10473,6 +10561,10 @@ static void draw_(CmdRec *r, bool indexed) {
     if (pr->fi->uses_gmem) gmem_note_sbuf_reads(1);
     if (pr->vi->uses_gmem_store) vc_mark_sbufs(0), note_gmem_store(0);
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1), note_gmem_store(1);
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    hud_note_direct_store(pr->vi);
+    hud_note_direct_store(pr->fi);
+#endif
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)

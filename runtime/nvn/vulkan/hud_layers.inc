@@ -156,10 +156,8 @@ static bool hud_boundary_fullscreen(const Prog *pr, const Pipe *pp, const VkDynV
     const void *matrix = NULL;
     if (final_copy && hud_boundary_cb3.range >= 0x60)
         matrix = hud_transient_bytes(hud_boundary_cb3.buffer, hud_boundary_cb3.offset + 0x20, 0x40);
-    uint64_t address = pr->code[0];
-    if (address < GUEST_LO || address >= GUEST_HI || GUEST_HI - address < 0x230) return false;
     const TotkHudGeometry shape = {
-        .vertex_hash = hmix(1469598103934665603ull, (const void *)(uintptr_t)(address + 0x30), 0x200),
+        .vertex_hash = hud_shader_hash(pr->code[0]),
         .stream_hash = hmix(1469598103934665603ull, vertices, size),
         .count = count, .instances = inst, .first = first, .base_vertex = base_vertex, .base_instance = base_inst,
         .attributes = pr->vi->attr_mask, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
@@ -255,6 +253,7 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
                            int32_t base_vertex, uint32_t base_inst) {
     if (g_game_version != GAME_V_143 || !vk_fg_hud_enabled()) return;
     uint64_t frame = renderer_present_count();
+    if (hud_failed_sync_frame == frame) return;
     if (hud.frame != frame) {
         hud.frame = frame;
         hud.policy = (HudLayerState){0};
@@ -368,6 +367,7 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
 
 bool vk_hud_present_ready(TexBackend *presented) {
     return presented && hud.prepared && presented->image == hud.output_image &&
+           hud_failed_sync_frame != renderer_present_count() &&
            hud_layer_present_ready(&hud.policy, renderer_present_count()) &&
            hud_layer_output_size(hud.extent.width, hud.extent.height, presented->width, presented->height);
 }

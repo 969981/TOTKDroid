@@ -6,6 +6,8 @@
 
 #define TOTK_HUD_SCENE_FS 0x0dcc1cadc2817e2full
 #define TOTK_HUD_FINAL_FS 0x541c3f6c644a6d2aull
+#define TOTK_HUD_SCENE_VS 0x03d6a23f65b194c3ull
+#define TOTK_HUD_FINAL_VS 0xd101c594e94a8db9ull
 
 // CPU-authored fullscreen meshes observed in the TOTK 1.4.3 guest heap.
 enum { TOTK_HUD_FINAL_OFFSET = 0x1aa63100, TOTK_HUD_SCENE_OFFSET = 0x1aa63150,
@@ -27,6 +29,21 @@ static inline bool totk_hud_mesh_cpu_owned(uint64_t offset, uint64_t size, bool 
 static inline bool totk_hud_mesh_gpu_idle(bool coherent, uint64_t last_store, uint64_t completed) {
     // Global shader stores can reach beyond their declared storage buffers.
     return coherent && last_store <= completed;
+}
+
+static inline bool totk_hud_mesh_sync_needed(bool coherent, uint64_t last_store, uint64_t visible_store) {
+    return coherent && last_store > visible_store;
+}
+
+static inline bool totk_hud_may_store_direct(bool uses_heap, bool mapped, bool reports_store) {
+    return uses_heap && !mapped && !reports_store;
+}
+
+static inline bool totk_hud_mesh_sync_result(uint64_t *visible_store, uint64_t *failed_frame,
+                                            uint64_t store, uint64_t frame, bool finished) {
+    if (finished) *visible_store = store;
+    else *failed_frame = frame;
+    return finished;
 }
 
 typedef struct {
@@ -55,9 +72,9 @@ static inline bool totk_hud_geometry_matches(const TotkHudGeometry *g, bool fina
     if (final_copy) {
         // The final vertex shader takes clip coordinates from CB3 rows 2–5.
         static const float transform[] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1};
-        return g->vertex_hash == 0xd101c594e94a8db9ull && g->attributes == 1 && g->constant_buffers == 8 &&
+        return g->vertex_hash == TOTK_HUD_FINAL_VS && g->attributes == 1 && g->constant_buffers == 8 &&
                g->transform && !memcmp(g->transform, transform, sizeof transform);
     }
-    return g->vertex_hash == 0x03d6a23f65b194c3ull && g->attributes == 3 && g->constant_buffers == 0 &&
+    return g->vertex_hash == TOTK_HUD_SCENE_VS && g->attributes == 3 && g->constant_buffers == 0 &&
            g->attribute1 == 0x18011;
 }

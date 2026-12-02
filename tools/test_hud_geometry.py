@@ -80,6 +80,19 @@ int main(void) {
     assert(totk_hud_mesh_gpu_idle(true, 110, 110));
     assert(!totk_hud_mesh_gpu_idle(true, 110, 109));
     assert(!totk_hud_mesh_gpu_idle(false, 110, 110));
+    assert(!totk_hud_mesh_sync_needed(false, 110, 100));
+    assert(!totk_hud_mesh_sync_needed(true, 0, 0));
+    assert(!totk_hud_mesh_sync_needed(true, 110, 110));
+    assert(totk_hud_mesh_sync_needed(true, 111, 110));
+    assert(totk_hud_may_store_direct(true, false, false));
+    assert(!totk_hud_may_store_direct(false, false, false));
+    assert(!totk_hud_may_store_direct(true, true, false));
+    assert(!totk_hud_may_store_direct(true, false, true));
+    uint64_t visible = 100, failed_frame = UINT64_MAX;
+    assert(!totk_hud_mesh_sync_result(&visible, &failed_frame, 110, 1, false));
+    assert(visible == 100 && failed_frame == 1);
+    assert(totk_hud_mesh_sync_result(&visible, &failed_frame, 113, 2, true));
+    assert(visible == 113 && failed_frame == 1);
     return 0;
 }
 '''
