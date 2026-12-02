@@ -4098,6 +4098,20 @@ static uint32_t loop_guard(void) {
     maxwell_loop_guard = (unsigned)guard;
     return (uint32_t)guard;
 }
+// (maxwell_cb1_opaque, shader.h) Arm's proprietary drivers r42-r47, whose compiler gets `(x << 2) >> 4` wrong (erratum
+// 3787671): 17 of 1222 TOTK shaders have that pair, each in an indexed read of cbuf 1 (the jump tables').
+// LARECOMP_CB1_OPAQUE=0 / 1: off / on any GPU
+static bool cb1_opaque(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int vk_driver_arm_major(void);
+        const char *e = getenv("LARECOMP_CB1_OPAQUE");
+        int r = vk_driver_arm_major();
+        on = e ? atoi(e) != 0 : r >= 42 && r <= 47;
+        if (on) LOG("[vk] shaders: constant tables' offsets hidden from the compiler (driver r%d)\n", r);
+    }
+    return on > 0;
+}
 static void trans_cfg_get(MwTransCfg *c) {
     memset(c, 0, sizeof *c);
     uint32_t f = 0, e = 0;
@@ -4119,6 +4133,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (!getenv("LARECOMP_BITWISE_HALF")) f |= MW_TF_NATIVE_HALF;
     if (!getenv("LARECOMP_SAFE_MATH")) f |= MW_TF_FAST_MINMAX;
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
+    if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4160,6 +4175,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_native_half = (c->flags & MW_TF_NATIVE_HALF) != 0;
     maxwell_fast_minmax = (c->flags & MW_TF_FAST_MINMAX) != 0;
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
+    maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
 }
 #endif
 
@@ -6080,11 +6096,24 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (g_cur_fs_hash == TOTK_HEART_FS && fabsf(f[132] - 32.0f) < 0.5f && fabsf(f[133] - 28.0f) < 0.5f &&
                     fabsf(f[19] + 861.0f) < 10.0f && f[23] > 440.0f && f[23] < 500.0f) widescreen_hearts_seen();
                 dy = widescreen_hud_top(f[19], f[23]);
+            } else {
+                // Text has the pane transform baked into its projection: its origin is in NDC.
+                dy = widescreen_hud_top(f[3] * 960.0f, f[7] * 540.0f);
             }
             float g = widescreen_factor();
             if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
-                VkSpan c = vk_transient_copy(f, size, 256);
-                float *m = (float *)c.ptr;
+                // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
+                // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
+                float stack_buf[256];  // (1 KB, float-typed: no aliasing or alignment cast)
+                VkSpan c = {0};
+                float *m = NULL;
+                if (size <= sizeof stack_buf) {
+                    memcpy(stack_buf, f, (size_t)size);
+                    m = stack_buf;
+                } else {
+                    c = vk_transient_copy(f, size, 256);
+                    m = (float *)c.ptr;
+                }
                 if (!(widescreen_allowed() && g > 1.001f)) g = 1.0f;
                 // The map (#66, BOTWRecomp c9fb160): its terrain, a 2250x1080 pane about the middle drawn first, is
                 // stretched across the wide image as below, while its markers, names and frame stayed in the middle
@@ -6112,7 +6141,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     if (size >= 0x230) m[19] += hud_dx_143(f[19]);
                     else m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
-                m[23] += dy;
+                if (size >= 0x230) m[23] += dy;
+                else m[7] += dy / 540.0f;
+                if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
             }
         }
@@ -6745,7 +6776,10 @@ static bool gaddr_write(uint64_t a);
 // own bytes, as with the desktop's import - no CPU copies (gcopy_prepare), and what a compute pass writes the next
 // draw reads (the game's lighting: lights listed by compute, read by the fragment shaders). Freed on reset (vkFreeMemory
 // unmaps it; runtime/main.c then remaps the whole window). LARECOMP_VK_NO_PLACED=1: off (CPU copies).
-bool vk_heap_file_possible(void) { return g_vk.mem_fd; }  // (the start screen's Driver compatibility)
+bool vk_heap_file_possible(void) {  // (the start screen's Driver compatibility)
+    extern bool vk_driver_is_xclipse530(void);
+    return g_vk.mem_fd && !vk_driver_is_xclipse530();
+}
 
 // The heap as an Android hardware buffer (memfd_probe.c: a gralloc BLOB, its dma-buf mapped at the heap's address by
 // mmap and the buffer imported into Vulkan), after the driver's own memory: the Mali-G720's stock driver exports none
@@ -6873,14 +6907,21 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
 // The heap through an exported file asked for (the setting, or LARECOMP_VK_MEMFD) and possible here (vk_heap_place)
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
-// and said so, and CPU copies run (as they did with RADV and the setting off, #393).
+// and said so, and CPU copies run (as they did with RADV and the setting off, #393). Nor with Samsung's own driver on the
+// Xclipse 530 (#61: the same SIGBUS through its map moved).
 bool vk_heap_file_asked(void) {
     const char *e = getenv("LARECOMP_VK_MEMFD");
-    extern bool vk_driver_is_radv(void);
+    extern bool vk_driver_is_radv(void), vk_driver_is_xclipse530(void);
     if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_radv()) {
         static int told;
         if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with RADV (the game crashed at "
                          "its first access to it) - shader global memory through CPU copies\n");
+        return false;
+    }
+    if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_xclipse530()) {
+        static int told;
+        if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with the Xclipse 530's driver (the "
+                         "game crashed at its first atomic access to it) - shader global memory through CPU copies\n");
         return false;
     }
     return g_vk.mem_fd && (e ? atoi(e) != 0 : g_settings.heap_file);
@@ -9336,6 +9377,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
+    maxwell_cb1_opaque = cb1_opaque();
     loop_guard();
 #endif
     ShaderKey k = {0};
