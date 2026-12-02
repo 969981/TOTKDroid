@@ -471,7 +471,7 @@ static void init(void) {
         fprintf(stderr, "[ui] the menu's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (the font files, each face's own copy: a phone's CJK one is ~20 MB, seven faces)
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -690,7 +690,7 @@ static void tab_display(void) {
                            "Auto: the game's own."))
                 g_settings.lsfg_flow = flv[k];
             std::string fgs = vk_fg_built() ? fg_status_text(vk_fg_status()) : tr("Not in this build.");
-            if (!fgs.empty()) opt_info("Frame generation", "", fgs.c_str());
+            if (!fgs.empty()) opt_info("Frame generation (LSFG)", "", fgs.c_str());
             if (vk_fg_built()) {  // (a copy in the app's own files: read without All files access; BOTWRecomp e3ccd7a)
                 void launcher_pick_lsfg_dll(void);
                 std::string launcher_lsfg_import_msg(void);
