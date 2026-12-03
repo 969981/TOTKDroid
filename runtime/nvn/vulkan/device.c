@@ -717,6 +717,7 @@ static void create_device(void) {
             h11.storageBuffer16BitAccess = q_b16.storageBuffer16BitAccess;
             h12.timelineSemaphore = q_tl.timelineSemaphore;
             h12.shaderInt8 = q_i8.shaderInt8;
+            h12.shaderFloat16 = q_i8.shaderFloat16;
             h12.storageBuffer8BitAccess = q_b8.storageBuffer8BitAccess;
             h12.uniformAndStorageBuffer8BitAccess = q_b8.uniformAndStorageBuffer8BitAccess;
             h12.scalarBlockLayout = q_sbl.scalarBlockLayout;
@@ -934,6 +935,9 @@ static void create_device(void) {
             n_ext -= 2;  // (the two map extensions were the last added)
         }
     }
+    // Native guest half operations also use this feature without frame generation.
+    f12.shaderFloat16 = e_i8.shaderFloat16 = h12.shaderFloat16;
+    g_vk.shader_float16 = h12.shaderFloat16;
 #ifdef TOTK_LSFG
     // Frame generation (framegen.c; lsfg/, GPL-3.0-or-later): its shaders use 16-bit floats, storage images without a
     // format and of the extended formats, and null descriptors - on where the driver has them (framegen.c checks them all)
@@ -948,8 +952,6 @@ static void create_device(void) {
             r2.pNext = f.pNext;
             f.pNext = &r2;
         }
-        f12.shaderFloat16 = e_i8.shaderFloat16 = h12.shaderFloat16;
-        g_vk.shader_float16 = h12.shaderFloat16;
         b->shaderStorageImageExtendedFormats = h->shaderStorageImageExtendedFormats;
         b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     }
@@ -2442,6 +2444,19 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
 // game's first access to it (exec.c vk_heap_file_asked)
 bool vk_driver_is_radv(void) {
@@ -2453,6 +2468,20 @@ bool vk_driver_is_radv(void) {
         r = d.driverID == VK_DRIVER_ID_MESA_RADV;
     }
     return r > 0;
+}
+
+// Samsung's own driver on the Xclipse 530: its exported files take no memory the CPU can use, and its map moved to the
+// heap's address took a SIGBUS at the game's first atomic there (#61, driver 25.3.21; exec.c vk_heap_file_asked). Not the
+// other Xclipses: the 940 took the moved map.
+bool vk_driver_is_xclipse530(void) {
+    static int x = -1;
+    if (x < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        x = d.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY && strstr(p.properties.deviceName, "Xclipse 530") != NULL;
+    }
+    return x > 0;
 }
 #endif
 
