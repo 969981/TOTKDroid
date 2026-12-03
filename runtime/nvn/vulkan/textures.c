@@ -688,6 +688,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                 b->rs_group, vf, tw, th);
     }
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
+    if (t->format != 0x34) b->is_revz = false;  // fresh / recreated image holds zeroed non-revz data
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
@@ -1289,6 +1290,7 @@ static void upload_pending(TexBackend *b) {
     b->pending_rgba = NULL;
     pthread_mutex_unlock(&pending_lock);
     if (!px) return;
+    b->is_revz = false;  // host RGBA video upload overwrites color image with standard data
     bool scaled = b->scalable && (w != b->width || h != b->height);
     if (!scaled && w > b->width) w = b->width;
     if (!scaled && h > b->height) h = b->height;
@@ -1757,6 +1759,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     }
     b->data_hash = h;
     b->uploaded = true;
+    if (t->format != 0x34) b->is_revz = false;  // CPU upload replaces image contents with standard data
 #ifdef __ANDROID__
     if (b->format != mf.vf && !b->astc_bw && !b->bc_vf) return;  // unsupported format: nothing sensible to copy
 #else
@@ -1974,6 +1977,7 @@ static void upload_texels_written(NvnTexture *t, TexBackend *b) {
     if (x1 > l.wb) x1 = l.wb;
     if (y1 > l.hb) y1 = l.hb;
     if (x0 >= x1 || y0 >= y1) return;
+    if (t->format != 0x34) b->is_revz = false;  // CPU WriteTexels upload is standard (non-revz) data
     uint32_t wb = x1 - x0, hb = y1 - y0, il = lv - b->skip;
     uint64_t row = (uint64_t)wb * fi->bpb, layer_size = tegra_layer_size(&t->layout);
     uint32_t layers = b->layers ? b->layers : 1;

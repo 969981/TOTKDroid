@@ -111,6 +111,7 @@ typedef struct {
     int nbrx;                // jump tables read from cbuf 1 (brx_table): each BRX's possible targets
     struct { uint32_t at; int n; uint32_t t[256]; } brx[4];
     uint32_t lmem_const_words;  // local memory words the LDL / STL at constant addresses reach (lmem_words)
+    bool uses_revz_rm;          // GLSL: emits REVZ_RM0/REVZ_RM1 spec-constant texture depth flip guards
     bool lmem_dynamic;          // an LDL / STL at a register's address
     uint32_t lmem_sph_bytes;    // the SPH's local memory size (graphics stages; 0: none given)
 } Ctx;
@@ -325,6 +326,13 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
             } else if (comp < 2) {  // guest pixel units: the render target may be allocated larger
                 c->uses_rscale = true;
                 sprintf(e, "as_type<uint>((in.pos[%d] - rscale[0][%d]) / rscale[0][%d])", comp, comp + 2, comp);
+            } else if (comp == 2) {
+                c->info->reads_frag_z = true;
+                if (c->glsl && c->key && c->key->revz) {
+                    strcpy(e, "as_type<uint>(REVZ_RT != 0u ? (1.0f - in.pos[2]) : in.pos[2])");
+                } else {
+                    strcpy(e, "as_type<uint>(in.pos[2])");
+                }
             } else {
                 sprintf(e, "as_type<uint>(in.pos[%d])", comp);
             }
@@ -585,8 +593,16 @@ static const char *tex_type_name(int t) {
 
 // Write texture results: component mask selects which of r,g,b,a go to consecutive registers.
 static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, int d0, int d1, bool texs, bool f16) {
+    if (slot >= 0 && slot < 64) c->info->tex[slot].sampled = true;
     sp(&c->body, "    { float4 t = %s;\n", call);
-    (void)slot;
+    if (c->glsl && c->key && c->key->revz && slot >= 0 && slot < 64 && !c->info->tex[slot].shadow) {
+        c->uses_revz_rm = true;
+        bool is_gather = strncmp(call, "textureGather(", 14) == 0;
+        const char *rm = slot < 32 ? "REVZ_RM0" : "REVZ_RM1";
+        uint32_t bit = 1u << (slot & 31);
+        if (is_gather) sp(&c->body, "      if ((%s & %uu) != 0u) t = vec4(1.0f) - t;\n", rm, bit);
+        else sp(&c->body, "      if ((%s & %uu) != 0u) t.rgb = vec3(1.0f) - t.rgb;\n", rm, bit);
+    }
     if (f16) {
         // TEXS/TLDS .F16: components (in mask order) packed as half pairs into d0 (lo, hi) and d1 (lo, hi)
         int comps[4], n = 0;
@@ -3414,8 +3430,25 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     if (c->uses_rscale) {  // (vertex shaders too: texel fetches from scaled targets)
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
-           key && key->flip_x ? 66 : 65);  // ([65]: mirror mode's render target width)
+           (key && key->flip_x) ? 66 : 65);  // ([65].x mirror width when flip_x)
         info->uses_rscale = true;
+    }
+    if (key && key->revz && stage == STAGE_VERTEX) {
+        sp(&s, "layout(constant_id = 3) const uint REVZ_RT = 0u;\n");
+        if (c->uses_revz_rm)
+            sp(&s, "layout(constant_id = 4) const uint REVZ_RM0 = 0u;\n"
+                   "layout(constant_id = 5) const uint REVZ_RM1 = 0u;\n");
+        sp(&s, "layout(push_constant) uniform RevzPC { vec4 revz_view[4]; };\n");
+    } else if (key && key->revz && stage == STAGE_FRAGMENT) {
+        if (c->omap_depth || info->reads_frag_z)
+            sp(&s, "layout(constant_id = 3) const uint REVZ_RT = 0u;\n");
+        if (c->uses_revz_rm)
+            sp(&s, "layout(constant_id = 4) const uint REVZ_RM0 = 0u;\n"
+                   "layout(constant_id = 5) const uint REVZ_RM1 = 0u;\n");
+    } else if (key && key->revz && stage == STAGE_COMPUTE) {
+        if (c->uses_revz_rm)
+            sp(&s, "layout(constant_id = 3) const uint REVZ_RM0 = 0u;\n"
+                   "layout(constant_id = 4) const uint REVZ_RM1 = 0u;\n");
     }
     bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
     if (tint) {
@@ -3512,7 +3545,44 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (stage == STAGE_VERTEX) {
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
-        if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        if (!key || !key->revz) {
+            if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        } else if (key->depth_minus_one) {
+            // Reversed-Z into a [1, 0] target (exec.c), specialized via REVZ_RT so standard and rev-Z share one
+            // SPIR-V/AOT cache and non-rev-Z passes dead-code-eliminate this block. When on: best-match published
+            // perspective view (push constant revz_view[0..3], sorted far DESC so main cam is slot 0; uniform-skip
+            // slots 1..3 in single-view frames) with explicit fma() for EQUAL invariance.
+            // Preserve guest clip offsets and pinned far-plane vertices. Refine within the guest FP32 rounding cell.
+            sp(&s, "  if (REVZ_RT != 0u) {\n"
+                   "    float rw_ = gl_Position.w, rz_ = gl_Position.z, ro_ = (rw_ - rz_) * 0.5f;\n"
+                   "    if (rw_ > 20.0f && rz_ < rw_ && rz_ > -rw_ && revz_view[0].w > 0.0f) {\n"
+                   "      float rt_ = rw_ * 5e-6f;\n"
+                   "      float err_ = rz_ - fma(revz_view[0].x, rw_, revz_view[0].y);\n"
+                   "      float bC_ = revz_view[0].z, bD_ = revz_view[0].w;\n"
+                   "      if (revz_view[1].w > 0.0f) {\n"
+                   "        float e1_ = rz_ - fma(revz_view[1].x, rw_, revz_view[1].y);\n"
+                   "        if (abs(e1_) < abs(err_)) { err_ = e1_; bC_ = revz_view[1].z; bD_ = revz_view[1].w; }\n"
+                   "        if (revz_view[2].w > 0.0f) {\n"
+                   "          float e2_ = rz_ - fma(revz_view[2].x, rw_, revz_view[2].y);\n"
+                   "          if (abs(e2_) < abs(err_)) { err_ = e2_; bC_ = revz_view[2].z; bD_ = revz_view[2].w; }\n"
+                   "        }\n"
+                   "        if (revz_view[3].w > 0.0f) {\n"
+                   "          float e3_ = rz_ - fma(revz_view[3].x, rw_, revz_view[3].y);\n"
+                   "          if (abs(e3_) < abs(err_)) { err_ = e3_; bC_ = revz_view[3].z; bD_ = revz_view[3].w; }\n"
+                   "        }\n"
+                   "      }\n"
+                   "      if (abs(err_) <= rt_) {\n"
+                   "        float refined_ = fma(-0.5f, err_, fma(-bD_, rw_, bC_));\n"
+                   "        if (refined_ > 0.0f && fma(-2.0f, refined_, rw_) == rz_) ro_ = refined_;\n"
+                   "      }\n"
+                   "    }\n"
+                   "    gl_Position.z = ro_;\n"
+                   "  } else {\n"
+                   "    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n"
+                   "  }\n");
+        } else {
+            sp(&s, "  if (REVZ_RT != 0u) gl_Position.z = gl_Position.w - gl_Position.z;\n");
+        }
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -3544,8 +3614,17 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "  if (ltint[0].w > 0.0f) { vec3 g = c0.rgb; float l = dot(g, vec3(0.299f, 0.587f, 0.114f));\n"
                    "    c0.rgb = mix(g, ltint[0].rgb * pow(l, ltint[1].w) + ltint[1].rgb * l, ltint[0].w); }\n");
         if (c->omap_depth) {
-            if (c->reg_used[r + 1]) sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
-            else sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
+            if (c->reg_used[r + 1]) {
+                if (!key || !key->revz) {
+                    sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
+                } else if (info->reads_frag_z) {
+                    sp(&s, "  if (REVZ_RT != 0u) { float d_ = as_f(r%d); gl_FragDepth = (d_ == (1.0f - gl_FragCoord.z)) ? gl_FragCoord.z : (1.0f - d_); } else { gl_FragDepth = as_f(r%d); }\n", r + 1, r + 1);
+                } else {
+                    sp(&s, "  gl_FragDepth = REVZ_RT != 0u ? (1.0f - as_f(r%d)) : as_f(r%d);\n", r + 1, r + 1);
+                }
+            } else {
+                sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
+            }
         }
     }
     sp(&s, "}\n");
