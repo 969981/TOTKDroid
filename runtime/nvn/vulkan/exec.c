@@ -134,7 +134,9 @@ static uint32_t pass_dup_null;  // (color slots left unbound: their image is bou
 // next time that pass begins the others are left out (as pass_dup_null's: a draw writing one ends the pass first, so a
 // wrong guess costs a pass, not a picture). From SavageWindRecomp's Mali branch (087f2c5, MIT).
 #define DET_TAB 4096
-static struct { uint64_t key; uint8_t written; } det_tab[DET_TAB];
+#define DET_F_VS_READS      1u  // (LARECOMP_VS_HAZARD_GPU_OWNED: a draw's vertex stage read a GPU-written texture here)
+#define DET_F_WRITTEN_VALID 2u  // (written is known: an entry made by det_note_vs alone predicts no slots)
+static struct { uint64_t key; uint8_t written; uint8_t flags; } det_tab[DET_TAB];
 static uint64_t pass_key;      // (the open pass's, 0: none)
 static uint8_t pass_detached;  // color slots left out of the open pass
 static bool det_clear_next;    // (a clear begins the next pass: everything attached)
@@ -153,15 +155,30 @@ static uint64_t det_key(void);  // (st's targets: below)
 static uint8_t det_predict(uint64_t key, uint8_t present, bool depth) {  // the color slots to leave out
     if (!key || det_clear_next) return 0;
     uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
-    if (det_tab[slot].key != key) return 0;
+    if (det_tab[slot].key != key || !(det_tab[slot].flags & DET_F_WRITTEN_VALID)) return 0;
     uint8_t out = (uint8_t)(present & ~det_tab[slot].written);
     return out == present && !depth ? 0 : out;  // (never all of them without a depth target)
 }
 static void det_note(uint64_t key, uint8_t written) {
     if (!key) return;
     uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
-    if (det_tab[slot].key == key) det_tab[slot].written |= written;
-    else det_tab[slot].key = key, det_tab[slot].written = written;
+    if (det_tab[slot].key == key) {
+        if (det_tab[slot].flags & DET_F_WRITTEN_VALID) det_tab[slot].written |= written;
+        else det_tab[slot].written = written, det_tab[slot].flags |= DET_F_WRITTEN_VALID;
+    } else {
+        det_tab[slot].key = key, det_tab[slot].written = written, det_tab[slot].flags = DET_F_WRITTEN_VALID;
+    }
+}
+static bool det_predict_vs(uint64_t key) {  // (the pass's vertex stages read GPU-written textures last time)
+    if (!key) return false;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    return det_tab[slot].key == key && (det_tab[slot].flags & DET_F_VS_READS) != 0;
+}
+static void det_note_vs(uint64_t key) {
+    if (!key) return;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    if (det_tab[slot].key == key) det_tab[slot].flags |= DET_F_VS_READS;
+    else det_tab[slot].key = key, det_tab[slot].written = 0, det_tab[slot].flags = DET_F_VS_READS;
 }
 
 // (diagnosis) LARECOMP_DRV_TIMES=1: time in the driver calls around submissions, per frame every 120 frames ("[drvt]")
@@ -1131,6 +1148,13 @@ static bool vtx_hazard = true;
 static bool pass_frag_only;      // the open pass began behind a fragment-only barrier
 static bool pass_vs_reads_next;  // the pass about to begin has a draw whose vertex stage reads textures or memory
 static uint64_t stat_frag_barriers, stat_frag_restarts;
+// LARECOMP_VS_HAZARD_GPU_OWNED=1: a vertex stage's textures count as a hazard only when the GPU writes them (gpu_owned),
+// and the passes whose vertex stages read such remember it (det_tab); off (default): any vertex texture or memory read
+static bool vs_haz_narrow_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_VS_HAZARD_GPU_OWNED") && atoi(getenv("LARECOMP_VS_HAZARD_GPU_OWNED"));
+    return on;
+}
 static bool frag_barrier_on(void) {  // (Mali only by default; LARECOMP_BARRIER_FRAG=0 / 1: off / on any GPU)
     static int on = -1;
     if (on < 0) {
@@ -3102,7 +3126,8 @@ static void begin_pass(void) {
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
-    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next;
+    bool pred_vs = vs_haz_narrow_on() && det_predict_vs(pass_key);
+    bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next && !pred_vs;
     pass_frag_only = frag_only;
     pass_vs_reads_next = false;
     if (no_barrier || AB("nobarrier") == 1) {
@@ -3413,6 +3438,7 @@ static void pass_size(int *w, int *h) {
 #define TOTK_MINIMAP_FS 0xe600a2a0b0efca20ull  // (2026-11-03, the 100% save on the Great Hyrule surface)
 #define TOTK_HEART_FS 0x943c952a24af2f9dull  // (shared by many panes: told by its place and size)
 #define TOTK_TALK_FS 0x0ull
+#define TOTK_TEXT_SHADOW_FS 0x7234786660b77508ull  // a text's blurred shadow: its rectangle's matrix in cb3[2..5]
 bool vk_minimap_known(void) { return TOTK_MINIMAP_FS != 0; }
 
 static bool g_wide_backdrop;  // (this draw is a layout pane showing a target widened to the window: cbuf_info, scissor_rect)
@@ -3440,7 +3466,7 @@ static VkRect2D scissor_rect(void) {
             // (and out to the screen's edge with its panes: widescreen_hud_shift_143 - the minimap's own scissor stayed
             // in the middle 16:9 part, and only a sliver of the map showed in its moved disc)
             extern float widescreen_hud_shift_143(float x);
-            dx += widescreen_hud_shift_143((x + sw * 0.5f - t0->width * 0.5f) / k);
+            if (dx == 0) dx = widescreen_hud_shift_143(lx);
             if (dx != 0) x += (int)lroundf(dx * k);
         }
     }
@@ -3945,6 +3971,20 @@ static uint32_t loop_guard(void) {
     maxwell_loop_guard = (unsigned)guard;
     return (uint32_t)guard;
 }
+// (maxwell_cb1_opaque, shader.h) Arm's proprietary drivers r42-r47, whose compiler gets `(x << 2) >> 4` wrong (erratum
+// 3787671): 17 of 1222 TOTK shaders have that pair, each in an indexed read of cbuf 1 (the jump tables').
+// LARECOMP_CB1_OPAQUE=0 / 1: off / on any GPU
+static bool cb1_opaque(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int vk_driver_arm_major(void);
+        const char *e = getenv("LARECOMP_CB1_OPAQUE");
+        int r = vk_driver_arm_major();
+        on = e ? atoi(e) != 0 : r >= 42 && r <= 47;
+        if (on) LOG("[vk] shaders: constant tables' offsets hidden from the compiler (driver r%d)\n", r);
+    }
+    return on > 0;
+}
 static void trans_cfg_get(MwTransCfg *c) {
     memset(c, 0, sizeof *c);
     uint32_t f = 0, e = 0;
@@ -3966,6 +4006,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (!getenv("LARECOMP_BITWISE_HALF")) f |= MW_TF_NATIVE_HALF;
     if (!getenv("LARECOMP_SAFE_MATH")) f |= MW_TF_FAST_MINMAX;
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
+    if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4007,6 +4048,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_native_half = (c->flags & MW_TF_NATIVE_HALF) != 0;
     maxwell_fast_minmax = (c->flags & MW_TF_FAST_MINMAX) != 0;
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
+    maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
 }
 #endif
 
@@ -5905,6 +5947,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
+        static uint64_t map_frame;  // (TOTK's map was drawn in it: below)
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
@@ -5931,11 +5974,25 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     fabsf(f[19] + 861.0f) < 10.0f && f[23] > 440.0f && f[23] < 500.0f) widescreen_hearts_seen();
                 dy = widescreen_hud_top(f[19], f[23]);
                 dx_hud = widescreen_hud_top_x(f[19], f[23]);
+            } else {
+                // Text has the pane transform baked into its projection: its origin is in NDC.
+                dx_hud = widescreen_hud_top_x(f[3] * 960.0f, f[7] * 540.0f);
+                dy = widescreen_hud_top(f[3] * 960.0f, f[7] * 540.0f);
             }
             float g = widescreen_factor();
             if ((widescreen_allowed() && g > 1.001f) || dy != 0 || dx_hud != 0) {
-                VkSpan c = vk_transient_copy(f, size, 256);
-                float *m = (float *)c.ptr;
+                // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
+                // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
+                float stack_buf[256];  // (1 KB, float-typed: no aliasing or alignment cast)
+                VkSpan c = {0};
+                float *m = NULL;
+                if (size <= sizeof stack_buf) {
+                    memcpy(stack_buf, f, (size_t)size);
+                    m = stack_buf;
+                } else {
+                    c = vk_transient_copy(f, size, 256);
+                    m = (float *)c.ptr;
+                }
                 if (!(widescreen_allowed() && g > 1.001f)) g = 1.0f;
                 // The map (#66, BOTWRecomp c9fb160): its terrain, a 2250x1080 pane about the middle drawn first, is
                 // stretched across the wide image as below, while its markers, names and frame stayed in the middle
@@ -5943,7 +6000,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // one before, the layout spreads out with the terrain: each pane goes g times farther from the middle
                 // keeping its shape (past the 16:9 side, 960: moved by the margin it gained), a piece reaching past
                 // the sides (the frame's bands, -1125..1125) stretches whole, and text keeps its origin.
-                static uint64_t map_frame, map_clear_frame = ~0ull;
+                static uint64_t map_clear_frame = ~0ull;
                 uint64_t pf = renderer_present_count();
                 bool is_map_terrain = size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                                       fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f;
@@ -5966,7 +6023,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         vkCmdClearAttachments(vk_cmd(), 1, &ca, 2, cr);
                     }
                 }
-                if (g > 1.001f && size >= 0x230 && fabsf(f[19] - 960.0f) < 1.0f && fabsf(f[132] - 710.0f) < 1.0f &&
+                if (g > 1.001f && size >= 0x230 && g_cur_fs_hash == 0x943c952a24af2f9dull && fabsf(f[19] - 960.0f) < 1.0f && fabsf(f[132] - 710.0f) < 1.0f &&
                     fabsf(f[133] - 1080.0f) < 1.0f && fabsf(f[134] + 710.0f) < 1.0f)
                     totk_load_frame = pf;
                 bool load_ui = g > 1.001f && totk_load_frame == pf;
@@ -5996,7 +6053,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     // (#0B131E) via vkCmdClearAttachments before the first mask draw, and push the unstretched Zonai
                     // stone border strips (h=1080, x=+-960) flush to +-960*g for a true native 20:9 Scope frame.
                     static uint64_t scope_frame = ~0ull;
-                    bool scope_mask = fabsf(f[19]) < 1.0f && (
+                    bool scope_shader = g_cur_fs_hash == 0x28129be4fbd0b3a6ull || g_cur_fs_hash == 0x56051ef70ef1de7cull ||
+                                        g_cur_fs_hash == 0xc4acca01024f0e99ull;
+                    bool scope_mask = scope_shader && fabsf(f[19]) < 1.0f && (
                         (fabsf(f[133] - 540.0f) < 1.0f && (
                             (fabsf(f[132] - 1364.0f) < 1.0f && (fabsf(f[134] + 960.0f) < 1.0f || fabsf(f[134] + 404.0f) < 1.0f)) ||
                             (fabsf(f[132] - 556.0f) < 1.0f && (fabsf(f[134] - 404.0f) < 1.0f || fabsf(f[134] + 960.0f) < 1.0f)))) ||
@@ -6035,18 +6094,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                ((fabsf(f[19] + 960.0f) < 1.0f && f[132] > 0.0f && f[132] <= 260.0f) ||
                                 (fabsf(f[19] - 960.0f) < 1.0f && f[132] > 0.0f && f[132] <= 260.0f))) {
                         m[19] *= g;
-                    } else if (f[19] < -200.0f && f[19] + f[134] < -960.5f &&
-                               f[19] + f[134] + f[132] < -100.0f &&
-                               f[133] > 0.0f && f[133] <= 120.0f && fabsf(f[16] - 1.0f) < 0.01f) {
-                        // Left-bezel-docked slide-in banners (e.g. Quick Switch "By type / Sort (Y)"
-                        // rect 655x76 + 650x8 borders + 8x72 left cap at x=-670, left=-997.5): extend
-                        // left tail to -960*g so it docks cleanly to the wide left edge while keeping
-                        // the right end & text aligned and clear of on-screen controls.
+                    } else if (fabsf(f[23] + 165.0f) < 1.0f && fabsf(f[16] - 1.0f) < 0.01f &&
+                               ((g_cur_fs_hash == 0x943c952a24af2f9dull && fabsf(f[132] - 655.0f) < 1 && fabsf(f[133] - 76.0f) < 1) ||
+                                (g_cur_fs_hash == 0x28129be4fbd0b3a6ull &&
+                                 ((fabsf(f[132] - 650.0f) < 1 && fabsf(f[133] - 8.0f) < 1) ||
+                                  (fabsf(f[132] - 8.0f) < 1 && fabsf(f[133] - 72.0f) < 1))))) {
+                        // Quick Switch banner and borders, identified at f1600 in the weapon-menu capture.
+                        // Extend the tail throughout the slide. Keep the right cap with the text.
                         float pad = 960.0f * (g - 1.0f);
                         if (f[132] >= 200.0f) {
                             m[132] += pad;
                             m[134] -= pad;
-                        } else if (f[132] <= 32.0f) {
+                        } else if (f[134] < 0) {
                             m[134] -= pad;
                         }
                     } else if (dx_hud == 0) {
@@ -6055,27 +6114,43 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 } else if (dx_hud == 0 && g > 1.001f) {  // (the HUD out to the screen's edges while playing: widescreen_hud_shift_143)
                     m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
-                m[19] += dx_hud;
-                m[23] += dy;
+                if (size >= 0x230) {
+                    m[19] += dx_hud;
+                    m[23] += dy;
+                } else {
+                    m[3] += dx_hud / (960.0f * g);
+                    m[7] += dy / 540.0f;
+                }
+                if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
             }
         }
-        // TOTK 1.4.3 blurred text drop-shadow quad (fs 7234786660b77508, size 0x100): its 4x4 NDC transform sits
-        // at f[8..23] instead of f[0..15] (row 0 = f[8..11] X, row 1 = f[12..15] Y, row 3 = 0 0 0 1). Narrow its X
-        // row by g so blurred drop shadows align 1:1 directly behind their 16:9-narrowed text on wide displays.
-        if (g_game_version == 143 && t0 && vk_texture_scale_group(t0) == RS_OUT &&
-            g_cur_fs_hash == 0x7234786660b77508ull && size >= 0x60 &&
-            f[12] == 0.0f && f[13] > 0.0f && f[13] < 1.9f && f[14] == 0.0f &&
-            f[20] == 0.0f && f[21] == 0.0f && f[22] == 0.0f && f[23] == 1.0f) {
+        // A text's blurred shadow goes with its text (above): the clock's stayed at the bottom when the clock went up with
+        // the minimap (#138), and on the wide image each was beside its text
+        if (g_game_version == 143 && size == 0x100 && g_cur_fs_hash == TOTK_TEXT_SHADOW_FS && t0 &&
+            vk_texture_scale_group(t0) == RS_OUT && f[8] > 0 && f[9] == 0 && f[10] == 0 && f[12] == 0 && f[13] > 0 &&
+            f[14] == 0 && f[20] == 0 && f[21] == 0 && f[22] == 0 && f[23] == 1.0f) {
             extern bool widescreen_allowed(void);
-            float g = widescreen_factor();
-            if (widescreen_allowed() && g > 1.001f) {
-                bool load_shadow = totk_load_frame == renderer_present_count() && f[11] > 0.25f;
-                VkSpan c = vk_transient_copy(f, size, 256);
-                float *m = (float *)c.ptr;
-                for (int i = 8; i < 12; i++) m[i] /= g;
-                if (load_shadow) m[11] += (g - 1.0f) / g;
-                return ubo_span(c, size);
+            extern float widescreen_hud_top(float x, float y);
+            float dy = widescreen_hud_top(f[11] * 960.0f, f[15] * 540.0f), g = widescreen_factor();
+            bool wide = widescreen_allowed() && g > 1.001f;
+            if (wide || dy != 0) {
+                float m[64];
+                memcpy(m, f, sizeof m);
+                if (wide) {
+                    bool map = map_frame && renderer_present_count() - map_frame <= 1 && wide_map_on();
+                    for (int i = 8; i < 12; i++) m[i] /= g;
+                    if (map) m[11] = f[11];
+                    else if (totk_load_frame == renderer_present_count() && f[11] > 0.25f) m[11] += (g - 1.0f) / g;
+                    else {
+                        extern float widescreen_hud_top_x(float x, float y);
+                        float dx = widescreen_hud_top_x(f[11] * 960.0f, f[15] * 540.0f);
+                        if (dx == 0) dx = hud_dx_143(f[11] * 960.0f);
+                        m[11] += dx / (960.0f * g);
+                    }
+                }
+                m[15] += dy / 540.0f;
+                return ubo_span(vk_transient_copy(m, size, 256), size);
             }
         }
         if (widescreen_ui_centred() && t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f &&
@@ -6707,7 +6782,10 @@ static bool gaddr_write(uint64_t a);
 // own bytes, as with the desktop's import - no CPU copies (gcopy_prepare), and what a compute pass writes the next
 // draw reads (the game's lighting: lights listed by compute, read by the fragment shaders). Freed on reset (vkFreeMemory
 // unmaps it; runtime/main.c then remaps the whole window). LARECOMP_VK_NO_PLACED=1: off (CPU copies).
-bool vk_heap_file_possible(void) { return g_vk.mem_fd; }  // (the start screen's Driver compatibility)
+bool vk_heap_file_possible(void) {  // (the start screen's Driver compatibility)
+    extern bool vk_driver_is_xclipse530(void);
+    return g_vk.mem_fd && !vk_driver_is_xclipse530();
+}
 
 // The heap as an Android hardware buffer (memfd_probe.c: a gralloc BLOB, its dma-buf mapped at the heap's address by
 // mmap and the buffer imported into Vulkan), after the driver's own memory: the Mali-G720's stock driver exports none
@@ -6835,14 +6913,21 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
 // The heap through an exported file asked for (the setting, or LARECOMP_VK_MEMFD) and possible here (vk_heap_place)
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
-// and said so, and CPU copies run (as they did with RADV and the setting off, #393).
+// and said so, and CPU copies run (as they did with RADV and the setting off, #393). Nor with Samsung's own driver on the
+// Xclipse 530 (#61: the same SIGBUS through its map moved).
 bool vk_heap_file_asked(void) {
     const char *e = getenv("LARECOMP_VK_MEMFD");
-    extern bool vk_driver_is_radv(void);
+    extern bool vk_driver_is_radv(void), vk_driver_is_xclipse530(void);
     if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_radv()) {
         static int told;
         if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with RADV (the game crashed at "
                          "its first access to it) - shader global memory through CPU copies\n");
+        return false;
+    }
+    if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_xclipse530()) {
+        static int told;
+        if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with the Xclipse 530's driver (the "
+                         "game crashed at its first atomic access to it) - shader global memory through CPU copies\n");
         return false;
     }
     return g_vk.mem_fd && (e ? atoi(e) != 0 : g_settings.heap_file);
@@ -9297,6 +9382,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
+    maxwell_cb1_opaque = cb1_opaque();
     loop_guard();
 #endif
     ShaderKey k = {0};
@@ -9998,9 +10084,19 @@ static void draw_(CmdRec *r, bool indexed) {
         pass_open_dw = writes_depth;
         // (pass barriers held to fragment work: a vertex stage reading textures or memory another pass or dispatch may
         // have just written begins its pass behind a full barrier - ending one held to fragment work)
+        // (LARECOMP_VS_HAZARD_GPU_OWNED=1: only textures the GPU writes, or unresolved ones, and memory)
         if (frag_barrier_on() && (pr->vi->ntex > 0 || pr->vi->uses_gmem)) {
-            if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
-            pass_vs_reads_next = true;
+            bool vs_haz = pr->vi->uses_gmem || !vs_haz_narrow_on();
+            for (int ti = 0; !vs_haz && ti < pr->vi->ntex; ti++) {
+                NvnTexture *t = shader_texture_object(0, &pr->vi->tex[ti]);
+                if (!t || !t->backend || ((TexBackend *)t->backend)->gpu_owned) vs_haz = true;  // (unresolved: a hazard)
+            }
+            if (vs_haz) {
+                uint64_t dk = (in_pass && !st.rt_dirty) ? pass_key : det_key();
+                if (dk && vs_haz_narrow_on()) det_note_vs(dk);
+                if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
+                pass_vs_reads_next = true;
+            }
         }
         begin_pass();
         pass_open_dw = -1;
