@@ -651,6 +651,14 @@ static void create_device(void) {
     bool robust2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     if (robust2) ext[n_ext++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
 #endif
+    {
+        const char *am = getenv("LARECOMP_ASTC_DECODE_MODE");
+        bool want_am = am && atoi(am) != 0;
+        if (want_am && has_ext(ep, ne, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME) && !env_on("LARECOMP_VK_NO_ASTC_UNORM")) {
+            g_vk.astc_decode_mode = true;
+            ext[n_ext++] = VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME;
+        }
+    }
     // the guest heap as GPU memory mapped at its own address (exec.c vk_heap_place; Turnip has it)
     g_vk.map_placed = has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
     if (g_vk.map_placed) {
@@ -658,14 +666,6 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
-    {
-        const char *am = getenv("LARECOMP_ASTC_DECODE_MODE");
-        bool want_am = am ? atoi(am) != 0 : (g_vk.props.vendorID == 0x13B5);
-        if (want_am && has_ext(ep, ne, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME) && !env_on("LARECOMP_VK_NO_ASTC_UNORM")) {
-            g_vk.astc_decode_mode = true;
-            ext[n_ext++] = VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME;
-        }
-    }
 #endif
     free(ep);
 
@@ -2450,6 +2450,19 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
 // game's first access to it (exec.c vk_heap_file_asked)
 bool vk_driver_is_radv(void) {
@@ -2461,6 +2474,20 @@ bool vk_driver_is_radv(void) {
         r = d.driverID == VK_DRIVER_ID_MESA_RADV;
     }
     return r > 0;
+}
+
+// Samsung's own driver on the Xclipse 530: its exported files take no memory the CPU can use, and its map moved to the
+// heap's address took a SIGBUS at the game's first atomic there (#61, driver 25.3.21; exec.c vk_heap_file_asked). Not the
+// other Xclipses: the 940 took the moved map.
+bool vk_driver_is_xclipse530(void) {
+    static int x = -1;
+    if (x < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        x = d.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY && strstr(p.properties.deviceName, "Xclipse 530") != NULL;
+    }
+    return x > 0;
 }
 #endif
 

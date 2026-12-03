@@ -1752,7 +1752,7 @@ static void version_rows(bool busy, bool focus) {
                                         "one starts TOTKDroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
         if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (focus && v == cur) ImGui::SetFocusID(opt_row_id(), ImGui::GetCurrentWindow());
     }
 }
 
@@ -2508,7 +2508,7 @@ extern "C" void launcher_run(const char *root) {
         fprintf(stderr, "[ui] the start screen's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font_small = g_font_menu = g_font_title = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (the font files, each face's own copy: a phone's CJK one is ~20 MB, seven faces)
     ImGuiStyle &st = ImGui::GetStyle();
     st.Colors[ImGuiCol_Header] = ImVec4(0, 0, 0, 0);
     st.Colors[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, 0.08f);

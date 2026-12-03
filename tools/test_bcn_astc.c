@@ -175,7 +175,7 @@ static int test_bc5(long n) {
         printf("BC5 %-16s: %7ld blocks, max diff %2d, >2 blocks %ld\n", kind[k], count[k], worst[k], over2[k]);
     }
     printf("BC5 illegal=%d\n", illegal);
-    return illegal > 0;
+    return illegal > 0 || worst[0] > 2 || worst[1] > 2 || worst[2] > 2;
 }
 
 static int test_bc3(long n) {
@@ -225,6 +225,9 @@ static int test_bc3(long n) {
                    worst_a[s][k], a_over3[s][k]);
         }
     printf("BC3 illegal=%d\n", illegal);
+    for (int s = 0; s < 2; s++)
+        for (int k = 0; k < 3; k++)
+            if (worst_rgb[s][k] > 3 || worst_a[s][k] > 3) return 1;
     return illegal > 0;
 }
 

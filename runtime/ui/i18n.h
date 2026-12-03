@@ -12,4 +12,5 @@ const char *tr(const char *en);
 std::string ui_upper(const char *s);
 // After a menu font is added to atlas: the letters it lacks for the menu language (Cyrillic, Japanese, Korean, Chinese)
 // merged into it from the phone's own fonts, at about the same height (size_px: the font's own)
-void i18n_merge_fonts(ImFontAtlas *atlas, float size_px);
+// base: the file of the font they go into, for letters as tall as its own (NULL: Baloo 2)
+void i18n_merge_fonts(ImFontAtlas *atlas, float size_px, const char *base = nullptr);
