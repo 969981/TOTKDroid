@@ -2878,6 +2878,33 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
             (unsigned long long)t->addr, (unsigned long long)e->seq);
 }
 
+// (objects.c nvnMemoryPoolFinalize) a memory pool the game gave back: the write-backs still queued into its storage
+// don't land. wb_apply copied them to the address kept at wb_queue whenever their submission finished, and with the sync
+// lag (or a slow GPU: Mali) that can be after the game has reused the memory for something else - a few KB of texels
+// over its objects. From TotK Native (AurelioB/totk-android dcb0bb5d, MIT: a released pool's pending write-back refused at
+// landing). Not covered: a write-back queued after the finalize by the render thread (a frame ahead) for commands recorded
+// before it. LARECOMP_WB_KEEP_FREED=1: they land, as before.
+void vk_wb_forget(uint64_t lo, uint64_t hi) {
+    static int keep = -1;
+    if (keep < 0) keep = getenv("LARECOMP_WB_KEEP_FREED") != NULL;
+    if (keep || !wb_ptr || hi <= lo) return;
+    static uint64_t forgot;
+    int n = 0;
+    pthread_mutex_lock(&wb_lock);
+    for (int i = 0; i < WB_SLOTS; i++) {
+        WbEntry *e = &wb_ent[i];
+        uint64_t end = e->addr + (e->pitch ? e->pitch * e->hb : (uint64_t)e->wb * e->hb * e->bpb);
+        if (e->busy && e->addr < hi && end > lo) e->busy = false, n++;
+    }
+    pthread_mutex_unlock(&wb_lock);
+    if (!n) return;
+    uint64_t k = __atomic_add_fetch(&forgot, (uint64_t)n, __ATOMIC_RELAXED);
+    static int nlog;
+    if (nlog++ < 20 || !(nlog & 255))
+        LOG("[vk] write-backs into a finalized memory pool %#llx-%#llx: %d not landed (%llu so far)\n", (unsigned long long)lo,
+            (unsigned long long)hi, n, (unsigned long long)k);
+}
+
 static void wb_apply(uint64_t done) {
     if (!wb_ptr) return;
     pthread_mutex_lock(&wb_lock);
