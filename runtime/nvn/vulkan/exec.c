@@ -1863,6 +1863,7 @@ static int g_gate_workers = 1;     // (the worker count; the gate off when 1)
 static bool g_gate_off = true;     // (set before the workers start)
 static int g_gate_active;          // (jobs running; jobs_lock)
 static _Atomic int g_gate_slots = 1 << 20;  // (compiles allowed at once)
+static _Atomic int g_gate_maps_tight;       // (1 when /proc/self/maps is >= 60% of vm.max_map_count)
 static _Atomic uint64_t g_gate_t;  // (when the limits were last read)
 static _Atomic int g_urgent;       // (waited-on builds: wait_built)
 
@@ -1917,11 +1918,13 @@ static void gate_refresh(void) {
     // behind a single cold shaderc compile in Lookout Landing while MemAvailable sat at ~500-580 MB on a 16 GB phone)
     uint64_t one_mb = g_vk.props.vendorID == 0x13B5 ? 300 : 600;
     if (av) n = av < one_mb ? 1 : av < 1200 && n > 2 ? 2 : n;
-    if (mx > 0 && maps >= 0) {
+    bool maps_tight = mx > 0 && maps >= 0 && maps * 100 >= mx * 60;
+    if (maps_tight) {
         if (maps * 100 >= mx * 75) n = 1;
-        else if (maps * 100 >= mx * 60 && n > 2) n = 2;
+        else if (n > 2) n = 2;
     }
     if (n < 1) n = 1;
+    atomic_store(&g_gate_maps_tight, maps_tight);
     int was = atomic_exchange(&g_gate_slots, n);
     static int logged;  // (only this thread, one at a time: the exchange above)
     if (n != was && (n < g_gate_workers || logged) && logged++ < 12)
@@ -1931,9 +1934,33 @@ static void gate_refresh(void) {
 static void gate_refresh(void) {}
 #endif
 
+// At most one compile past LARECOMP_GATE_LONG_MS (Mali default 1000; 0: off) stops counting against the gate (active
+// compiles <= g_gate_slots + 1), unless /proc/self/maps is >= 60% of vm.max_map_count. One lake shader (~10 s in
+// Mali's isOnDiscardPath) held the sole slot at < 300 MB MemAvailable and blocked the rest: on a cold cache the water
+// surface stayed missing for minutes. Cold route replay with the gate held to 1: backlog cleared in 18-28 s vs. still
+// skipping at 88 s. g_job_t0: jobs_lock.
+enum { GATE_MAX_WORKERS = 16 };
+static uint64_t g_job_t0[GATE_MAX_WORKERS];  // (when each worker's running job began; 0: idle)
+static int g_nworker_ids;
+static int gate_counted(void) {
+    static int64_t long_ns = -1;
+    if (long_ns < 0) {
+        const char *e = getenv("LARECOMP_GATE_LONG_MS");
+        long_ns = (e ? atoll(e) : g_vk.props.vendorID == 0x13B5 ? 1000 : 0) * 1000000ll;
+    }
+    if (!long_ns || atomic_load(&g_gate_maps_tight)) return g_gate_active;
+    uint64_t now = SDL_GetTicksNS();
+    for (int i = 0; i < g_nworker_ids; i++)
+        if (g_job_t0[i] && now - g_job_t0[i] >= (uint64_t)long_ns)
+            return g_gate_active > 0 ? g_gate_active - 1 : 0;
+    return g_gate_active;
+}
 static void *worker(void *a) {
     (void)a;
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - vk_fpenv.h)
+    pthread_mutex_lock(&jobs_lock);
+    int wid = g_nworker_ids < GATE_MAX_WORKERS ? g_nworker_ids++ : -1;
+    pthread_mutex_unlock(&jobs_lock);
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -1943,7 +1970,7 @@ static void *worker(void *a) {
             pthread_mutex_lock(&jobs_lock);
             if (!jobs_head) { pthread_mutex_unlock(&jobs_lock); continue; }  // (another worker took it)
             if (!atomic_load(&g_urgent) && !atomic_load_explicit(&jobs_abort, memory_order_acquire) &&
-                g_gate_active >= atomic_load(&g_gate_slots)) {  // (a drain lets the queue run out: its jobs end at once)
+                gate_counted() >= atomic_load(&g_gate_slots)) {  // (a drain lets the queue run out: its jobs end at once)
                 // (timed: memory freed elsewhere raises the slots without a job finishing)
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
@@ -1958,11 +1985,13 @@ static void *worker(void *a) {
         jobs_head = j->next;
         if (!jobs_head) jobs_tail = NULL;
         g_gate_active++;
+        if (wid >= 0) g_job_t0[wid] = SDL_GetTicksNS();
         pthread_mutex_unlock(&jobs_lock);
         j->fn(j->arg);
         free(j);
         pthread_mutex_lock(&jobs_lock);
         g_gate_active--;
+        if (wid >= 0) g_job_t0[wid] = 0;
         if (!g_gate_off) pthread_cond_broadcast(&jobs_cond);  // (gated workers: a slot is free)
         pthread_mutex_unlock(&jobs_lock);
         build_done_wake();  // (jobs_drain waits for the queues to run dry)
@@ -3776,6 +3805,7 @@ typedef struct {
                         // (set when the program is made: from the GLSL, or from its .smeta file - which has no GLSL)
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     _Atomic int urgent; // 1: a draw waits on this program (its jobs go to the head of the queues; BOTWRecomp e8fac0f)
+    uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
     uint64_t meta_h1[2], meta_h2[2];  // (.smeta keys of its stages: vertex, fragment; BOTWRecomp b4e80e7)
     bool meta_key_ok[2];
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
@@ -4542,6 +4572,7 @@ typedef struct {
     uint32_t used_s;     // when it was last bound (g_exec_s: no clock read per draw, BOTWRecomp fd7ec98)
     uint64_t seq;        // and that submission (pipe_evict)
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
+    uint32_t bump_frame; // (build_bump) the frame its queued build last moved to the queue head
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
 #ifdef __ANDROID__
     bool prewarmed;      // built ahead by pipeline_prewarm.inc, no draw has used it yet
@@ -4923,6 +4954,48 @@ static void build_pipeline(void *arg) {
     signal_build_done(&pp->state, r == VK_SUCCESS ? 1 : 2);
 }
 
+// A draw skipped because its pipeline or program is still queued moves that job to the head of its queue (at most
+// once every 15 frames per object; a program is also marked urgent, so its later stages queue at the head). The
+// queues are FIFO otherwise: on a cold cache a burst of new pipelines (~540 walking off the Great Sky Island into the
+// lake) left what is on screen now - the water surface - behind builds for things already passed. Builds no draw
+// asks for again drift to the back. Mali by default (where measured); LARECOMP_BUILD_BUMP=1 / 0: on / off on any GPU;
+// LARECOMP_AB=<n>:bump.
+static bool build_bump_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_BUILD_BUMP");
+        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+    }
+    int ab = AB("bump");
+    return ab >= 0 ? ab == 1 : on;
+}
+static bool bump_due(uint32_t *bump_frame) {
+    uint32_t f = (uint32_t)renderer_present_count();
+    if (*bump_frame && f - *bump_frame < 15) return false;
+    *bump_frame = f ? f : 1;
+    return true;
+}
+static bool bump_queue(pthread_mutex_t *lock, pthread_cond_t *cond, Job **head, Job **tail, void *arg) {
+    Job *j = mw_job_steal(lock, head, tail, arg);
+    if (!j) return false;  // (running, done, or never queued)
+    pthread_mutex_lock(lock);
+    j->next = *head;
+    *head = j;
+    if (!*tail) *tail = j;
+    pthread_cond_signal(cond);
+    pthread_mutex_unlock(lock);
+    return true;
+}
+static void build_bump(Pipe *pp) {
+    if (!build_bump_on() || !bump_due(&pp->bump_frame)) return;
+    bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, pp);
+}
+static void prog_bump(Prog *p) {
+    if (!p || !build_bump_on() || !bump_due(&p->bump_frame)) return;
+    atomic_store_explicit(&p->urgent, 1, memory_order_relaxed);
+    if (!bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, p))
+        bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
+}
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     if (keep && !sync_shaders() && urgent_builds_on()) {
@@ -9660,7 +9733,12 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_builds_on());  // (after keep: a waited-on program's jobs go first)
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
-    if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; skip_note("shader"); return; }
+    if (!pr || atomic_load(&pr->state) != 1) {
+        stat_skipped++;
+        skip_note("shader");
+        if (pr && !atomic_load(&pr->state)) prog_bump(pr);
+        return;
+    }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
         static uint64_t last_fs, last_hash;
         uint64_t fs = st.program->stages[1].code_addr;
@@ -10189,6 +10267,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
         skip_note("pipeline");
+        if (!atomic_load(&pp->state)) build_bump(pp);
         return;
     }
     ss_enabled();
