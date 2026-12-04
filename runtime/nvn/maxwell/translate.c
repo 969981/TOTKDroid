@@ -44,6 +44,7 @@ bool maxwell_gfind_cache = true;  // (gfind: the last range found first; LARECOM
 bool maxwell_no_switch;
 bool maxwell_no_local_struct;
 bool maxwell_native_half;
+bool maxwell_fp16_alu;
 bool maxwell_fast_minmax;
 bool maxwell_cb_window;
 bool maxwell_cb1_opaque;
@@ -89,6 +90,8 @@ typedef struct {
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
     bool uses_branches, uses_cc, uses_local, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
+    bool uses_half;  // (some half op ran in f16vec2: maxwell_fp16_alu)
+    bool h16;        // (the half op being emitted runs in f16vec2: no F32 operand or result)
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
     uint32_t noperspective_mask;  // fragment inputs using pass (linear) interpolation
@@ -392,9 +395,8 @@ static void attr_store(Ctx *c, int src, uint32_t addr) {
 // Swizzle: 0 H1_H0 (both halves), 1 F32 (one f32 used for both lanes), 2 H0_H0, 3 H1_H1.
 // Merge: 0 H1_H0 (pack both), 1 F32 (lane 0 as f32), 2 MRG_H0 (replace low half), 3 MRG_H1 (replace high half).
 static const char *hsrc(Ctx *c, const char *v, int swz, bool neg, bool abs_, char *buf) {
-    (void)c;
     char t[300];
-    sprintf(t, "hx(%s, %du)", v, swz);
+    sprintf(t, c->h16 ? "hx16(%s, %du)" : "hx(%s, %du)", v, swz);
     if (abs_ && neg) sprintf(buf, "(-abs(%s))", t);
     else if (abs_) sprintf(buf, "abs(%s)", t);
     else if (neg) sprintf(buf, "(-%s)", t);
@@ -405,10 +407,10 @@ static const char *hsrc(Ctx *c, const char *v, int swz, bool neg, bool abs_, cha
 
 static void hstore(Ctx *c, int d, const char *expr, int merge, bool sat) {
     char t[2048], e[1700];
-    if (sat) sprintf(e, "saturate(%s)", expr); else strcpy(e, expr);
+    if (sat) sprintf(e, c->h16 ? "saturate16(%s)" : "saturate(%s)", expr); else strcpy(e, expr);
     if (d == RZ) return;
     c->reg_used[d] = 1;
-    sprintf(t, "hpack(%s, %du, r%d)", e, merge, d);
+    sprintf(t, c->h16 ? "hpack16(%s, %du, r%d)" : "hpack(%s, %du, r%d)", e, merge, d);
     set_reg(c, d, t);
 }
 
@@ -457,8 +459,11 @@ static bool emit_half(Ctx *c, uint64_t w) {
                 sprintf(ib, "0x%08xu", himm(w)); bv = ib;
             }
         }
+        c->h16 = maxwell_fp16_alu && c->stage == STAGE_FRAGMENT && merge != 1 && swa != 1 && swb != 1;
         sprintf(t, kind == 0 ? "(%s + %s)" : "(%s * %s)", HS(R(a), swa, nega, absa), HS(bv, swb, negb, absb));
         hstore(c, d, t, merge, sat);
+        c->uses_half |= c->h16;
+        c->h16 = false;
         return true;
     }
     // ---- HFMA2 (reg 5d00, cr 70xx|0x80, rc 60xx|0x80, imm 70xx, 32I 28)
@@ -500,8 +505,11 @@ static bool emit_half(Ctx *c, uint64_t w) {
             sprintf(ib, "0x%08xu", (uint32_t)bits(w, 20, 32)); bv = ib; cv = R(d);
             break;
         }
+        c->h16 = maxwell_fp16_alu && c->stage == STAGE_FRAGMENT && merge != 1 && swa != 1 && swb != 1 && swc != 1;
         sprintf(t, "fma(%s, %s, %s)", HS(R(a), swa, false, false), HS(bv, swb, negb, false), HS(cv, swc, negc, false));
         hstore(c, d, t, merge, sat);
+        c->uses_half |= c->h16;
+        c->h16 = false;
         return true;
     }
     // ---- HSETP2 / HSET2 (reg forms)
@@ -3321,8 +3329,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
+    bool fp16_alu = maxwell_fp16_alu && stage == STAGE_FRAGMENT && c->uses_half;
     sp(&s, "#version 460\n");
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
+    if (fp16_alu) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n");
     if (c->uses_vote) sp(&s, "#extension GL_KHR_shader_subgroup_vote : require\n#extension GL_KHR_shader_subgroup_ballot : require\n");
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
@@ -3338,6 +3348,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
                "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn\n");
     }
+    if (fp16_alu)  // (the half ops without an F32 operand or result, in f16vec2: hsrc / hstore's hx16, hpack16, saturate16)
+        sp(&s, "f16vec2 hx16(uint v, uint swz) { f16vec2 h = unpackFloat2x16(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+               "uint hpack16(f16vec2 r, uint merge, uint old) { uint p = packFloat2x16(r); "
+               "if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); if (merge == 3u) return (old & 0xFFFFu) | (p & 0xFFFF0000u); return p; }\n"
+               "f16vec2 saturate16(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
     if (maxwell_fast_minmax) {
         // (maxwell_fast_minmax) the GPU's own min / max / saturation: on Adreno, as in D3D, min and max return the
         // operand that isn't NaN and a clamp to [0, 1] is the saturate modifier (NaN to 0) - the Maxwell semantics

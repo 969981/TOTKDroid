@@ -4144,6 +4144,21 @@ static bool qcom_no_switch(void) {
 static bool cbwin_wanted(void);  // (below gmem_placed)
 #endif
 
+static bool vk_fp16_alu_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        if (!g_vk.shader_float16) {
+            on = 0;
+        } else {
+            const char *fe = getenv("LARECOMP_FP16_ALU");
+            bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+            on = (fe ? atoi(fe) != 0 : mali_g925) ? 1 : 0;
+        }
+        LOG("[vk] native SM53 FP16 fragment ALU: %s\n", on ? "on" : "off");
+    }
+    return on != 0;
+}
+
 #ifdef __ANDROID__
 // (BOTWRecomp b4e80e7) The translator's switches for one translation, gathered in one place: translate_program applies
 // them to the maxwell_* globals and the .smeta keys hash them, so what a key covers is what the translation used.
@@ -4193,6 +4208,7 @@ static void trans_cfg_get(MwTransCfg *c) {
         if (!getenv("LARECOMP_QCOM_LOCAL")) f |= MW_TF_NO_LOCAL_STRUCT;
     }
     if (!getenv("LARECOMP_BITWISE_HALF")) f |= MW_TF_NATIVE_HALF;
+    if (vk_fp16_alu_on()) f |= MW_TF_FP16_ALU;
     if (!getenv("LARECOMP_SAFE_MATH")) f |= MW_TF_FAST_MINMAX;
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
     if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
@@ -4235,6 +4251,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_no_switch = (c->flags & MW_TF_NO_SWITCH) != 0;
     maxwell_no_local_struct = (c->flags & MW_TF_NO_LOCAL_STRUCT) != 0;
     maxwell_native_half = (c->flags & MW_TF_NATIVE_HALF) != 0;
+    maxwell_fp16_alu = (c->flags & MW_TF_FP16_ALU) != 0;
     maxwell_fast_minmax = (c->flags & MW_TF_FAST_MINMAX) != 0;
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
     maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
@@ -9564,6 +9581,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_no_switch = qcom_no_switch();
     maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
+    maxwell_fp16_alu = vk_fp16_alu_on();
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
     maxwell_cb1_opaque = cb1_opaque();
     loop_guard();
