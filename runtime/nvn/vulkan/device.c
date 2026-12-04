@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "../../paths.h"
 #include "../../settings.h"
@@ -2296,6 +2299,15 @@ void ui_window_init(void) {
             if (n >= 840 && n < 900 && !getenv("IR3_SHADER_DEBUG")) {
                 setenv("IR3_SHADER_DEBUG", "nouboopt", 1);
                 LOG("[vk] %s: IR3_SHADER_DEBUG=nouboopt (shadows drawn red, #32)\n", model);
+            }
+            // The Adreno 740 on One UI 9 uses the newer Qualcomm UBWC flag layout when Android composites the game with
+            // another layer (overlay corruption under Turnip): match it before the driver loads (BOTWRecomp 4ec94b52)
+            const char *custom_driver = getenv("LARECOMP_VK_DRIVER");
+            char one_ui[PROP_VALUE_MAX];
+            if (custom_driver && *custom_driver && !getenv("FD_DEV_FEATURES") && n == 740 &&
+                __system_property_get("ro.build.version.oneui", one_ui) > 0 && atoi(one_ui) >= 90000) {
+                setenv("FD_DEV_FEATURES", "enable_tp_ubwc_flag_hint=1", 0);
+                LOG("[vk] Adreno 740 on One UI %s: FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1 (overlay corruption)\n", one_ui);
             }
         }
         g_lrz_at_start = lrz != 0;
