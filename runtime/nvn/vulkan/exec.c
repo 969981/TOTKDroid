@@ -137,6 +137,7 @@ static uint32_t pass_dup_null;  // (color slots left unbound: their image is bou
 #define DET_TAB 4096
 #define DET_F_VS_READS      1u  // (LARECOMP_VS_HAZARD_GPU_OWNED: a draw's vertex stage read a GPU-written texture here)
 #define DET_F_WRITTEN_VALID 2u  // (written is known: an entry made by det_note_vs alone predicts no slots)
+#define DET_F_READS_DIRTY   4u  // (LARECOMP_BARRIER_ELIDE: a draw here read a target written since the last barrier)
 static struct { uint64_t key; uint8_t written; uint8_t flags; } det_tab[DET_TAB];
 static uint64_t pass_key;      // (the open pass's, 0: none)
 static uint8_t pass_detached;  // color slots left out of the open pass
@@ -180,6 +181,18 @@ static void det_note_vs(uint64_t key) {
     uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
     if (det_tab[slot].key == key) det_tab[slot].flags |= DET_F_VS_READS;
     else det_tab[slot].key = key, det_tab[slot].written = 0, det_tab[slot].flags = DET_F_VS_READS;
+}
+static bool det_known_no_dirty_read(uint64_t key) {
+    if (!key) return false;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    return det_tab[slot].key == key && (det_tab[slot].flags & DET_F_WRITTEN_VALID) &&
+           !(det_tab[slot].flags & DET_F_READS_DIRTY);
+}
+static void det_note_reads_dirty(uint64_t key) {
+    if (!key) return;
+    uint32_t slot = (uint32_t)(key >> 40) & (DET_TAB - 1);
+    if (det_tab[slot].key == key) det_tab[slot].flags |= DET_F_READS_DIRTY;
+    else det_tab[slot].key = key, det_tab[slot].written = 0, det_tab[slot].flags = DET_F_READS_DIRTY;
 }
 
 // (diagnosis) LARECOMP_DRV_TIMES=1: time in the driver calls around submissions, per frame every 120 frames ("[drvt]")
@@ -1149,6 +1162,25 @@ static bool vtx_hazard = true;
 static bool pass_frag_only;      // the open pass began behind a fragment-only barrier
 static bool pass_vs_reads_next;  // the pass about to begin has a draw whose vertex stage reads textures or memory
 static uint64_t stat_frag_barriers, stat_frag_restarts;
+#define PASS_DIRTY_MAX 32
+typedef struct { VkImage img; uint64_t addr; uint16_t layer, level; uint8_t multi; } PassDirtySub;
+typedef struct { VkImage img; uint64_t addr; } PassDirtyTex;
+static PassDirtySub pass_dirty_sub[PASS_DIRTY_MAX];
+static int pass_ndirty_sub;
+static PassDirtyTex pass_dirty_tex[PASS_DIRTY_MAX];
+static int pass_ndirty_tex;
+static bool pass_elided_barrier;
+static bool pass_open_reads_dirty;
+static bool pass_force_barrier_next;
+static uint64_t stat_pass_bar_elided, stat_pass_bar_miss;
+static PassDirtyTex pass_read_tex[PASS_DIRTY_MAX];  // (textures the draws since the last barrier sampled: write-after-read)
+static int pass_nread_tex;
+static inline void pass_dirty_clear(void) {
+    pass_ndirty_sub = 0;
+    pass_ndirty_tex = 0;
+    pass_nread_tex = 0;
+    pass_elided_barrier = false;
+}
 // LARECOMP_VS_HAZARD_GPU_OWNED=1: a vertex stage's textures count as a hazard only when the GPU writes them (gpu_owned),
 // and the passes whose vertex stages read such remember it (det_tab); off (default): any vertex texture or memory read
 static bool vs_haz_narrow_on(void) {
@@ -1165,8 +1197,20 @@ static bool frag_barrier_on(void) {  // (Mali only by default; LARECOMP_BARRIER_
     }
     return on;
 }
+static bool pass_elide_on(void) {  // opt-in (LARECOMP_BARRIER_ELIDE=1): elide pass barriers between disjoint render targets
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_BARRIER_ELIDE");
+        on = (frag_barrier_on() && e && atoi(e) != 0) ? 1 : 0;
+        if (on) LOG("[vk] disjoint render-pass barriers elided across non-overlapping targets\n");
+    }
+    return on != 0;
+}
 void vk_full_barrier(VkCommandBuffer cb) {
     vtx_hazard = true;  // (begin_pass clears it after its own)
+    // (not one in the upload buffer: it runs before the main buffer, so before the open pass too - a pass the elision
+    // left unbarriered still needs the next one)
+    if (cb != subs[cur_sub].upload) pass_dirty_clear();
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
@@ -3070,6 +3114,83 @@ static bool no_chunks_now(void) {
     extern bool framepace_in_menu(void);
     return !keep && framepace_in_menu();
 }
+static NvnTexture *alias_peek(NvnTexture *t);
+static bool pass_dirty_has_tex(const NvnTexture *t) {
+    if (!t || !t->backend) return false;
+    VkImage img = ((const TexBackend *)t->backend)->image;
+    uint64_t addr = t->addr;
+    for (int i = 0; i < pass_ndirty_tex; i++) {
+        if ((img && pass_dirty_tex[i].img == img) || (addr && pass_dirty_tex[i].addr == addr)) return true;
+    }
+    return false;
+}
+static void pass_dirty_sub_info(const NvnTexture *t, const NvnTextureView *v, bool has_v, PassDirtySub *out) {
+    out->img = ((const TexBackend *)t->backend)->image;
+    out->addr = t->addr;
+    out->layer = (uint16_t)((has_v && (v->setmask & 2)) ? v->min_layer : 0);
+    out->level = (uint16_t)((has_v && (v->setmask & 1)) ? v->base_level : 0);
+    bool ml = (has_v && (v->setmask & 2)) ? (v->num_layers != 1) : (t->layout.layers > 1);
+    bool mv = (has_v && (v->setmask & 1)) ? (v->num_levels != 1) : (t->levels > 1);
+    out->multi = (ml || mv) ? 1 : 0;
+}
+static bool pass_dirty_sub_conflicts(const PassDirtySub *s) {
+    for (int i = 0; i < pass_ndirty_sub; i++) {
+        const PassDirtySub *e = &pass_dirty_sub[i];
+        if (e->img == s->img) {
+            if (e->multi || s->multi || (e->layer == s->layer && e->level == s->level)) return true;
+        } else if (s->addr && e->addr == s->addr) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool pass_read_has(const NvnTexture *t) {
+    VkImage img = ((const TexBackend *)t->backend)->image;
+    for (int i = 0; i < pass_nread_tex; i++)
+        if ((img && pass_read_tex[i].img == img) || (t->addr && pass_read_tex[i].addr == t->addr)) return true;
+    return false;
+}
+static bool pass_dirty_overlaps_rt(uint8_t detached) {
+    int count = 0;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)  // (write after read: a target an earlier draw sampled)
+        if (!((detached >> i) & 1) && st.rt.color[i] && st.rt.color[i]->backend && pass_read_has(st.rt.color[i])) return true;
+    if (st.rt.depth && st.rt.depth->backend && pass_read_has(st.rt.depth)) return true;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        if ((detached >> i) & 1) continue;
+        const NvnTexture *t = st.rt.color[i];
+        if (!t) continue;
+        if (!t->backend || !((const TexBackend *)t->backend)->image) return true;
+        PassDirtySub s;
+        pass_dirty_sub_info(t, &st.rt.cview[i], st.rt.has_cview[i] != 0, &s);
+        if (pass_dirty_sub_conflicts(&s)) return true;
+        count++;
+    }
+    if (st.rt.depth) {
+        const NvnTexture *t = st.rt.depth;
+        if (!t->backend || !((const TexBackend *)t->backend)->image) return true;
+        PassDirtySub s;
+        pass_dirty_sub_info(t, &st.rt.dview, st.rt.has_dview != 0, &s);
+        if (pass_dirty_sub_conflicts(&s)) return true;
+        count++;
+    }
+    return pass_ndirty_sub + count > PASS_DIRTY_MAX;
+}
+static void pass_dirty_push(const NvnTexture *t, const NvnTextureView *v, bool has_v) {
+    if (!t || !t->backend || !((const TexBackend *)t->backend)->image) return;
+    if (pass_ndirty_sub < PASS_DIRTY_MAX)
+        pass_dirty_sub_info(t, v, has_v, &pass_dirty_sub[pass_ndirty_sub++]);
+    if (!pass_dirty_has_tex(t) && pass_ndirty_tex < PASS_DIRTY_MAX)
+        pass_dirty_tex[pass_ndirty_tex++] = (PassDirtyTex){((const TexBackend *)t->backend)->image, t->addr};
+}
+static void pass_dirty_record_current(const VkRenderingAttachmentInfo ca[8], bool has_d, bool has_s) {
+    if (!pass_elide_on()) return;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        if (ca[i].imageView != VK_NULL_HANDLE && st.rt.color[i])
+            pass_dirty_push(st.rt.color[i], &st.rt.cview[i], st.rt.has_cview[i] != 0);
+    }
+    if ((has_d || has_s) && st.rt.depth)
+        pass_dirty_push(st.rt.depth, &st.rt.dview, st.rt.has_dview != 0);
+}
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
@@ -3158,26 +3279,39 @@ static void begin_pass(void) {
     extern int vk_ab(const char *what);
     bool pred_vs = vs_haz_narrow_on() && det_predict_vs(pass_key);
     bool frag_only = frag_barrier_on() && !vtx_hazard && !pass_vs_reads_next && !pred_vs;
+    bool elide_bar = pass_elide_on() && frag_only && pass_ndirty_sub > 0 &&
+                     !pass_open_reads_dirty && !pass_force_barrier_next &&
+                     det_known_no_dirty_read(pass_key) &&
+                     !pass_dirty_overlaps_rt(pass_detached);
     pass_frag_only = frag_only;
+    pass_elided_barrier = elide_bar;
     pass_vs_reads_next = false;
+    pass_force_barrier_next = false;
     if (no_barrier || AB("nobarrier") == 1) {
+        pass_dirty_clear();
+    } else if (elide_bar) {
+        stat_pass_bar_elided++;
     } else if (frag_only) {  // (only the fragment work waits: the vertex work may overlap the passes before - a tiler's)
+        pass_dirty_clear();
         stat_frag_barriers++;
         rpMemBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    } else
+    } else {
+        pass_dirty_clear();
         rpFullBarrier(cb);  // passes, copies and dispatches see each other's results
+    }
     vtx_hazard = false;
     {
         static uint64_t next;
         uint64_t now = plat_now_ns();
         if (frag_barrier_on() && now >= next) {
-            if (next) LOG("[vk] pass barriers: %llu held to fragment work, %llu passes restarted for a vertex stage's reads (10 s)\n",
-                          (unsigned long long)stat_frag_barriers, (unsigned long long)stat_frag_restarts);
+            if (next) LOG("[vk] pass barriers: %llu held to fragment work, %llu elided, %llu passes restarted for a vertex stage's reads, %llu elide misses (10 s)\n",
+                          (unsigned long long)stat_frag_barriers, (unsigned long long)stat_pass_bar_elided,
+                          (unsigned long long)stat_frag_restarts, (unsigned long long)stat_pass_bar_miss);
             next = now + 10000000000ull;
-            stat_frag_barriers = stat_frag_restarts = 0;
+            stat_frag_barriers = stat_frag_restarts = stat_pass_bar_elided = stat_pass_bar_miss = 0;
         }
     }
     {
@@ -3325,6 +3459,7 @@ static void begin_pass(void) {
             if (!pass_ncolor) pass_samples = b->samples;
         }
     }
+    pass_dirty_record_current(ca, has_d, has_s);
     pass_noatt = !w;
     if (!w) { pass_sx = pass_sy = 1; noatt_dims(&minw, &minh); }
     pass_w = minw; pass_h = minh;
@@ -5377,6 +5512,14 @@ static NvnTexture *alias_read(NvnTexture *t) {
             alias_drop(i);
             return t;
         }
+    return t;
+}
+
+// the texture alias_read will give for t, without marking the alias read or dropping it (BARRIER_ELIDE's read checks)
+static NvnTexture *alias_peek(NvnTexture *t) {
+    if (!t) return t;
+    for (int i = 0; i < naliases; i++)
+        if (aliases[i].dst == t) return alias_valid(&aliases[i]) ? aliases[i].src : t;
     return t;
 }
 
@@ -8964,6 +9107,7 @@ void vk_exec_reset(void) {
     }
     gcopy_gen++;
     dchain = dchain_after = false;  // (from BOTWRecomp 7845d58)
+    pass_dirty_clear();
     dchain_cb = VK_NULL_HANDLE;
     if (gmem_buf && hch_size) {  // (the heap in blocks: every block; runtime/main.c remaps the window after)
         for (int k = 0; k < hch_n; k++) {
@@ -9500,6 +9644,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         }
     }
     vk_end_pass();
+    pass_dirty_clear();
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded before anything outside a pass reads them)
 #endif
@@ -10115,7 +10260,46 @@ static void draw_(CmdRec *r, bool indexed) {
                 pass_vs_reads_next = true;
             }
         }
+        pass_open_reads_dirty = false;
+        if (pass_elide_on() && pass_ndirty_tex > 0) {
+            bool rd = pr->vi->uses_gmem || pr->fi->uses_gmem;
+            for (int ti = 0; !rd && ti < pr->fi->ntex; ti++) {
+                NvnTexture *t = alias_peek(shader_texture_object(1, &pr->fi->tex[ti]));
+                if (t && pass_dirty_has_tex(t)) rd = true;
+            }
+            for (int ti = 0; !rd && ti < pr->vi->ntex; ti++) {
+                NvnTexture *t = alias_peek(shader_texture_object(0, &pr->vi->tex[ti]));
+                if (t && pass_dirty_has_tex(t)) rd = true;
+            }
+            if (rd) {
+                uint64_t dk = (in_pass && !st.rt_dirty) ? pass_key : det_key();
+                if (dk) det_note_reads_dirty(dk);
+                if (in_pass && pass_elided_barrier && !st.rt_dirty) {
+                    st.rt_dirty = true;
+                    pass_force_barrier_next = true;
+                    stat_pass_bar_miss++;
+                }
+                pass_open_reads_dirty = true;
+            }
+        }
         begin_pass();
+        // (after begin_pass: a barrier it emits empties the read list and the flag, and this draw's own reads belong to
+        // the pass it opened. What it samples, and fragment stores - memory or image: the next pass's barrier can't be
+        // elided over them)
+        if (pass_elide_on()) {
+            if (pr->fi->uses_gmem_store) pass_force_barrier_next = true;
+            for (int stg = 0; stg < 2; stg++) {
+                ShaderInfo *si = stg ? pr->fi : pr->vi;
+                for (int ti = 0; ti < si->ntex; ti++) {
+                    if (stg == 1 && si->tex[ti].is_image) pass_force_barrier_next = true;  // (an image it may store to)
+                    NvnTexture *t = alias_peek(shader_texture_object(stg, &si->tex[ti]));  // (what stage_set samples)
+                    if (!t || !t->backend) { pass_force_barrier_next = true; continue; }
+                    if (pass_read_has(t)) continue;
+                    if (pass_nread_tex == PASS_DIRTY_MAX) { pass_force_barrier_next = true; continue; }
+                    pass_read_tex[pass_nread_tex++] = (PassDirtyTex){((TexBackend *)t->backend)->image, t->addr};
+                }
+            }
+        }
         pass_open_dw = -1;
     }
     VkCommandBuffer cb = vk_cmd_rp();  // (the draw's commands: packets for the replay thread while rp_on, replay.h)
