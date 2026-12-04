@@ -789,7 +789,120 @@ static int fix_capture_pane_uv_wide(Cpu *c) {
 static int fix_fade_w8(Cpu *c) { return fade_step(c, 8); }
 static int fix_fade_w10(Cpu *c) { return fade_step(c, 10); }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
+typedef struct { uint64_t bits; float near_v, far_v; uint64_t last_frame; } RevzNfEnt;
+static pthread_mutex_t g_revz_nf_mu = PTHREAD_MUTEX_INITIALIZER;
+static RevzNfEnt g_revz_nf_tab[8];
+static uint64_t g_revz_nf_export[4];  // sorted far DESC: (near bits | far bits << 32)
+static uint64_t g_revz_nf_prune_frame;
+static uint32_t g_revz_nf_gen;
+RT_ON_RESET(totk_revz_probe_reset) {
+    pthread_mutex_lock(&g_revz_nf_mu);
+    memset(g_revz_nf_tab, 0, sizeof g_revz_nf_tab);
+    memset(g_revz_nf_export, 0, sizeof g_revz_nf_export);
+    g_revz_nf_prune_frame = 0;
+    __atomic_fetch_add(&g_revz_nf_gen, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_revz_nf_mu);
+}
+uint32_t rt_totk_revz_nf_gen(void) {
+    return __atomic_load_n(&g_revz_nf_gen, __ATOMIC_ACQUIRE);
+}
+int rt_totk_revz_active_nf(float *near_out, float *far_out, int max_n) {
+    int n = 0;
+    pthread_mutex_lock(&g_revz_nf_mu);
+    for (int i = 0; i < 4 && n < max_n; i++) {
+        uint64_t b = g_revz_nf_export[i];
+        if (!b) continue;
+        uint32_t nb = (uint32_t)b, fb = (uint32_t)(b >> 32);
+        memcpy(&near_out[n], &nb, 4);
+        memcpy(&far_out[n], &fb, 4);
+        n++;
+    }
+    pthread_mutex_unlock(&g_revz_nf_mu);
+    return n;
+}
+static int fix_viewinfo_proj(Cpu *c) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("LARECOMP_REVZ") && atoi(getenv("LARECOMP_REVZ"));
+    if (!enabled) return 0;
+    uint64_t view = c->x[19];
+    if (view < GUEST_LO || view > GUEST_HI - 0x1d8) return 0;
+    float p22 = 0.0f, p23 = 0.0f, p32 = 0.0f, p33 = 0.0f, near_v = 0.0f, far_v = 0.0f;
+    memcpy(&p22, (const void *)(uintptr_t)(view + 0x170), 4);
+    memcpy(&p23, (const void *)(uintptr_t)(view + 0x174), 4);
+    memcpy(&p32, (const void *)(uintptr_t)(view + 0x180), 4);
+    memcpy(&p33, (const void *)(uintptr_t)(view + 0x184), 4);
+    memcpy(&near_v, (const void *)(uintptr_t)(view + 0x1c8), 4);
+    memcpy(&far_v, (const void *)(uintptr_t)(view + 0x1cc), 4);
+    if (!(fabsf(p32 + 1.0f) < 1e-4f && fabsf(p33) < 1e-4f)) return 0;
+    {
+        if (near_v > 0.001f && far_v >= 500.0f && far_v < 1e7f && far_v > near_v * 2.0f) {
+            float exp_p22 = -(far_v + near_v) / (far_v - near_v);
+            float exp_p23 = -2.0f * far_v * near_v / (far_v - near_v);
+            if (fabsf(p22 - exp_p22) < 1e-3f && fabsf(p23 - exp_p23) < 1e-3f) {
+                extern uint64_t renderer_present_count(void);
+                uint64_t cur = renderer_present_count();
+                uint32_t nb, fb;
+                memcpy(&nb, &near_v, 4);
+                memcpy(&fb, &far_v, 4);
+                uint64_t b = (uint64_t)nb | ((uint64_t)fb << 32);
+                bool logged = false;
+                pthread_mutex_lock(&g_revz_nf_mu);
+                int found = -1, pick = -1;
+                for (int i = 0; i < 8; i++) {
+                    if (g_revz_nf_tab[i].bits == b) { found = i; break; }
+                    if (!g_revz_nf_tab[i].bits && pick < 0) pick = i;
+                }
+                if (found >= 0) {
+                    g_revz_nf_tab[found].last_frame = cur;
+                } else {
+                    if (pick < 0) {
+                        pick = 0;
+                        for (int i = 1; i < 8; i++)
+                            if (g_revz_nf_tab[i].last_frame < g_revz_nf_tab[pick].last_frame) pick = i;
+                    }
+                    g_revz_nf_tab[pick] = (RevzNfEnt){b, near_v, far_v, cur};
+                    static int nlog;
+                    if (nlog < 16) { nlog++; logged = true; }
+                }
+                if (found < 0 || cur != g_revz_nf_prune_frame) {
+                    g_revz_nf_prune_frame = cur;
+                    RevzNfEnt live[8];
+                    int nlive = 0;
+                    for (int i = 0; i < 8; i++) {
+                        if (!g_revz_nf_tab[i].bits) continue;
+                        if (cur >= g_revz_nf_tab[i].last_frame && cur - g_revz_nf_tab[i].last_frame > 16ull) {
+                            g_revz_nf_tab[i].bits = 0;
+                            continue;
+                        }
+                        live[nlive++] = g_revz_nf_tab[i];
+                    }
+                    for (int i = 0; i < nlive; i++) {
+                        for (int j = i + 1; j < nlive; j++) {
+                            bool swap = live[j].far_v > live[i].far_v ||
+                                        (live[j].far_v == live[i].far_v && live[j].near_v < live[i].near_v) ||
+                                        (live[j].far_v == live[i].far_v && live[j].near_v == live[i].near_v &&
+                                         live[j].last_frame > live[i].last_frame);
+                            if (swap) { RevzNfEnt tmp = live[i]; live[i] = live[j]; live[j] = tmp; }
+                        }
+                    }
+                    uint64_t next_exp[4] = {0};
+                    for (int i = 0; i < nlive && i < 4; i++) next_exp[i] = live[i].bits;
+                    if (memcmp(next_exp, g_revz_nf_export, sizeof next_exp) != 0) {
+                        memcpy(g_revz_nf_export, next_exp, sizeof next_exp);
+                        __atomic_fetch_add(&g_revz_nf_gen, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                pthread_mutex_unlock(&g_revz_nf_mu);
+                if (logged)
+                    LOG("[revz] view near=%.4f far=%.1f (P22=%.7f P23=%.7f) active\n", near_v, far_v, p22, p23);
+            }
+        }
+        return 0;
+    }
+}
+
 static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset in main)
+    {143, 0x700064a498, 0, 0xbd400fe0, fix_viewinfo_proj, "ViewInfo projection"},
     {143, 0x70005848a8, 0, 0x2a1703e9, fix_dynres_scale, "dynamic resolution scale"},
     {143, 0x7000584a70, 0, 0xb9013678, fix_dynres_tier24, "dynamic resolution tier (up)"},
     {143, 0x7000584b70, 0, 0xb9013660, fix_dynres_tier0, "dynamic resolution tier (reset)"},
@@ -846,6 +959,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
 // The opt-in fixes' own guards are checked only when their switch is on (NULL: always)
 typedef struct { uint64_t addr; uint32_t word; int (*fn)(Cpu *); } Guard;
 static const Guard guards[] = {
+    {0x700064a48c, 0xbd01ba62, fix_viewinfo_proj}, {0x700064a494, 0xbd01be62, fix_viewinfo_proj}, {0x700064a49c, 0x1e202008, fix_viewinfo_proj}, {0x700064a4a8, 0xbd01da60, fix_viewinfo_proj}, {0x700064a4ac, 0xbd41d260, fix_viewinfo_proj},
     {0x7000683418, 0xb940fc0f}, {0x70006834f8, 0x2a0f03f0}, {0x70006834fc, 0xaa0903f1}, {0x7000683504, 0x3800ce30},
     {0x7000683518, 0x6b01009f}, {0x700068351c, 0x1a9f8024}, {0x700068362c, 0xb904da0f},
     {0x7000b866b0, 0x940003a8}, {0x7000b866b8, 0xaa1703e0}, {0x7000b866bc, 0xaa1403e2}, {0x7000b866c0, 0xaa1303e3},
@@ -879,6 +993,7 @@ int native_patch_c(Cpu *c, uint32_t i) { return i < NFIX ? fixes[i].fn(c) : cam_
 // The opt-in fixes are installed only when switched on (off, the site stays the game's own instruction)
 static bool env_pos(const char *name, double min) { const char *e = getenv(name); return e && *e && atof(e) > min; }
 static bool fn_wanted(int (*fn)(Cpu *)) {
+    if (fn == fix_viewinfo_proj) return env_pos("LARECOMP_REVZ", 0);
     if (fn == fix_shadow_mode_c0 || fn == fix_shadow_snap) return shadow_stable_on();
     if (fn == fix_shadow_mode_cn) return shadow_force_ortho_on();
     if (fn == fix_near_plane) return env_pos("LARECOMP_NEAR_MIN", 0);
@@ -1029,4 +1144,6 @@ void native_prepare(void) {}
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
+uint32_t rt_totk_revz_nf_gen(void) { return 0; }
+int rt_totk_revz_active_nf(float *a, float *b, int n) { (void)a; (void)b; (void)n; return 0; }
 #endif

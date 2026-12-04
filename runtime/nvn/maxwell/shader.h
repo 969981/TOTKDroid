@@ -52,12 +52,13 @@ typedef struct {
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
     bool early_z;             // fragment: the NVN control section's early-Z-force flag (+0x718; in the padding: older
                               // keys hash as before)
+    bool revz;                // emit Vulkan reversed-depth specialization
 } ShaderKey;
 
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
     uint8_t type;            // TEXTYPE_*
-    bool shadow, is_array, is_image, bindless;
+    bool shadow, is_array, is_image, bindless, sampled;
     uint32_t bindless_cbuf, bindless_offset;
 } ShaderTexture;
 
@@ -73,6 +74,7 @@ typedef struct {
     uint32_t attr_mask;     // vertex: input attributes; fragment: input varyings
     uint32_t out_mask;      // vertex: output varyings; fragment: render targets written
     bool writes_depth, uses_discard, writes_point_size;
+    bool reads_frag_z;
     bool writes_layer;      // vertex: stores the layer or viewport index (attr 0x64 / 0x68) - dropped: a layered draw lands in one slice
     bool uses_gmem;         // global memory access: bind the guest heap at GMEM_BUFFER_INDEX
     bool uses_gmem_map;     // (GLSL compute only) gmem loads look their address up in GMap (uniform, binding

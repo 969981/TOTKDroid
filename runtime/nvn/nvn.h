@@ -122,6 +122,8 @@ typedef struct {
     uint8_t extra[];
 } CmdRec;
 
+// Private trailer on an async copy of a vertex uniform bind. The guest record stays intact.
+enum { NVN_MODEL_SLOT = 4, NVN_MODEL_BLOCK_BYTES = 256 };
 enum {
     CMD_END = 0, CMD_JUMP, CMD_CALL,
     CMD_BIND_PROGRAM, CMD_BIND_BLEND, CMD_BIND_CHANNEL_MASK, CMD_BIND_COLOR, CMD_BIND_DEPTH_STENCIL,
@@ -145,6 +147,8 @@ enum {
 
 
 // renderer backend (runtime/nvn/metal.m)
+uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen);
+uint32_t nvn_pool_table_generation(void);
 void backend_init(void);
 void backend_execute(uint64_t handle);            // run a recorded command list
 void backend_present(NvnTexture *tex);            // show a texture in the window

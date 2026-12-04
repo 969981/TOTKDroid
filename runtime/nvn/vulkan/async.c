@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "../nvn.h"
+#include "../nvn_pool_table.h"
 #include "../../platform.h"
 #include "../../rt.h"
 #include "../../kernel.h"
@@ -302,6 +303,35 @@ static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (b) free(b - SNAP_HDR);
 }
 
+// The submitting thread owns the last stable CPU version of TOTK's per-object transform.
+static const void *model_block_at_submit(const CmdRec *r) {
+    if (r->op != CMD_BIND_UNIFORM_BUFFERS || r->x[0] != 0 || r->x[1] > NVN_MODEL_SLOT ||
+        r->x[2] <= NVN_MODEL_SLOT - r->x[1]) return NULL;
+    if (r->x[2] > 18 - r->x[1] || r->size != sizeof *r + r->x[2] * 16 || g_game_version != 143)
+        return NULL;
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) enabled = (getenv("LARECOMP_MODEL_SNAPSHOT") && atoi(getenv("LARECOMP_MODEL_SNAPSHOT")) != 0);
+    if (!enabled) return NULL;
+    uint64_t range[2];
+    memcpy(range, r->extra + (NVN_MODEL_SLOT - r->x[1]) * sizeof range, sizeof range);
+    if (range[1] != NVN_MODEL_BLOCK_BYTES || range[0] < HEAP_BASE ||
+        (range[0] & (NVN_MODEL_BLOCK_BYTES - 1)) || range[0] - HEAP_BASE > UINT32_MAX) return NULL;
+    uint64_t heap = kernel_heap_size();
+    if (range[0] - HEAP_BASE + NVN_MODEL_BLOCK_BYTES > heap) return NULL;
+    // A whole page in one registered CPU-visible pool covers every aligned model block on that page.
+    uint64_t page = range[0] & ~4095ull;
+    static _Thread_local struct { uint64_t page; uint32_t gen, flags; } pools[64];
+    unsigned slot = (unsigned)(page >> 12) & 63;
+    uint32_t gen = nvn_pool_table_generation();
+    if (pools[slot].page != page || pools[slot].gen != gen) {
+        pools[slot].flags = nvn_pool_flags_at_gen(page, 4096, &gen);
+        pools[slot].gen = gen;
+        pools[slot].page = page;
+    }
+    unsigned access = pools[slot].flags & NVN_POOL_FLAG_CPU_MASK;
+    if (access != NVN_POOL_FLAG_CPU_CACHED && access != NVN_POOL_FLAG_CPU_UNCACHED) return NULL;
+    return (const void *)(uintptr_t)range[0];
+}
 static void snap_add(Snap *s, uint64_t p, int depth) {
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
@@ -321,12 +351,19 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 }
                 s->f[s->nf++] = r->x[1];
             }
-            if (s->n + r->size > s->cap) {
-                s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
+            const void *model = model_block_at_submit(r);
+            size_t size = r->size + (model ? NVN_MODEL_BLOCK_BYTES : 0);
+            if (s->n + size > s->cap) {
+                s->cap = (s->n + size) * 2 > 0x10000 ? (s->n + size) * 2 : 0x10000;
                 s->b = snap_buf_grow(s->b, s->cap);
             }
             memcpy(s->b + s->n, r, r->size);
-            s->n += r->size;
+            if (model) {
+                memcpy(s->b + s->n + r->size, model, NVN_MODEL_BLOCK_BYTES);
+                ((CmdRec *)(s->b + s->n))->size = (uint32_t)size;
+            }
+            s->n += size;
+
         }
         p += r->size;
     }
