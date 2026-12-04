@@ -3299,6 +3299,101 @@ static bool structure(Ctx *c, const uint64_t *code, size_t end, const uint8_t *l
     return ok;
 }
 
+// Recognize two complete affine rows on identical input values. The guest
+// computes Z and W separately; subtracting their rounded results loses the
+// separation between distant surfaces. Subtract the coefficients first.
+typedef struct {
+    int bank, row, terms, reg[3];
+    const char *definition[3], *use[3];
+} ClipRow;
+
+static bool reverse_affine_body(Str *body, ClipRow *z, ClipRow *w) {
+    ClipRow regs[256] = {0};
+    const char *definition[256] = {0};
+    const char *start = body->buf;
+    if (!start || !strstr(start, "gl_Position[2]") || !strstr(start, "gl_Position[3]")) return false;
+    for (const char *p = start; *p;) {
+        const char *end = strchr(p, '\n');
+        if (!end) return false;
+        const char *line = p;
+        while (line < end && *line == ' ') line++;
+        size_t len = (size_t)(end - line);
+        const char *next = end + 1;
+        if (!len || (p == start && len == 8 && !memcmp(line, "case 8u:", 8))) {
+            p = next;
+            continue;
+        }
+        if ((len == 23 && !memcmp(line, "exit_now = true; break;", len)) ||
+            (len == 6 && !memcmp(line, "break;", len))) break;
+        // An unrecognized control-flow edge, predicate or multi-output
+        // instruction invalidates this straight-line proof.
+        if (line[len - 1] != ';' || memchr(line, ';', len - 1) || memchr(line, '{', len)) return false;
+        // sscanf may call strlen on the input. Bound it to one statement,
+        // independently of the total shader size.
+        char statement[256];
+        if (len >= sizeof statement) return false;
+        memcpy(statement, line, len);
+        statement[len] = 0;
+        line = statement;
+        int reg, input, bank, row, col, acc, n = 0;
+        if (sscanf(line, "gl_Position[%d] = uintBitsToFloat(r%d);%n", &col, &reg, &n) == 2 && n == (int)len) {
+            if ((unsigned)reg >= 256 || (unsigned)col >= 4) return false;
+            if (col >= 2) {
+                ClipRow *out = col == 2 ? z : w;
+                if (out->terms || regs[reg].terms != 4) return false;
+                *out = regs[reg];
+            }
+        } else if (sscanf(line, "v%d[%d] = %n", &reg, &col, &n) == 2 && n) {
+            // Varying store; does not define a register.
+        } else {
+            n = 0;
+            if (sscanf(line, "r%d = %n", &reg, &n) != 1 || !n || (unsigned)reg >= 256) return false;
+            const char *rhs = line + n;
+            size_t rhs_len = len - (size_t)n;
+            ClipRow expr = {0};
+            int used = 0;
+            if (sscanf(rhs, "floatBitsToUint((uintBitsToFloat(r%d) * uintBitsToFloat(cb%d[%d][0])));%n",
+                       &input, &bank, &row, &used) == 3 && (size_t)used == rhs_len && (unsigned)input < 256) {
+                expr.bank = bank;
+                expr.row = row;
+                expr.terms = 1;
+                expr.reg[0] = input;
+                expr.definition[0] = definition[input];
+                expr.use[0] = p;
+            } else if (sscanf(rhs, "floatBitsToUint(fma(uintBitsToFloat(r%d), uintBitsToFloat(cb%d[%d][%d]), uintBitsToFloat(r%d)));%n",
+                              &input, &bank, &row, &col, &acc, &used) == 5 && (size_t)used == rhs_len &&
+                       (unsigned)acc < 256 && (unsigned)input < 256 && (col == 1 || col == 2) &&
+                       regs[acc].terms == col && regs[acc].bank == bank && regs[acc].row == row) {
+                expr = regs[acc];
+                expr.terms++;
+                expr.reg[col] = input;
+                expr.definition[col] = definition[input];
+                expr.use[col] = p;
+            } else if (sscanf(rhs, "floatBitsToUint((uintBitsToFloat(r%d) + uintBitsToFloat(cb%d[%d][3])));%n",
+                              &acc, &bank, &row, &used) == 3 && (size_t)used == rhs_len && (unsigned)acc < 256 &&
+                       regs[acc].terms == 3 && regs[acc].bank == bank && regs[acc].row == row) {
+                expr = regs[acc];
+                expr.terms = 4;
+            }
+            regs[reg] = expr;
+            definition[reg] = p;
+        }
+        p = next;
+    }
+    if (z->terms != 4 || w->terms != 4 || z->bank != w->bank || z->row + 1 != w->row ||
+        memcmp(z->reg, w->reg, sizeof z->reg) || memcmp(z->definition, w->definition, sizeof z->definition)) return false;
+    Str captured = {0};
+    const char *p = start;
+    for (int i = 0; i < 3; i++) {
+        sp(&captured, "%.*s    revz_pos_[%d] = uintBitsToFloat(r%d);\n", (int)(w->use[i] - p), p, i, w->reg[i]);
+        p = w->use[i];
+    }
+    sp(&captured, "%s", p);
+    free(body->buf);
+    *body = captured;
+    return true;
+}
+
 static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
@@ -3308,6 +3403,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
         info->cbwin_mask = info->cbuf_dynamic & info->cbuf_mask & 0x1FFF8u;  // (the game's: 3..16)
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
+    ClipRow clip_z = {0}, clip_w = {0};
+    bool affine_depth = stage == STAGE_VERTEX && key && key->revz && key->depth_minus_one && !dbg &&
+                        reverse_affine_body(&body, &clip_z, &clip_w);
     if (info->uses_gmem && maxwell_gmem_bda && maxwell_gmem_chunk_shift && body.buf) {
         // (the heap in blocks: maxwell_gmem_chunk_shift) every gmem_.w[i] the emitters wrote becomes gmem_w(i), the
         // block's pointer picked by i - here, after the fact, so the one-block text stays as it was (and the shader
@@ -3513,6 +3611,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
     }
     sp(&s, "void main() {\n");
+    if (affine_depth) sp(&s, "  vec3 revz_pos_;\n");
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -3553,6 +3652,13 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             // perspective view (push constant revz_view[0..3], sorted far DESC so main cam is slot 0; uniform-skip
             // slots 1..3 in single-view frames) with explicit fma() for EQUAL invariance.
             // Preserve guest clip offsets and pinned far-plane vertices. Refine within the guest FP32 rounding cell.
+            if (affine_depth) {
+                sp(&s, "  if (REVZ_RT != 0u && gl_Position.w > 20.0 && abs(gl_Position.z) < gl_Position.w) {\n"
+                       "    precise vec4 row_ = (uintBitsToFloat(cb%d[%d]) - uintBitsToFloat(cb%d[%d])) * 0.5;\n"
+                       "    precise float z_ = fma(revz_pos_.z, row_.z, fma(revz_pos_.y, row_.y, revz_pos_.x * row_.x)) + row_.w;\n"
+                       "    gl_Position.z = z_ > 0.0 && z_ < gl_Position.w ? z_ : (gl_Position.w - gl_Position.z) * 0.5;\n"
+                       "  } else\n", clip_w.bank, clip_w.row, clip_z.bank, clip_z.row);
+            }
             sp(&s, "  if (REVZ_RT != 0u) {\n"
                    "    float rw_ = gl_Position.w, rz_ = gl_Position.z, ro_ = (rw_ - rz_) * 0.5f;\n"
                    "    if (rw_ > 20.0f && rz_ < rw_ && rz_ > -rw_ && revz_view[0].w > 0.0f) {\n"

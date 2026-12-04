@@ -97,6 +97,42 @@ extern "C" float depth(float z, float w, unsigned REVZ_RT, bool signed_clip,
     def test_no_published_camera(self):
         self.compare_layers(True, 21, 20.8, 0.00008, ())
 
+    def test_affine_projection(self):
+        # Generate GLSL through the real Maxwell decoder, including the rejection
+        # cases in test_revz_affine.c. Evaluate the emitted dot against a double
+        # precision reference where separately evaluated FP32 clip Z and W tie.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            generator = out / "generate"
+            vert = out / "projection.vert"
+            subprocess.run(["cc", "-std=gnu11", "-w", str(ROOT / "tools/test_revz_affine.c"),
+                            "-lm", "-o", str(generator)], check=True)
+            subprocess.run([str(generator), str(vert)], check=True)
+            shader = vert.read_text()
+            self.assertIn("uintBitsToFloat(cb4[3]) - uintBitsToFloat(cb4[2])", shader)
+            operation = re.search(r"precise float z_ = (.*?);", shader)[1]
+            harness = """
+#include <cmath>
+using std::fma;
+struct Vec { float x, y, z, w; };
+int main() {
+    const float bias = 0x1p-18f;
+    Vec w = {0, 0, 1, 0}, z = {bias, 0, 1, -0.2f};
+    Vec row_ = {(w.x-z.x)*.5f, (w.y-z.y)*.5f, (w.z-z.z)*.5f, (w.w-z.w)*.5f};
+    for (float sign : {-1.0f, 1.0f}) {
+        Vec revz_pos_ = {sign, 0, 1000, 1};
+        float original = fma(revz_pos_.x, bias, 1000.0f) + z.w;
+        if (original != 1000.0f + z.w) return 1;
+        const float expected = float((-double(sign)*double(bias) - double(z.w)) * .5);
+        if ((""" + operation + """) != expected) return 2;
+    }
+}
+"""
+            binary = out / "numeric"
+            subprocess.run(["c++", "-std=c++17", "-ffp-contract=off", "-include", "initializer_list",
+                            "-x", "c++", "-", "-o", str(binary)], input=harness, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_zero_to_one_clip(self):
         self.compare_layers(False, 21, 20.8, 0.00008, ())
 
