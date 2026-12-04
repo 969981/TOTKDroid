@@ -25,10 +25,35 @@ static int romfs_fd = -1;
 // read of the image goes through img_pread. Kept over a reboot (the same files).
 #define VIRT_FD (-2)
 static RomfsVirtual *romfs_virt;
-static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) {
+static ssize_t img_pread_once(int fd, void *dst, size_t n, uint64_t off) {
     if (fd == VIRT_FD) return romfs_virt ? (ssize_t)romfs_virtual_read(romfs_virt, dst, n, off) : -1;
     return pread(fd, dst, n, (off_t)off);
 }
+
+// A read by the kernel into the game's memory (pread) can't fault: a page that write tracking made read-only (the copy
+// mode, Mali) fails it with EFAULT, or cuts it short. The callers open the pages first (plat_write_prepare), but the
+// render thread, a frame ahead, may close them again before the read gets there (plat_written_pages) - then part of a
+// file stayed zeros or old bytes, and the game went on with them: #88 (Mali-G1) and #157 (Mali-G720) crashed at the same
+// place (a null object at main+5bc780, ~25 ms after a null read at main+28595c8), once right after "storage read failed
+// ... Bad address". So what's left is opened again and read again, a few times; fs_read_retries counts it.
+static uint64_t fs_read_retries;
+static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+    size_t done = 0;
+    for (int tries = 0; done < n;) {
+        errno = 0;
+        ssize_t r = img_pread_once(fd, (uint8_t *)dst + done, n - done, off + done);
+        if (r > 0) { done += (size_t)r; tries = 0; continue; }  // (short: the end of the file next, or a closed page)
+        if (r == 0) break;
+        if (errno != EFAULT || ++tries > 8) return done ? (ssize_t)done : -1;
+        plat_write_prepare((uint64_t)(uintptr_t)dst + done, n - done);
+        uint64_t k = __atomic_add_fetch(&fs_read_retries, 1, __ATOMIC_RELAXED);
+        if ((k & (k - 1)) == 0)
+            LOG("[fs] a read into the game's memory found its pages read-only again: read again (%llu times)\n",
+                (unsigned long long)k);
+    }
+    return (ssize_t)done;
+}
+static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) { return pread_guest(fd, dst, n, off); }
 static uint64_t img_size(int fd) {
     if (fd == VIRT_FD) return romfs_virt ? romfs_virtual_size(romfs_virt) : 0;
     struct stat sb;
@@ -425,7 +450,7 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                r = in < ov[i].size ? pread_guest(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -591,7 +616,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *b = out_buf(req, 0);
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = pread_guest(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }
