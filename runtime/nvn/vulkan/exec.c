@@ -3645,16 +3645,20 @@ static VkRect2D scissor_rect(void) {
     {   // The minimap group up top (widescreen.c widescreen_hud_top): a scissor of it (the map's own) goes up with its panes
         // (TOTK's layouts: 1080 units high, centred)
         extern float widescreen_hud_top(float x, float y);
+        extern float widescreen_hud_top_x(float x, float y);
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         if (g_game_version == 143 && t0 && vk_texture_scale_group(t0) == RS_OUT && sw < 16384 && sh < 16384 &&
             !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height)) {
             float k = t0->height / 1080.0f;  // (target pixels a layout unit)
-            float dy = widescreen_hud_top((x + sw * 0.5f - t0->width * 0.5f) / k, (t0->height * 0.5f - (y + sh * 0.5f)) / k);
+            float lx = (x + sw * 0.5f - t0->width * 0.5f) / k;
+            float ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
+            float dy = widescreen_hud_top(lx, ly);
+            float dx = widescreen_hud_top_x(lx, ly);
             if (dy != 0) y -= (int)lroundf(dy * k);
             // (and out to the screen's edge with its panes: widescreen_hud_shift_143 - the minimap's own scissor stayed
             // in the middle 16:9 part, and only a sliver of the map showed in its moved disc)
             extern float widescreen_hud_shift_143(float x);
-            float dx = widescreen_hud_shift_143((x + sw * 0.5f - t0->width * 0.5f) / k);
+            if (dx == 0) dx = widescreen_hud_shift_143(lx);
             if (dx != 0) x += (int)lroundf(dx * k);
         }
     }
@@ -6193,6 +6197,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
         // centred - a screen's background, a menu's blurred world - still covers the whole width (its x row * g).
         // Squeezed back into 16:9 by the present instead, the save list, the loading screens and the menus had bars.
+        static uint64_t totk_load_frame = ~0ull;
         if (g_game_version == 143 && t0 && vk_texture_scale_group(t0) == RS_OUT && size >= 0x80 && f[0] > 0 && f[1] == 0 &&
             f[2] == 0 && f[4] == 0 && f[12] == 0 && f[13] == 0 && f[14] == 0 && f[15] == 1.0f &&
             fabsf(fabsf(f[5]) / f[0] - 16.0f / 9.0f) < 0.01f) {
@@ -6202,20 +6207,24 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             // controls up the minimap group goes up to the top right (widescreen_hud_top: a pane's y, f[23], y up). Only
             // while that disc is drawn: a talk hides it, and its answers in that corner stay (BOTW's #200).
             extern float widescreen_hud_top(float x, float y);
+            extern float widescreen_hud_top_x(float x, float y);
             extern void widescreen_minimap_seen(void), widescreen_hearts_seen(void);
-            float dy = 0;
+            extern void widescreen_scope_seen(void);
+            float dy = 0, dx_hud = 0;
             if (size >= 0x230) {
                 if (g_cur_fs_hash == TOTK_MINIMAP_FS && f[19] > 600.0f && f[23] < -200.0f && f[132] > 200.0f) widescreen_minimap_seen();
                 // (the world's first heart, 32x28 at -861, 480: the inventory shows its hearts on the right)
                 if (g_cur_fs_hash == TOTK_HEART_FS && fabsf(f[132] - 32.0f) < 0.5f && fabsf(f[133] - 28.0f) < 0.5f &&
                     fabsf(f[19] + 861.0f) < 10.0f && f[23] > 440.0f && f[23] < 500.0f) widescreen_hearts_seen();
                 dy = widescreen_hud_top(f[19], f[23]);
+                dx_hud = widescreen_hud_top_x(f[19], f[23]);
             } else {
                 // Text has the pane transform baked into its projection: its origin is in NDC.
+                dx_hud = widescreen_hud_top_x(f[3] * 960.0f, f[7] * 540.0f);
                 dy = widescreen_hud_top(f[3] * 960.0f, f[7] * 540.0f);
             }
             float g = widescreen_factor();
-            if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
+            if ((widescreen_allowed() && g > 1.001f) || dy != 0 || dx_hud != 0) {
                 // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
                 // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
                 float stack_buf[256];  // (1 KB, float-typed: no aliasing or alignment cast)
@@ -6235,12 +6244,37 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // one before, the layout spreads out with the terrain: each pane goes g times farther from the middle
                 // keeping its shape (past the 16:9 side, 960: moved by the margin it gained), a piece reaching past
                 // the sides (the frame's bands, -1125..1125) stretches whole, and text keeps its origin.
+                static uint64_t map_clear_frame = ~0ull;
                 uint64_t pf = renderer_present_count();
-                if (size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
-                    fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f)
+                bool is_map_terrain = size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
+                                      fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f;
+                if (is_map_terrain) {
                     map_frame = pf;
+                    if (!wide_map_on() && g > (2250.0f / 1920.0f) + 0.001f && map_clear_frame != pf &&
+                        in_pass && pass_ncolor > 0 && pass_w > 4 && pass_h > 0 && pass_color[0] != VK_FORMAT_UNDEFINED) {
+                        map_clear_frame = pf;
+                        uint32_t margin = (uint32_t)ceilf((pass_w - (float)pass_w * (2250.0f / 1920.0f) / g) * 0.5f) + 2u;
+                        if (margin > pass_w / 2u) margin = pass_w / 2u;
+                        VkClearAttachment ca = {
+                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                            .colorAttachment = 0,
+                            .clearValue.color.float32 = {0.0f, 0.0f, 0.0f, 1.0f}
+                        };
+                        VkClearRect cr[2] = {
+                            {{{0, 0}, {margin, pass_h}}, 0, 1},
+                            {{{(int32_t)(pass_w - margin), 0}, {margin, pass_h}}, 0, 1},
+                        };
+                        vkCmdClearAttachments(vk_cmd(), 1, &ca, 2, cr);
+                    }
+                }
+                if (g > 1.001f && size >= 0x230 && g_cur_fs_hash == 0x943c952a24af2f9dull && fabsf(f[19] - 960.0f) < 1.0f && fabsf(f[132] - 710.0f) < 1.0f &&
+                    fabsf(f[133] - 1080.0f) < 1.0f && fabsf(f[134] + 710.0f) < 1.0f)
+                    totk_load_frame = pf;
+                bool load_ui = g > 1.001f && totk_load_frame == pf;
                 bool map = g > 1.001f && map_frame && pf - map_frame <= 1 && wide_map_on();
-                bool full = size >= 0x230 && f[132] >= 1919.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f && fabsf(f[19]) < 1.0f;
+                bool full = size >= 0x230 && f[132] >= 1919.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f &&
+                            (fabsf(f[19]) < 1.0f || f[132] * 0.5f - fabsf(f[19]) >= 959.5f) &&
+                            (!is_map_terrain || wide_map_on());
                 for (int i = 0; i < 4; i++) m[i] /= g;
                 if (full)
                     for (int i = 16; i < 20; i++) m[i] *= g;
@@ -6250,12 +6284,87 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     else m[19] = fabsf(f[19]) <= 960.0f ? f[19] * g : f[19] + copysignf(960.0f * (g - 1), f[19]);
                 } else if (map)
                     m[3] = f[3];  // (text: its origin where the spread layout puts it)
-                else if (g > 1.001f) {  // (the HUD out to the screen's edges while playing: widescreen_hud_shift_143)
-                    if (size >= 0x230) m[19] += hud_dx_143(f[19]);
-                    else m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
+                else if (load_ui) {
+                    if (size >= 0x230) {
+                        if (f[19] > 240.0f) m[19] += 960.0f * (g - 1.0f);
+                    } else if (f[3] > 0.25f) {
+                        m[3] += (g - 1.0f) / g;
+                    }
+                } else if (size >= 0x230 && g > 1.001f) {
+                    // TOTK Purah Pad Scope (zoom): keep the 4 circular aperture quadrants (1364x540 + 556x540) and
+                    // 4 outer mask panes (1557x243 + 363x837) UNSTRETCHED (1:1 circular aperture, zero oval distortion).
+                    // Instead, clear the exposed 20:9 side strips outside +-960 with the exact Scope navy-black fill
+                    // (#0B131E) via vkCmdClearAttachments before the first mask draw, and push the unstretched Zonai
+                    // stone border strips (h=1080, x=+-960) flush to +-960*g for a true native 20:9 Scope frame.
+                    static uint64_t scope_frame = ~0ull;
+                    bool scope_shader = g_cur_fs_hash == 0x28129be4fbd0b3a6ull || g_cur_fs_hash == 0x56051ef70ef1de7cull ||
+                                        g_cur_fs_hash == 0xc4acca01024f0e99ull;
+                    bool scope_mask = scope_shader && fabsf(f[19]) < 1.0f && (
+                        (fabsf(f[133] - 540.0f) < 1.0f && (
+                            (fabsf(f[132] - 1364.0f) < 1.0f && (fabsf(f[134] + 960.0f) < 1.0f || fabsf(f[134] + 404.0f) < 1.0f)) ||
+                            (fabsf(f[132] - 556.0f) < 1.0f && (fabsf(f[134] - 404.0f) < 1.0f || fabsf(f[134] + 960.0f) < 1.0f)))) ||
+                        (fabsf(f[132] - 1557.0f) < 1.0f && fabsf(f[133] - 243.0f) < 1.0f) ||
+                        (fabsf(f[132] - 363.0f) < 1.0f && fabsf(f[133] - 837.0f) < 1.0f));
+                    if (scope_mask) {
+                        if (scope_frame != pf) {
+                            scope_frame = pf;
+                            widescreen_scope_seen();
+                            if (in_pass && pass_ncolor > 0 && pass_w > 4 && pass_h > 0 && pass_color[0] != VK_FORMAT_UNDEFINED) {
+                                uint32_t margin = (uint32_t)ceilf((pass_w - (float)pass_w / g) * 0.5f) + 2u;
+                                if (margin > pass_w / 2u) margin = pass_w / 2u;
+                                // TOTK's 1920x1080 output target (B10G11R11_UFLOAT linear HDR, or SRGB) is in linear
+                                // light before final sRGB encode; only plain 8-bit UNORM takes encoded bytes.
+                                // Target display RGB (7, 14, 23) matches the outer Scope mask at +-960 with zero seam.
+                                bool linear = pass_color[0] != VK_FORMAT_R8G8B8A8_UNORM &&
+                                              pass_color[0] != VK_FORMAT_B8G8R8A8_UNORM;
+                                VkClearAttachment ca = {
+                                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                    .colorAttachment = 0,
+                                    .clearValue.color.float32 = {
+                                        linear ? 0.002125f : 7.0f / 255.0f,
+                                        linear ? 0.004391f : 14.0f / 255.0f,
+                                        linear ? 0.008568f : 23.0f / 255.0f,
+                                        1.0f
+                                    }
+                                };
+                                VkClearRect cr[2] = {
+                                    {{{0, 0}, {margin, pass_h}}, 0, 1},
+                                    {{{(int32_t)(pass_w - margin), 0}, {margin, pass_h}}, 0, 1},
+                                };
+                                vkCmdClearAttachments(vk_cmd(), 1, &ca, 2, cr);
+                            }
+                        }
+                    } else if (scope_frame == pf && fabsf(f[133] - 1080.0f) < 1.0f &&
+                               ((fabsf(f[19] + 960.0f) < 1.0f && f[132] > 0.0f && f[132] <= 260.0f) ||
+                                (fabsf(f[19] - 960.0f) < 1.0f && f[132] > 0.0f && f[132] <= 260.0f))) {
+                        m[19] *= g;
+                    } else if (fabsf(f[23] + 165.0f) < 1.0f && fabsf(f[16] - 1.0f) < 0.01f &&
+                               ((g_cur_fs_hash == 0x943c952a24af2f9dull && fabsf(f[132] - 655.0f) < 1 && fabsf(f[133] - 76.0f) < 1) ||
+                                (g_cur_fs_hash == 0x28129be4fbd0b3a6ull &&
+                                 ((fabsf(f[132] - 650.0f) < 1 && fabsf(f[133] - 8.0f) < 1) ||
+                                  (fabsf(f[132] - 8.0f) < 1 && fabsf(f[133] - 72.0f) < 1))))) {
+                        // Quick Switch banner and borders, identified at f1600 in the weapon-menu capture.
+                        // Extend the tail throughout the slide. Keep the right cap with the text.
+                        float pad = 960.0f * (g - 1.0f);
+                        if (f[132] >= 200.0f) {
+                            m[132] += pad;
+                            m[134] -= pad;
+                        } else if (f[134] < 0) {
+                            m[134] -= pad;
+                        }
+                    } else if (dx_hud == 0) {
+                        m[19] += hud_dx_143(f[19]);
+                    }
+                } else if (dx_hud == 0 && g > 1.001f) {  // (the HUD out to the screen's edges while playing: widescreen_hud_shift_143)
+                    m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
-                if (size >= 0x230) m[23] += dy;
-                else m[7] += dy / 540.0f;
+                if (size >= 0x230) {
+                    m[19] += dx_hud;
+                    m[23] += dy;
+                } else {
+                    m[3] += dx_hud / (960.0f * g);
+                    m[7] += dy / 540.0f;
+                }
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
             }
@@ -6276,7 +6385,13 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     bool map = map_frame && renderer_present_count() - map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
                     if (map) m[11] = f[11];
-                    else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
+                    else if (totk_load_frame == renderer_present_count() && f[11] > 0.25f) m[11] += (g - 1.0f) / g;
+                    else {
+                        extern float widescreen_hud_top_x(float x, float y);
+                        float dx = widescreen_hud_top_x(f[11] * 960.0f, f[15] * 540.0f);
+                        if (dx == 0) dx = hud_dx_143(f[11] * 960.0f);
+                        m[11] += dx / (960.0f * g);
+                    }
                 }
                 m[15] += dy / 540.0f;
                 return ubo_span(vk_transient_copy(m, size, 256), size);
