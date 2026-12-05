@@ -580,7 +580,13 @@ NVN(nvnCommandBufferCopyTextureToTexture) {  // (cmd, src, srcView, srcRegion, d
     CmdRec *r = record(c, CMD_COPY_TEXTURE_TO_TEXTURE, sizeof t, &s);
     memcpy(r->extra, t, sizeof t);
 }
-PLAIN(nvnCommandBufferCopyBufferToBuffer, CMD_COPY_BUFFER_TO_BUFFER)
+NVN(nvnCommandBufferCopyBufferToBuffer) {
+    // 1.4.3's material parameter transfer into p_dynamic_debug3 (main+0x133c24).
+    // This destination is a uniform, so the copy can complete at its first use.
+    bool uniform = g_game_version == 143 && c->x[30] == MAIN_BASE + 0x133c28 && A(3) == 304;
+    Snap s = snap(c);
+    record(c, CMD_COPY_BUFFER_TO_BUFFER, 0, &s)->x[6] = uniform;
+}
 NVN(nvnCommandBufferDownsample) {
     Snap s = snap(c);
     TexRef t[2] = {{0}};

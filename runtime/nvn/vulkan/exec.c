@@ -1693,6 +1693,19 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
 // Cached, and on Mali not coherent (types 0x7 and 0xb: none both): the GPU's data is read after vk_readback_ready.
 // (0.2.3 asked for coherent memory instead - on Mali the uncached type, where the CPU's reads crawled.)
 static VmaAllocation rb_mem;
+#ifdef __ANDROID__
+// The Mali copy-mode material path keeps one GPU snapshot until its submission completes.
+static struct {
+    VkBuffer buffer;
+    VmaAllocation memory;
+    void *mapped;
+    uint64_t dst, size;
+    _Atomic uint64_t seq;
+} uniform_copy;
+static pthread_mutex_t uniform_copy_lock = PTHREAD_MUTEX_INITIALIZER;
+static void retire_uniform_copy(uint64_t done);
+static void finish_uniform_copy(void);
+#endif
 VkSpan vk_readback(uint64_t size) {
     static VkBuffer buf;
     static uint8_t *ptr;
@@ -2906,6 +2919,9 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
 }
 
 static void wb_apply(uint64_t done) {
+#ifdef __ANDROID__
+    retire_uniform_copy(done);
+#endif
     if (!wb_ptr) return;
     pthread_mutex_lock(&wb_lock);
     // In the order they were queued, not the slots': once the 128 small slots wrapped, a target written back twice
@@ -6039,6 +6055,26 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 stage, (unsigned long long)r.addr, (unsigned long long)size);
         return ubo_span(vk_transient_copy(zeros, size, 256), size);
     }
+#ifdef __ANDROID__
+    if (uniform_copy.seq && r.addr < uniform_copy.dst + uniform_copy.size && uniform_copy.dst < r.addr + size) {
+        // CPU-patched projection and upsample uniforms still go through their normal path below.
+        if (up_fix.sx > 0 || (stage == 0 && idx == 0) || (r.addr & 3) || (size & 3)) {
+            finish_uniform_copy();
+        } else {
+            uint64_t lo = r.addr > uniform_copy.dst ? r.addr : uniform_copy.dst;
+            uint64_t hi = r.addr + size < uniform_copy.dst + uniform_copy.size ?
+                          r.addr + size : uniform_copy.dst + uniform_copy.size;
+            if (lo == r.addr && hi == r.addr + size && !((lo - uniform_copy.dst) % g_vk.props.limits.minUniformBufferOffsetAlignment))
+                return (VkDescriptorBufferInfo){uniform_copy.buffer, lo - uniform_copy.dst, size};
+            VkSpan span = vk_transient(size, g_vk.props.limits.minUniformBufferOffsetAlignment);
+            if (lo > r.addr) memcpy(span.ptr, (const void *)(uintptr_t)r.addr, lo - r.addr);
+            if (hi < r.addr + size) memcpy((uint8_t *)span.ptr + (hi - r.addr), (const void *)(uintptr_t)hi, r.addr + size - hi);
+            VkBufferCopy cp = {lo - uniform_copy.dst, span.off + (lo - r.addr), hi - lo};
+            vkCmdCopyBuffer(vk_upload_cmd(), uniform_copy.buffer, span.buf, 1, &cp);
+            return ubo_span(span, size);
+        }
+    }
+#endif
     if (g_debug_frame && getenv("LARECOMP_DUMP_CBUF_FS")) {
         // (diagnosis) LARECOMP_DUMP_CBUF_FS=<fs hash>+<fs hash>...: in debug frames, every constant buffer of those
         // fragment shaders' draws, as floats (the first 0x400 bytes)
@@ -8204,6 +8240,78 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     return n;
 }
 
+// A copy-mode compute result going into the game's material uniform. Snapshot it at the
+// copy's position in the GPU queue. The renderer can record unrelated passes while that
+// submission runs. Overlapping uniforms take the snapshot until timeline retirement publishes it to the CPU.
+static bool queue_uniform_copy(uint64_t src, uint64_t dst, uint64_t size) {
+    static int on = -1;
+    if (on < 0) {
+        const char *setting = getenv("LARECOMP_GPU_UNIFORM_SNAPSHOT");
+        on = g_vk.props.vendorID == 0x13B5 && setting && atoi(setting) != 0;
+    }
+    if (!on || uniform_copy.seq || size != 304 || !gcopy_mode || gres_state != 1 || src < HEAP_BASE || dst < HEAP_BASE ||
+        src > HEAP_BASE + HEAP_MAX - size || dst > HEAP_BASE + HEAP_MAX - size ||
+        (src < dst + size && dst < src + size) || ((src | dst | size) & 3)) return false;
+    uint64_t lo = src - HEAP_BASE;
+    GaRes *e = gres_get(lo, lo + size, false);
+    if (!e || !e->stored) return false;
+    vk_end_pass();
+    gres_sync(e);
+    if (!uniform_copy.buffer) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &uniform_copy.buffer, &uniform_copy.memory, &info) != VK_SUCCESS) return false;
+        uniform_copy.mapped = info.pMappedData;
+        LOG("[vk] material uniform GPU snapshot active\n");
+    }
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkBufferCopy copy = {e->off + (lo - e->lo), 0, size};
+    vkCmdCopyBuffer(cb, ga_buf, uniform_copy.buffer, 1, &copy);
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+    uint64_t seq = vk_pending_seq();
+    pthread_mutex_lock(&uniform_copy_lock);
+    uniform_copy.dst = dst;
+    uniform_copy.size = size;
+    uniform_copy.seq = seq;
+    guest_copy_flush();
+    pthread_mutex_unlock(&uniform_copy_lock);
+    atomic_store(&g_wb_small_seq, seq);
+    atomic_store(&g_wb_seq, seq);
+    renderer_submit();
+    return true;
+}
+
+static void retire_uniform_copy(uint64_t done) {
+    uint64_t seq = atomic_load(&uniform_copy.seq);
+    if (!seq || seq > done) return;
+    pthread_mutex_lock(&uniform_copy_lock);
+    seq = atomic_load(&uniform_copy.seq);
+    if (seq && seq <= done) {
+        vmaInvalidateAllocation(g_vk.vma, uniform_copy.memory, 0, uniform_copy.size);
+        plat_write_prepare(uniform_copy.dst, uniform_copy.size);
+        memcpy((void *)(uintptr_t)uniform_copy.dst, uniform_copy.mapped, uniform_copy.size);
+        atomic_store(&uniform_copy.seq, 0);
+    }
+    pthread_mutex_unlock(&uniform_copy_lock);
+}
+
+static void finish_uniform_copy(void) {
+    uint64_t seq = atomic_load(&uniform_copy.seq);
+    if (seq) {
+        wait_why = "material uniform";
+        vk_wait_seq(seq);
+    }
+}
+
 // Vertices in a range a shader stores to (copy mode): bound in the arena's resident slot itself. The vertex cache never
 // holds pages the GPU writes (vcache_lookup: e->gpu), so those draws copied the stream from guest memory per draw - where
 // the GPU's results land only once their submission is done, so a draw after the dispatch in the same submission read
@@ -9095,6 +9203,11 @@ static int compute_reset(void);  // (below compute_program)
 // still state 0 after that (nothing, short of a bug) stays allocated out of the index, as before: the rule below is
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
+#ifdef __ANDROID__
+    finish_uniform_copy();
+    if (uniform_copy.buffer) vmaDestroyBuffer(g_vk.vma, uniform_copy.buffer, uniform_copy.memory);
+    uniform_copy.buffer = VK_NULL_HANDLE;
+#endif
     jobs_drain();
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
@@ -12075,6 +12188,12 @@ static void exec_list(uint64_t handle, int depth) {
             if (dchain_after) rpFullBarrier(vk_cmd_rp());
             dchain_after = false;
         }
+#ifdef __ANDROID__
+        if (uniform_copy.seq && r->op == CMD_UPDATE_UNIFORM_BUFFER) {
+            uint64_t dst = r->x[0] + r->x[2];
+            if (dst < uniform_copy.dst + uniform_copy.size && uniform_copy.dst < dst + r->x[3]) finish_uniform_copy();
+        }
+#endif
         switch (r->op) {
         case CMD_SET_RENDER_ENABLE: render_off = render_enable_on() && r->x[0] == 0; break;
         case CMD_SET_RENDER_ENABLE_COND: {  // (mode, counters address)
@@ -12406,6 +12525,8 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_WAIT_EVENT: break;  // (one queue, in order: what it waits for already ran - or is the CPU's to signal)
         case CMD_COPY_BUFFER_TO_BUFFER:
 #ifdef __ANDROID__
+            finish_uniform_copy();
+            if (r->x[6] && queue_uniform_copy(r->x[0], r->x[1], r->x[2])) break;
             if (gpu_buffer_copy(r->x[0], r->x[1], r->x[2])) break;
 #endif
             wait_why = "buffer -> buffer copy";
