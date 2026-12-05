@@ -80,6 +80,15 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            // A separate application ID keeps HUD test data isolated.
+            providers.gradleProperty("lsfgHudTestSuffix").orNull?.let { suffix ->
+                require(suffix.matches(Regex("[a-z][a-z0-9]*"))) {
+                    "lsfgHudTestSuffix must match [a-z][a-z0-9]*"
+                }
+                applicationIdSuffix = ".$suffix"
+            }
+        }
         getByName("release") {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")

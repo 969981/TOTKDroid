@@ -1130,6 +1130,9 @@ static VkImage prerot_img[VK_MAX_SWAP_IMAGES];
 static VkImageView prerot_view[VK_MAX_SWAP_IMAGES];
 static VmaAllocation prerot_mem[VK_MAX_SWAP_IMAGES];
 static uint32_t prerot_n;
+#ifdef TOTK_LSFG
+static uint64_t swapchain_generation;
+#endif
 
 static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the landscape images and the window images' views)
     for (uint32_t i = 0; i < prerot_n; i++) {
@@ -1267,6 +1270,9 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+    swapchain_generation++;
+#endif
 }
 
 static void recreate_swapchain(void) {
@@ -1619,6 +1625,19 @@ static double last_fps_time;
 static NvnTexture *g_last_presented;
 #ifdef __ANDROID__
 static float g_fg_layout[4], g_fg_pv[8];  // (the last game frame's place in the window and crop: its generated frames')
+#ifdef TOTK_LSFG
+static uint64_t g_fg_layout_generation;
+static VkExtent2D g_fg_game_extent;
+
+static bool hud_layout_current(const TexBackend *b) {
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    return w > 0 && h > 0 && g_vk.swapchain && !surface_lost && android_window() == surface_aw &&
+           (uint32_t)w == g_vk.sc_extent.width && (uint32_t)h == g_vk.sc_extent.height &&
+           g_fg_layout_generation == swapchain_generation && b->width == g_fg_game_extent.width &&
+           b->height == g_fg_game_extent.height;
+}
+#endif
 #endif
 
 const float *vk_shot_crop(void) { return g_shot_crop; }
@@ -1675,11 +1694,16 @@ void backend_present(NvnTexture *t) {
 #endif
     static const float black[4] = {0, 0, 0, 1};
     uint64_t t0 = SDL_GetTicksNS();
+    bool have = false;
 #ifdef __ANDROID__
     // Frame generation (framegen.c, LSFG): the frames between the last game frame and this one, recorded into this
     // frame's commands now, each shown on its own window image ahead of the game's - drawn as the game's is (the same
     // layout and upscaling, the overlay as last drawn: menu_render_again) - held for an equal share of the game's frame
     // interval (FIFO shows each at least a refresh)
+#ifdef TOTK_LSFG
+    bool hud_split = vk_fg_hud_enabled();
+    if (hud_split && !hud_layout_current(b)) vk_fg_hud_discard();
+#endif
     {
         extern int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]);
         TexBackend *gen[3];
@@ -1689,16 +1713,37 @@ void backend_present(NvnTexture *t) {
         static uint64_t last_shown;
         for (int g = 0; g < ng; g++) {
             if (g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
-            if (!vk_frame_begin(black)) break;
+            if (!vk_frame_begin(black)) {
+#ifdef TOTK_LSFG
+                if (hud_split) { vk_fg_hud_discard(); ng = 0; }
+#endif
+                break;
+            }
+#ifdef TOTK_LSFG
+            if (hud_split && g_fg_layout_generation != swapchain_generation) {
+                // The acquire recreated the swapchain. Use this image for the original with its updated viewport.
+                vk_fg_hud_discard();
+                have = true;
+                ng = 0;
+                break;
+            }
+#endif
             vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
             menu_render_again((void *)vk_cmd());
             vk_frame_end(NULL);
             last_shown = SDL_GetTicksNS();
+#ifdef TOTK_LSFG
+            if (hud_split && (surface_lost || g_fg_layout_generation != swapchain_generation)) {
+                vk_fg_hud_discard();
+                ng = 0;
+                break;
+            }
+#endif
         }
         if (ng && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
     }
 #endif
-    bool have = vk_frame_begin(black);
+    if (!have) have = vk_frame_begin(black);
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
@@ -1781,6 +1826,10 @@ void backend_present(NvnTexture *t) {
 #ifdef __ANDROID__
         g_fg_layout[0] = (float)vx, g_fg_layout[1] = (float)vy, g_fg_layout[2] = (float)vw, g_fg_layout[3] = (float)vh;
         memcpy(g_fg_pv, pv, sizeof pv);  // (the next game frame's generated ones are drawn so: frame generation above)
+#ifdef TOTK_LSFG
+        g_fg_layout_generation = swapchain_generation;
+        g_fg_game_extent = (VkExtent2D){b->width, b->height};
+#endif
 #endif
         vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
         static long menu_at = -1;
@@ -1791,8 +1840,14 @@ void backend_present(NvnTexture *t) {
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         vk_frame_end(shot ? "build/window.png" : NULL);
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+        if (hud_split && (surface_lost || g_fg_layout_generation != swapchain_generation)) vk_fg_hud_discard();
+#endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
     } else {
+#if defined(__ANDROID__) && defined(TOTK_LSFG)
+        if (hud_split) vk_fg_hud_discard();
+#endif
         renderer_submit();
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);

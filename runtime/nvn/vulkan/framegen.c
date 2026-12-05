@@ -8,6 +8,8 @@
 // (LSFG/, Download/, Documents/Emulation/bios, Switch2/, the storage's root, the app's data folder), or named by
 // LARECOMP_LSFG_DLL. Without TOTK_LSFG (a build without the GPL folder) the setting reports "not in this build".
 // LARECOMP_LSFG=0/1, LARECOMP_LSFG_MULT=2..4, LARECOMP_LSFG_FLOW=0 (auto) / 25..100: over the settings (tests).
+// With Separate HUD enabled, hud_layers.inc generates at the clean scene composite, then replays UI draws and the
+// final game copy while their bindings are live. Presentation consumes only the completed textures.
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include "../../settings.h"
 #include "vk.h"
 #ifdef TOTK_LSFG
+#include "../../lsfg_hud_common/policy.h"
 #include "lsfg/lsfg.h"
 #endif
 
@@ -38,6 +41,7 @@ static int env_int(const char *name, int def) {
     return e && *e ? atoi(e) : def;
 }
 static bool fg_on(void) { return env_int("LARECOMP_LSFG", g_settings.lsfg ? 1 : 0) != 0; }
+uint64_t renderer_present_count(void);
 
 #ifndef TOTK_LSFG
 int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
@@ -47,6 +51,8 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
     return 0;
 }
 bool vk_fg_built(void) { return false; }
+void vk_fg_reset(void) {}
+void vk_fg_dll_imported(void) {}
 #else
 bool vk_fg_built(void) { return true; }
 
@@ -61,8 +67,58 @@ static struct {
     lsfg_pacer pacer;
     uint64_t count, last_ns;
     uint32_t warm_streak;
+    bool hud_output, refresh_limited;
     double interval;  // the game's frame interval, smoothed (s)
 } F;
+static struct {
+    bool valid;
+    uint64_t frame;
+    VkImage image;
+    int count;
+    double hold;
+    TexBackend *gen[LSFG_MAX_GENERATIONS];
+} prepared;
+static struct {
+    HudLayerMode hud;
+    bool enabled;
+} mode;
+
+static void reset_history(void) {
+    lsfg_pacer_reset(&F.pacer);
+    F.count = F.warm_streak = 0;
+    F.last_ns = 0;
+    F.interval = 0;
+    prepared.valid = false;
+    prepared.count = -1;
+}
+
+void vk_fg_reset(void) {
+    reset_history();
+    mode.hud = (HudLayerMode){0};
+    mode.enabled = false;
+    if (F.state < 0 && F.mods.n) F.state = 1;
+}
+
+static bool fg_enabled_for_frame(void) {
+    uint64_t frame = renderer_present_count();
+    if (!mode.hud.initialized || mode.hud.frame != frame) {
+        bool enabled = fg_on();
+        bool changed = hud_layer_mode_update(&mode.hud, frame, enabled && g_settings.lsfg_hud);
+        if (changed || enabled != mode.enabled) {
+            reset_history();
+            if (F.state < 0 && F.mods.n) F.state = 1;
+        }
+        if (changed) LOG("[lsfg-hud] separation %s at frame %llu\n", mode.hud.enabled ? "enabled" : "disabled",
+                         (unsigned long long)frame);
+        mode.enabled = enabled;
+    }
+    return mode.enabled;
+}
+
+bool vk_fg_hud_enabled(void) {
+    fg_enabled_for_frame();
+    return mode.hud.enabled;
+}
 
 static void unavailable(const char *why) {
     F.state = -1;
@@ -177,21 +233,21 @@ static void out_free(int i) {
 }
 
 static void teardown(void) {
+    reset_history();
     if (!F.chain && !F.out[0].image) return;
     vk_wait_ready();  // (the GPU done with the chain and the outputs)
     vkDeviceWaitIdle(g_vk.dev);
     lsfg_chain_free(F.chain);
     F.chain = NULL;
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) out_free(i);
-    lsfg_pacer_reset(&F.pacer);
-    F.count = 0, F.warm_streak = 0;
 }
 
 // An output as a texture the present draws as it draws the game's (vk_present_draw: upscaling and all)
-static bool out_new(VkExtent2D e, int i) {
+static bool out_new(VkExtent2D e, int i, bool hud_output) {
     TexBackend *t = &F.out[i];
     memset(t, 0, sizeof *t);
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                            .flags = hud_output ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                             .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {e.width, e.height, 1}, .mipLevels = 1,
                             .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -211,17 +267,18 @@ static bool out_new(VkExtent2D e, int i) {
     return true;
 }
 
-static bool rebuild(VkExtent2D e, int flow) {
+static bool rebuild(VkExtent2D e, int flow, bool hud_output) {
     teardown();
     VkImage imgs[LSFG_MAX_GENERATIONS];
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) {
-        if (!out_new(e, i)) { teardown(); return false; }
+        if (!out_new(e, i, hud_output)) { teardown(); return false; }
         imgs[i] = F.out[i].image;
     }
     uint64_t t0 = SDL_GetTicksNS();
     F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, imgs, F.out_view);  // (outputs put in GENERAL by it)
     if (!F.chain) { teardown(); return false; }
     F.ext = e, F.flow = flow;
+    F.hud_output = hud_output;
     LOG("[lsfg] chain for %ux%u (flow %d%%) made in %.1f ms\n", e.width, e.height, flow ? flow : 100,
         (SDL_GetTicksNS() - t0) / 1e6);
     return true;
@@ -235,30 +292,22 @@ static double refresh_s(void) {
 
 // The game's image b about to be shown: the generated frames before it (gen, at most 3; their count returned) and how
 // long each image of this game frame should stay (*hold, s). The work is recorded into the frame's command buffer.
-// Render thread (vk_present_now).
-int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
+// Render thread: either the present or the HUD split's scene-composite hook.
+static int fg_compute_frame(TexBackend *b, HudLayerInput input, double *hold, TexBackend *gen[3]) {
     *hold = 0;
-    if (!fg_on()) {
-        if (F.chain) { teardown(); LOG("[lsfg] off\n"); }
-        if (F.state >= 0) status("off");
-        return 0;
+    bool hud_input = input == HUD_INPUT_SCENE;
+    if (!b || !b->image || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->samples != 1) {
+        reset_history();
+        return -1;
     }
-    if (!load()) return 0;
-    uint64_t now = SDL_GetTicksNS();
-    if (F.last_ns) {  // (the game's frame interval: what the generated frames share out)
-        double dt = (now - F.last_ns) / 1e9;
-        if (dt > 0.25) dt = 0.25;
-        F.interval = F.interval > 0 ? F.interval * 0.9 + dt * 0.1 : dt;
-    }
-    F.last_ns = now;
-    if (!b || !b->image || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->samples != 1) return 0;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
         static int said;
         if (!said++) LOG("[lsfg] the game's image (format %d) can't be copied into the chain: not generating\n", b->format);
         status("on, but the game's image can't be read: not generating");
-        return 0;
+        reset_history();
+        return -1;
     }
     int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult), flow = env_int("LARECOMP_LSFG_FLOW", g_settings.lsfg_flow);
     if (mult < 2) mult = 2;
@@ -266,40 +315,101 @@ int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
     if (flow && flow < 25) flow = 25;
     if (flow > 100) flow = 100;
     VkExtent2D e = {b->width, b->height};
-    if (!F.chain || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow) {
-        if (!rebuild(e, flow)) { unavailable("unavailable: the frame generation chain could not be made (see [lsfg] lines)"); return 0; }
+    if (!F.chain || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow || F.hud_output != hud_input) {
+        if (!rebuild(e, flow, hud_input)) { unavailable("unavailable: the frame generation chain could not be made (see [lsfg] lines)"); return -1; }
     }
+    uint64_t now = SDL_GetTicksNS();
+    if (F.last_ns) {  // (the game's frame interval: what the generated frames share out)
+        double dt = (now - F.last_ns) / 1e9;
+        if (dt > 0.25) dt = 0.25;
+        F.interval = F.interval > 0 ? F.interval * 0.9 + dt * 0.1 : dt;
+    }
+    F.last_ns = now;
     double tnow = now / 1e9;
     lsfg_plan plan = lsfg_pacer_plan(&F.pacer, LSFG_MAX_GENERATIONS, mult, 0, tnow);
     uint64_t count = F.count++;
-    int warm = plan.warm && count + 1 >= 2;
-    F.warm_streak = warm ? F.warm_streak + 1 : 0;
-    size_t ng = warm && F.warm_streak >= 2 ? plan.generations : 0;
+    size_t ng = lsfg_history_generations(&F.warm_streak, plan);
     if (ng > LSFG_MAX_GENERATIONS) ng = LSFG_MAX_GENERATIONS;
     // (one image a refresh: no more generated frames than the refreshes a game frame leaves room for)
     double r = refresh_s(), period = F.interval > 0 ? F.interval : 1.0 / 30;
+    F.refresh_limited = r > 0 && period / r < 1.9;
     if (ng && r > 0) {
         double n = period / r;  // (30 fps on 120 Hz: 4; on 60 Hz: 2)
         size_t fit = n < 1.9 ? 0 : (size_t)(n + 0.1) - 1;
-        if (ng > fit) ng = fit, F.pacer.issued = ng;
+        if (ng > fit) ng = fit;
     }
+    F.pacer.issued = ng;
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);  // (the game's writes to its image)
     VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}},
                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}}};
     vkCmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                    VK_FILTER_NEAREST);
-    if (warm) lsfg_chain_shared(F.chain, cb, count);
+    if (ng) lsfg_chain_shared(F.chain, cb, count);
+    else if (plan.warm) lsfg_chain_prime(F.chain, cb, count);
     for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
-    vk_full_barrier(cb);  // (the outputs, for the window's draws after this)
+    vk_full_barrier(cb);  // (the outputs, for decoding or the window's draws)
     for (size_t g = 0; g < ng; g++) gen[g] = &F.out[g];
     if (ng) *hold = period / (double)(ng + 1);
-    char s[96];
-    if (ng) snprintf(s, sizeof s, "generating: %zu frame%s per game frame", ng, ng > 1 ? "s" : "");
-    else snprintf(s, sizeof s, r > 0 && period / r < 1.9 ? "on: the display has no refresh left for a generated frame"
-                                                         : "on, waiting for a steady frame rate");
-    status(s);
     return (int)ng;
+}
+
+static void generation_status(int count) {
+    if (count) {
+        char s[96];
+        snprintf(s, sizeof s, "generating: %d frame%s per game frame", count, count > 1 ? "s" : "");
+        status(s);
+    } else status(F.refresh_limited ? "on: the display has no refresh left for a generated frame"
+                                   : "on, waiting for a steady frame rate");
+}
+
+// Outputs are still encoded scenes until the draw hooks replay the HUD and color conversion.
+int vk_fg_hud_generate(TexBackend *scene, TexBackend *generated[3]) {
+    if (!vk_fg_hud_enabled() || !load()) return -1;
+    prepared.count = fg_compute_frame(vk_hud_encode(scene), HUD_INPUT_SCENE, &prepared.hold, prepared.gen);
+    prepared.frame = renderer_present_count();
+    for (int i = 0; i < prepared.count; i++) generated[i] = prepared.gen[i];
+    return prepared.count;
+}
+
+void vk_fg_hud_finish(TexBackend *presented) {
+    if (prepared.count < 0 || prepared.frame != renderer_present_count()) return;
+    prepared.image = presented->image;
+    prepared.valid = true;
+}
+
+void vk_fg_hud_discard(void) { reset_history(); }
+
+int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
+    *hold = 0;
+    if (!fg_enabled_for_frame()) {
+        if (F.chain) { teardown(); LOG("[lsfg] off\n"); }
+        if (F.state >= 0) status("off");
+        return 0;
+    }
+    bool ready = prepared.valid && b && prepared.frame == renderer_present_count() &&
+                 prepared.image == b->image && vk_hud_present_ready(b);
+    prepared.valid = false;
+    HudLayerInput input = hud_layer_input(mode.hud.enabled, ready);
+    if (mode.hud.enabled) vk_hud_report(ready, ready ? prepared.count : 0);
+    switch (input) {
+    case HUD_INPUT_SCENE:
+        generation_status(prepared.count);
+        *hold = prepared.hold;
+        for (int i = 0; i < prepared.count; i++) gen[i] = prepared.gen[i];
+        return prepared.count;
+    case HUD_INPUT_ORIGINAL_ONLY:
+        reset_history();
+        if (load()) status("on, waiting for a separable HUD");
+        return 0;
+    case HUD_INPUT_WHOLE_FRAME: {
+        int count = load() ? fg_compute_frame(b, input, hold, gen) : -1;
+        if (count < 0) return 0;
+        generation_status(count);
+        return count;
+    }
+    }
+    return 0;
 }
 #endif
 #endif

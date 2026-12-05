@@ -85,7 +85,7 @@ extern VkG g_vk;
 
 // ---- rendering: dynamic rendering, or classic render passes without it (rpcompat.c)
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
-void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
 void vk_end_rendering(VkCommandBuffer cb);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
@@ -102,6 +102,20 @@ uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
+// TOTK HUD capture prepares scene-only generation inside the original draw list.
+struct TexBackend;
+#ifdef __ANDROID__
+void vk_fg_reset(void);
+#ifdef TOTK_LSFG
+bool vk_fg_hud_enabled(void);
+struct TexBackend *vk_hud_encode(struct TexBackend *scene);
+bool vk_hud_present_ready(struct TexBackend *presented);
+void vk_hud_report(bool ready, int generated);
+int vk_fg_hud_generate(struct TexBackend *scene, struct TexBackend *generated[3]);
+void vk_fg_hud_finish(struct TexBackend *presented);
+void vk_fg_hud_discard(void);
+#endif
+#endif
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
@@ -185,6 +199,7 @@ void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *vie
 VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)
 VkSampler vk_default_sampler(bool linear);
+VkSampler vk_try_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
 void vk_defer_image(VkImage img, VmaAllocation mem);
@@ -195,6 +210,7 @@ uint64_t vk_frame_counter(void);
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)
 VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear, copy, present)
+VkShaderModule vk_try_builtin_shader(const char *name);
 
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

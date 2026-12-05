@@ -284,9 +284,9 @@ void vk_rp_collect(uint64_t done) {
 }
 
 // ---- begin / end
-void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples) {
-    if (g_vk.dyn_render) { vkCmdBeginRendering(cb, ri); return; }
+    if (g_vk.dyn_render) { vkCmdBeginRendering(cb, ri); return true; }
     RpKey k;
     memset(&k, 0, sizeof k);
     k.ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
@@ -320,10 +320,11 @@ void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
     VkFramebuffer fb = rp ? get_fb(rp, views, nv, w, h) : VK_NULL_HANDLE;
     pthread_mutex_unlock(&lock);
     begun = fb != VK_NULL_HANDLE;
-    if (!fb) return;  // (logged: the draws until vk_end_rendering are recorded outside a pass, and fail)
+    if (!fb) return false;
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                 .renderArea = ri->renderArea, .clearValueCount = nv, .pClearValues = clears};
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    return true;
 }
 
 void vk_end_rendering(VkCommandBuffer cb) {
