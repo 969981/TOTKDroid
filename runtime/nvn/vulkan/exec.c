@@ -6088,8 +6088,9 @@ static void tall_layout(const float *f, float *m, uint64_t size, float v, float 
     else if (pane)
         m[23] += widescreen_hud_shift_v_143(f[23] + dy);
     else
-        m[7] += widescreen_hud_shift_v_143(f[7] * 540.0f) / (540.0f * v);  // (text: its origin, in NDC)
-    m[23] += dy;
+        m[7] += widescreen_hud_shift_v_143(f[7] * 540.0f + dy) / (540.0f * v);  // (text: its origin, in NDC)
+    if (pane) m[23] += dy;
+    else m[7] += dy / (540.0f * v);  // (#138: the clock up with the minimap group)
     if (pane && (full || m[23] != f[23] + dy)) panefix_log(full ? "tall full" : map ? "tall map" : "tall hud", f);
 }
 
@@ -6392,7 +6393,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern float widescreen_hud_top(float x, float y);
             float dy = widescreen_hud_top(f[11] * 960.0f, f[15] * 540.0f), g = widescreen_factor();
             bool wide = widescreen_allowed() && g > 1.001f;
-            if (wide || dy != 0) {
+            // (a screen taller than 16:9: as its text in tall_layout - in the band, its y row / v, and to the top or bottom
+            // edge with it)
+            extern bool widescreen_tall_shape(double shape);
+            extern float widescreen_hud_shift_v_143(float y);
+            bool tall = widescreen_allowed() && g < 0.999f && widescreen_tall_shape(g);
+            if (wide || tall || dy != 0) {
                 float m[64];
                 memcpy(m, f, sizeof m);
                 if (wide) {
@@ -6401,7 +6407,14 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     if (map) m[11] = f[11];
                     else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
                 }
-                m[15] += dy / 540.0f;
+                if (tall) {
+                    float v = 1.0f / g;
+                    bool map = tall_map_frame && renderer_present_count() - tall_map_frame <= 1;
+                    for (int i = 12; i < 16; i++) m[i] /= v;
+                    if (map) m[15] = f[15];
+                    else m[15] += (widescreen_hud_shift_v_143(f[15] * 540.0f + dy) + dy) / (540.0f * v);
+                } else
+                    m[15] += dy / 540.0f;
                 return ubo_span(vk_transient_copy(m, size, 256), size);
             }
         }
