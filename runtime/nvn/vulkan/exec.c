@@ -5811,10 +5811,17 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
 // stretched over the whole image instead: one blit a capture, only while the tall layout is on. Not on the map: its
 // layout is spread over the whole height (tall_layout, its terrain drawn this frame or the one before), as the image
 // is, and its captures (the info box's blue bars) take the image as it is - with the band they showed its texts twice.
+// On a screen wider than 16:9 the same, across, outside the world: the save list's header showed a dark band under
+// itself and its line squeezed to 1/g of its width (20:9, 2026-12-08). Not while playing (widescreen_world_play): the
+// HUD's panes go out to the screen's edges (hud_dx_143) and its gauges' discs, with the middle band, turned purple.
+// Not on the map either (cbuf_info: its layout spread across the whole width, wide_map_frame): with the band - in the
+// middle, or moved with each pane - its info box's rows showed bright blue bars.
 static NvnTexture *band_tex;  // (the final image this draw samples; texture_info binds band_view for it)
 static VkImageView band_view;
 static TexBackend band_img;
 static uint64_t tall_map_frame;  // (tall_layout: the frame the map's terrain was last drawn in)
+static uint64_t wide_map_frame;  // (cbuf_info, a screen wider than 16:9: the same)
+static bool wide_map_on(void);
 static void resolve_band(Prog *pr) {
     band_tex = NULL;
     if (g_game_version != 143 || !pr->fi || !pr->fi->ntex || !st.rt.ncolor || !st.rt.color[0]) return;
@@ -5822,8 +5829,13 @@ static void resolve_band(Prog *pr) {
     extern float widescreen_factor(void);
     extern bool widescreen_allowed(void);
     extern bool widescreen_tall_shape(double shape);
+    extern bool widescreen_world_play(void);
     float g = widescreen_factor();
-    if (!(g < 0.999f) || !widescreen_allowed() || !widescreen_tall_shape(g)) return;
+    bool tall = g < 0.999f && widescreen_tall_shape(g);
+    if (!(tall || g > 1.001f) || !widescreen_allowed()) return;
+    if (!tall && (widescreen_world_play() ||
+                  (wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on())))
+        return;
     float rsx, rsy;
     renderer_texture_scale(st.rt.color[0], &rsx, &rsy);
     if (vk_texture_scale_group(st.rt.color[0]) == RS_OUT || fabsf(rsx - rsy) > 0.01f * rsy) return;
@@ -5863,7 +5875,7 @@ static void resolve_band(Prog *pr) {
         int ox = ((int)s->width - bw) / 2, oy = ((int)s->height - bh) / 2;
         VkCommandBuffer cb = vk_cmd();
         vk_full_barrier(cb);
-        gp_mark(cb, "tall capture band %dx%d of %ux%u", bw, bh, s->width, s->height);
+        gp_mark(cb, "%s capture band %dx%d of %ux%u", tall ? "tall" : "wide", bw, bh, s->width, s->height);
         VkImageBlit bl = {.srcSubresource = {s->aspect, 0, 0, 1}, .srcOffsets = {{ox, oy, 0}, {ox + bw, oy + bh, 1}},
                           .dstSubresource = {d->aspect, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)d->width, (int32_t)d->height, 1}}};
         vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
@@ -5871,7 +5883,8 @@ static void resolve_band(Prog *pr) {
         static const VkComponentMapping id = {0};
         band_view = vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, d->format, 0, 1, 0, 1, id, d->aspect);
         band_tex = t;
-        if (ct_on()) LOG("[ct] tall capture band %p %dx%d+%d+%d of %ux%u\n", (void *)t, bw, bh, ox, oy, s->width, s->height);
+        if (ct_on())
+            LOG("[ct] %s capture band %p %dx%d+%d+%d of %ux%u\n", tall ? "tall" : "wide", (void *)t, bw, bh, ox, oy, s->width, s->height);
         st.rt_dirty = true;
         return;
     }
@@ -6301,7 +6314,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
-        static uint64_t map_frame;  // (TOTK's map was drawn in it: below)
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
@@ -6362,8 +6374,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 uint64_t pf = renderer_present_count();
                 if (size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                     fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f)
-                    map_frame = pf;
-                bool map = g > 1.001f && map_frame && pf - map_frame <= 1 && wide_map_on();
+                    wide_map_frame = pf;  // (resolve_band reads it too)
+                bool map = g > 1.001f && wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                 bool full = size >= 0x230 && f[132] >= 1919.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f && fabsf(f[19]) < 1.0f;
                 for (int i = 0; i < 4; i++) m[i] /= g;
                 if (full)
@@ -6402,7 +6414,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 float m[64];
                 memcpy(m, f, sizeof m);
                 if (wide) {
-                    bool map = map_frame && renderer_present_count() - map_frame <= 1 && wide_map_on();
+                    bool map = wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
                     if (map) m[11] = f[11];
                     else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
