@@ -582,9 +582,10 @@ static void tab_display(void) {
     opt_section("Display");
     const char *aspects[] = {"Unlocked", "Original 16:9", "Stretched"};
     opt_choice("Aspect ratio", &g_settings.aspect, aspects, 3, ASPECT_UNLOCKED,
-               "Unlocked: on screens wider than 16:9 the view widens to fill them. Original 16:9: the game's own "
-               "framing, with bars. Stretched: the 16:9 image stretched to fill the screen, for 4:3 and other narrower "
-               "screens. Applies when the game starts again.");
+               "Unlocked: the view widens to fill screens wider than 16:9, and with game version 1.4.3 it also fills "
+               "taller ones (16:10, 4:3), showing more above and below. Original 16:9: the game's own framing, with "
+               "bars. Stretched: the 16:9 image stretched to fill the screen, for 4:3 and other narrower screens. "
+               "Applies when the game starts again.");
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
