@@ -35,21 +35,49 @@ static ssize_t img_pread_once(int fd, void *dst, size_t n, uint64_t off) {
 // render thread, a frame ahead, may close them again before the read gets there (plat_written_pages) - then part of a
 // file stayed zeros or old bytes, and the game went on with them: #88 (Mali-G1) and #157 (Mali-G720) crashed at the same
 // place (a null object at main+5bc780, ~25 ms after a null read at main+28595c8), once right after "storage read failed
-// ... Bad address". So what's left is opened again and read again, a few times; fs_read_retries counts it.
-static uint64_t fs_read_retries;
-static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+// ... Bad address". 0.5.4 opened what was left again and read again, up to 8 times in a row - and then gave up in
+// silence, the read short: #122 (Mali-G615, 06/12) and #168 (Mali-G720, 10/12) still crashed there, seconds after 8
+// tries in the same millisecond. Now what's left goes through a buffer of ours instead: read there, then copied with
+// memcpy - a store of ours, which write tracking's fault handler takes like any other (wt_fault opens the page and
+// counts it written), so it can't come back short. fs_read_bounced counts the reads that needed it.
+// LARECOMP_FS_BOUNCE=1 (a test): every read through the buffer.
+static uint64_t fs_read_bounced;
+static ssize_t pread_bounced(int fd, uint8_t *dst, size_t n, uint64_t off) {
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buf = malloc(n < CHUNK ? n : CHUNK);
+    if (!buf) return -1;
     size_t done = 0;
-    for (int tries = 0; done < n;) {
+    while (done < n) {
+        size_t want = n - done < CHUNK ? n - done : CHUNK;
+        ssize_t r = img_pread_once(fd, buf, want, off + done);
+        if (r <= 0) break;  // (the end of the file, or a real error)
+        memcpy(dst + done, buf, (size_t)r);
+        done += (size_t)r;
+    }
+    free(buf);
+    return (ssize_t)done;
+}
+static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+    static int always = -1;
+    if (always < 0) {
+        always = getenv("LARECOMP_FS_BOUNCE") && atoi(getenv("LARECOMP_FS_BOUNCE")) > 0;
+        if (always) LOG("[fs] LARECOMP_FS_BOUNCE: every read into the game's memory through a buffer\n");
+    }
+    if (always) return pread_bounced(fd, dst, n, off);
+    size_t done = 0;
+    while (done < n) {
         errno = 0;
         ssize_t r = img_pread_once(fd, (uint8_t *)dst + done, n - done, off + done);
-        if (r > 0) { done += (size_t)r; tries = 0; continue; }  // (short: the end of the file next, or a closed page)
+        if (r > 0) { done += (size_t)r; continue; }  // (short: the end of the file next, or a closed page)
         if (r == 0) break;
-        if (errno != EFAULT || ++tries > 8) return done ? (ssize_t)done : -1;
-        plat_write_prepare((uint64_t)(uintptr_t)dst + done, n - done);
-        uint64_t k = __atomic_add_fetch(&fs_read_retries, 1, __ATOMIC_RELAXED);
-        if ((k & (k - 1)) == 0)
-            LOG("[fs] a read into the game's memory found its pages read-only again: read again (%llu times)\n",
-                (unsigned long long)k);
+        if (errno != EFAULT) return done ? (ssize_t)done : -1;
+        uint64_t k = __atomic_add_fetch(&fs_read_bounced, 1, __ATOMIC_RELAXED);
+        ssize_t b = pread_bounced(fd, (uint8_t *)dst + done, n - done, off + done);
+        if ((k & (k - 1)) == 0 || b < (ssize_t)(n - done))
+            LOG("[fs] a read into the game's memory found its pages read-only: read through a buffer (%llu times)%s\n",
+                (unsigned long long)k, b < (ssize_t)(n - done) ? " - and it still came back short" : "");
+        if (b > 0) done += (size_t)b;
+        break;
     }
     return (ssize_t)done;
 }
