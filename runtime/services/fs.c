@@ -910,6 +910,30 @@ static Service *open_host_fs(const char *sub) {
         if (*q == '/') { *q = 0; mkdir(cmd, 0755); *q = '/'; }
     mkdir(cmd, 0755);
     own_save(fs->root);
+    {   // The fused weapons' pictures (save_0/icon/Weapon_NNN.png, 144x144): the game draws each one once, keeps it
+        // beside the save and shows that file in the weapon menus from then on. One saved wrong - blank, or the weapon
+        // without what's fused to it (#163; a player on Discord, 11/12), by an older version, another emulator or a draw
+        // skipped while its shader built - stayed wrong for good, in a folder players can't reach. So they go once a run,
+        // the first time the game opens its save: it draws the missing ones again, with this version, when its weapon
+        // menus first need them (POCO 08/12; Note 11/12: a blank 160-byte one came back as the sword).
+        // LARECOMP_KEEP_WEAPON_ICONS=1 keeps them.
+        static bool icons_done;
+        if (!icons_done && !strcmp(sub, "save_0")) {
+            icons_done = true;
+            const char *keep_icons = getenv("LARECOMP_KEEP_WEAPON_ICONS");
+            char icons[1200];
+            snprintf(icons, sizeof icons, "%s/icon", fs->root);
+            DIR *d = (keep_icons && *keep_icons == '1') ? NULL : opendir(icons);
+            if (d) {
+                int n = 0;
+                for (struct dirent *e; (e = readdir(d));) n += e->d_name[0] != '.';
+                closedir(d);
+                bool gone = rm_rf(icons, false) == 0;
+                LOG("[fs] fused weapons' pictures: %d deleted%s - the game draws them again when its menus need them\n", n,
+                    gone ? "" : " (not all: some couldn't be)");
+            }
+        }
+    }
     LOG("[fs] mounted host directory %s\n", fs->root);
     return service_new("IFileSystem", filesystem, fs);
 }
