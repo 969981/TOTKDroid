@@ -2467,6 +2467,52 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// The overlay's driver badge (ui/perf_overlay.mm): "" with the system's driver; with the user's (files/drivers) its
+// short name by driverID - TURNIP, PANVK, RADV... (another: the first word of its driverName, upper case) - and in
+// *full a longer one for the detailed panel ("Turnip (Mesa)")
+const char *vk_driver_badge(const char **full) {
+    static char badge[16], name[48];
+    static int done;
+#ifdef __ANDROID__
+    if (!done && g_vk.phys) {
+        done = 1;
+        if (vk_driver_custom()) {
+            VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+            static const struct { VkDriverId id; const char *badge, *name; } known[] = {
+                {VK_DRIVER_ID_MESA_TURNIP, "TURNIP", "Turnip (Mesa)"},
+                {VK_DRIVER_ID_MESA_PANVK, "PANVK", "PanVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_RADV, "RADV", "RADV (Mesa)"},
+                {VK_DRIVER_ID_MESA_NVK, "NVK", "NVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_V3DV, "V3DV", "V3DV (Mesa)"},
+                {VK_DRIVER_ID_MESA_VENUS, "VENUS", "Venus (Mesa)"},
+                {VK_DRIVER_ID_MESA_LLVMPIPE, "LAVAPIPE", "Lavapipe (Mesa)"},
+                {VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "ADRENO", "Qualcomm (custom)"},
+                {VK_DRIVER_ID_ARM_PROPRIETARY, "MALI", "Arm (custom)"},
+            };
+            for (size_t i = 0; i < sizeof known / sizeof known[0] && !badge[0]; i++)
+                if (d.driverID == known[i].id) {
+                    snprintf(badge, sizeof badge, "%s", known[i].badge);
+                    snprintf(name, sizeof name, "%s", known[i].name);
+                }
+            if (!badge[0]) {
+                int n = 0;
+                for (const char *c = d.driverName; *c && *c != ' ' && n < 10; c++)
+                    badge[n++] = (char)(*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
+                badge[n] = 0;
+                if (!n) snprintf(badge, sizeof badge, "CUSTOM");
+                snprintf(name, sizeof name, "%s", d.driverName[0] ? d.driverName : "Custom driver");
+            }
+        }
+    }
+#else
+    (void)done;
+#endif
+    if (full) *full = name;
+    return badge;
+}
+
 // Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
 int vk_driver_arm_major(void) {
     static int r = -2;

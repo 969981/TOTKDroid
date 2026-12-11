@@ -2,11 +2,11 @@
 // (android/.../PerformanceOverlay.java), drawn the same, on the same canvas units. A double tap on it switches its
 // styles, detailed > compact > frame rate only (ui/touch_controls.mm), a finger drags it anywhere on the screen
 // (g_settings.overlay_pos):
-// - Compact, one line (520 x 34; 600 with the TURNIP badge): the frame rate (with frame generation, the game's > the
-//   shown), the frame time, the app's RAM, the SoC's and the battery's temperature.
-// - Detailed (270 x 286): the GPU's maker (or TURNIP) and name, the frame rate and time, charts of the frame rate,
-//   frame time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame, the CPU clusters' clock caps, the
-//   temperatures and battery level, the phone's free memory and Android's thermal state.
+// - Compact, one line (520 x 34; ~600 with the badge of the user's driver: TURNIP, PANVK...): the frame rate (with
+//   frame generation, the game's > the shown), the frame time, the app's RAM, the SoC's and the battery's temperature.
+// - Detailed (270 x 286): the GPU's maker (or the user's driver: TURNIP, PANVK...) and name, the frame rate and time,
+//   charts of the frame rate, frame time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame, the CPU
+//   clusters' clock caps, the temperatures and battery level, the phone's free memory and Android's thermal state.
 // - Frame rate only: the number alone (a Discord ask: "way too many numbers").
 // Settings (Video): size 40-150 % (75 % Swap2's), opacity 20-100 %, the background 0-100 % (0: the text alone,
 // outlined), the frame rate colored against the rate aimed at (Video > Frame rate), and a switch per item
@@ -33,6 +33,7 @@ extern "C" {
 #include "../settings.h"
 const char *vk_driver_rejected(void);  // vulkan/android_driver.c: the chosen driver package the system's stood in for ("" none)
 const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
+const char *vk_driver_badge(const char **full);  // vulkan/device.c: the user's driver's short name ("" the system's)
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t vk_presented_images(void);    // vulkan/device.c: the window images shown, the game's and the generated ones
 int vk_fg_state(void);                  // vulkan/framegen.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
@@ -285,10 +286,10 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         if (n) snprintf(cpu + n, sizeof cpu - n, " MHz");
     }
 
-    // the GPU: its name, maker and driver (Turnip, Mesa's, is marked: it changes what runs)
+    // the GPU: its name, maker and driver (the user's driver - TURNIP, PANVK, RADV... - is marked: it changes what
+    // runs; the system's isn't, Turnip included)
     static char gpu[96];
     static const char *brand = "GPU";
-    static bool turnip;
     static char drvname[48];  // the custom driver package (its folder: the zip's name), shown instead of "Turnip (Mesa)"
     if (!gpu[0]) {
         const char *p = getenv("LARECOMP_VK_DRIVER"), *e = p ? strrchr(p, '/') : NULL, *s0 = e;
@@ -300,7 +301,6 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         const char *sep = strstr(d, " - ");
         if (d[0]) {
             snprintf(gpu, sizeof gpu, "%.*s", sep ? (int)(sep - d) : (int)strlen(d), d);
-            turnip = sep && strstr(sep, "Turnip");
             char low[96];
             for (int i = 0; i < (int)sizeof low; i++) low[i] = (char)tolower((unsigned char)gpu[i]);
             brand = strstr(low, "adreno") ? "QUALCOMM" : strstr(low, "mali") || strstr(low, "immortalis") ? "ARM"
@@ -308,6 +308,9 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         }
     }
 
+    const char *drvfull;
+    const char *drv = vk_driver_badge(&drvfull);
+    bool custom = drv[0] != 0;
     bool detail = g_settings.overlay_style == 0, only_fps = g_settings.overlay_style == 2;
     bg = (g_settings.overlay_bg >= 0 && g_settings.overlay_bg <= 100 ? g_settings.overlay_bg : 100) / 100.0f;
     outline = bg < 0.35f;
@@ -344,8 +347,8 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         cx += cw[i] + CGAP;
         shown_items++;
     }
-    // (the frame rate alone: no TURNIP badge)
-    bool badge_on = turnip && !only_fps;
+    // (the frame rate alone: no driver badge)
+    bool badge_on = custom && !only_fps;
     if (!detail && !only_fps && !shown_items && !badge_on) {  // (the compact line with nothing on it)
         g_perf_rect[2] = g_perf_rect[3] = 0;
         return;
@@ -353,7 +356,8 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     // the frame rate alone: as wide as its widest reading, the panel's left bar off
     static const float FSZ = 17;
     float fw = fmaxf(text_w(f, FSZ), text_w(widest[0], FSZ));
-    float W = detail ? 270 : only_fps ? fw + 20 : cx - CGAP + 12 + (badge_on ? 66 + CGAP - 4 : 0), H = detail ? 286 : only_fps ? 30 : 34;
+    float bw = custom ? fmaxf(66, text_w(drv, 10) + 12) : 0;  // (the badge: as wide as its name, TURNIP's at least)
+    float W = detail ? 270 : only_fps ? fw + 20 : cx - CGAP + 12 + (badge_on ? bw + CGAP - 4 : 0), H = detail ? 286 : only_fps ? 30 : 34;
     // a unit is a dp, as Swap2's (this draws at the swapchain's size, the screen's scaled by display.y / its height)
     u = (g_screen_dp > 0 ? g_screen_dp : 2.75f) * size * (g_screen_h_px > 0 ? display.y / g_screen_h_px : scale);
     u = fminf(u, fminf(display.x / W, display.y / H));
@@ -378,10 +382,13 @@ void perf_overlay_draw(ImVec2 display, float scale) {
             text(cs[i], x, 23, csz[i], ccol[i]);
             x += cw[i] + CGAP;
         }
-        if (turnip) badge("TURNIP", x - 4, 7, 66, 0xFF4A2A12, 0xFFFF9F43);
+        if (custom) badge(drv, x - 4, 7, bw, 0xFF4A2A12, 0xFFFF9F43);
     } else {
         // (the maker's name in a badge, not a recreation of its logo)
-        if (turnip) badge("TURNIP", 178, 9, 82, 0xFF4A2A12, 0xFFFF9F43);
+        if (custom) {  // (right-aligned at 260, as wide as its name, 82 at least)
+            float dw = fmaxf(82, bw);
+            badge(drv, 260 - dw, 9, dw, 0xFF4A2A12, 0xFFFF9F43);
+        }
         else {
             bg_rect(178, 9, 260, 29, 5, 0xFF203A50);
             text(brand, 184, 23, 10, 0xFF6DE6EF);
@@ -405,9 +412,9 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         } else
             snprintf(s, sizeof s, "GPU %s ms  |  RAM %s", number(a, gms), ram);
         text(s, 12, 212, 11, 0xFFE3EAF5);
-        if (turnip) snprintf(s, sizeof s, "CPU cap %s  |  %s", cpu, drvname[0] ? drvname : "Turnip (Mesa)");
+        if (custom) snprintf(s, sizeof s, "CPU cap %s  |  %s", cpu, drvname[0] ? drvname : drvfull);
         else snprintf(s, sizeof s, "CPU cap %s", cpu);
-        text(s, 12, 229, 10, turnip ? 0xFFFF9F43 : 0xFFE3EAF5);
+        text(s, 12, 229, 10, custom ? 0xFFFF9F43 : 0xFFE3EAF5);
         char lv[8];
         if (level < 0) strcpy(lv, "--");
         else snprintf(lv, sizeof lv, "%d%%", level);
