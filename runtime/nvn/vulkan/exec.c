@@ -4178,6 +4178,16 @@ static bool cb1_opaque(void) {
     }
     return on > 0;
 }
+// (maxwell_finite_position, shader.h) Mali; LARECOMP_FINITE_POSITION=0 / 1: off / on any GPU
+static bool finite_position(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_FINITE_POSITION");
+        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        if (on) LOG("[vk] shaders: vertex positions with a NaN moved out of the view\n");
+    }
+    return on > 0;
+}
 static void trans_cfg_get(MwTransCfg *c) {
     memset(c, 0, sizeof *c);
     uint32_t f = 0, e = 0;
@@ -4200,6 +4210,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (!getenv("LARECOMP_SAFE_MATH")) f |= MW_TF_FAST_MINMAX;
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
     if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
+    if (finite_position()) f |= MW_TF_FINITE_POS;
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4242,6 +4253,7 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_fast_minmax = (c->flags & MW_TF_FAST_MINMAX) != 0;
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
     maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
+    maxwell_finite_position = (c->flags & MW_TF_FINITE_POS) != 0;
 }
 #endif
 
@@ -9715,6 +9727,7 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
     maxwell_cb1_opaque = cb1_opaque();
+    maxwell_finite_position = finite_position();
     loop_guard();
 #endif
     ShaderKey k = {0};
@@ -10686,7 +10699,14 @@ static void draw_(CmdRec *r, bool indexed) {
         return;
     }
     ss_enabled();
-    if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; stat_pipe_binds++; rpCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
+    if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) {
+        ss.pipe = pp->pipe; stat_pipe_binds++; rpCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
+        // Arm's drivers can lose dynamic depth and stencil state set before a pipeline bind (erratum 3809538; cod4-recomp
+        // 2e0edfeb, MW2_STATE_AFTER_BIND): set again after each one. LARECOMP_MALI_STATE_REBIND=0 / 1: off / on any GPU.
+        static int rebind = -1;
+        if (rebind < 0) { const char *e = getenv("LARECOMP_MALI_STATE_REBIND"); rebind = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5; }
+        if (rebind) ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB);
+    }
     // (the vertex input after the pipeline's bind: state of the command buffer, kept over pipelines that have it dynamic) // (from BOTWRecomp 8146cfa)
     if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
         ss.vi_gen = vi_gen;

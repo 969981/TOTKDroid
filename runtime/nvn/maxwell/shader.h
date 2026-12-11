@@ -154,6 +154,10 @@ extern bool maxwell_cb_window;
 // (GLSL) an indexed read of cbuf 1 - a jump table's, `idx << 2`, whose row is `>> 4` - with a zero the shader compiler
 // can't see added to its offset. Arm erratum 3787671 (Mali r42p0-r47p0): `(x << c0) >> c1` with literal c1 > c0 is wrong.
 extern bool maxwell_cb1_opaque;
+// A vertex position with a NaN or an infinity in it moved out of the view before it is drawn (Arm's drivers draw such
+// triangles stretched or black the screen: yassinsolim's cod4-recomp 540686d6, MW2_FINITE_POSITION, Mali-G610).
+// An integer test on the bits, which no fast-math rule folds away. exec.c finite_position: Mali only.
+extern bool maxwell_finite_position;
 #define CBPATCH_BUFFER_INDEX 23
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.

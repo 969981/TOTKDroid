@@ -1141,12 +1141,50 @@ static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the l
 }
 #endif
 
+#ifdef __ANDROID__
+// Tests of the frame's end on Mali (docs/MALI-DICAS-OUTROS-PORTS-2026-12-11.md; the MW2 recomp's MW2_WINDOW_FRAME):
+// LARECOMP_SWAP_H=<height>: window images that tall (the window's shape), the compositor scaling them to the screen -
+// the present pass, the pre-rotation and the UI drawn at that size. LARECOMP_SWAP_B_PREROTATE=0 / 1: pre-rotation off /
+// on in that setup. LARECOMP_SWAP_AB=<seconds>: that setup and the usual one take turns every <seconds> (an in-run A/B in
+// the pace log; "[vk] swapchain:" lines mark each turn).
+static bool swap_ab(void) {
+    static int ab = -1;
+    if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
+    return ab > 0;
+}
+static bool swap_b_now(void) {
+    static Uint64 t0;
+    if (!t0) t0 = SDL_GetTicks() | 1;
+    if (!swap_ab()) return true;
+    return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
+}
+// Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images at
+// the final image's lines - Auto's included - so the game draws its last pass and the menus at that size and the
+// compositor scales them up for free (the GPU's last pass to the screen's lines gone). LARECOMP_SWAP_H wins.
+static int swap_lines(int screen_h) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
+    if (env > 0) return env;
+    if (!g_settings.out_display) return 0;
+    extern bool vk_low_ram(void);
+    int lines = g_settings.out_lines == OUT_AUTO ? (vk_low_ram() ? 720 : 1080) : g_settings.out_lines;
+    return lines > 0 && lines < screen_h ? lines : 0;
+}
+static void swap_size(int *w, int *h) {
+    int th = swap_lines(*h);
+    if (th <= 0 || th >= *h || !swap_b_now()) return;
+    *w = (int)((int64_t)*w * th / *h) & ~1;
+    *h = th;
+}
+#endif
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
 #ifdef __ANDROID__
+    swap_size(&w, &h);
     // The surface reports the panel's own (portrait) orientation; the window is landscape: images of the window's
     // size, turned by the compositor (pre-rotation in the app would spare it that: docs/las/ANDROID-PORT.md, Fase 3)
     VkExtent2D ext = {(uint32_t)w, (uint32_t)h};
@@ -1156,6 +1194,9 @@ static void create_swapchain(void) {
     // cost in the game's own frame; LARECOMP_PREROTATE=0 / 1: off / on on any GPU)
     const char *pre_e = getenv("LARECOMP_PREROTATE");
     bool pre_want = pre_e ? atoi(pre_e) != 0 : g_vk.props.vendorID == 0x13B5;
+    const char *pre_b = getenv("LARECOMP_SWAP_B_PREROTATE");
+    if (pre_b && swap_b_now()) pre_want = atoi(pre_b) != 0;
+    if (swap_ab()) LOG("[vk] swapchain A/B: %s\n", swap_b_now() ? "B" : "A");
     prerot = pre_want && (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
                           caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
     if (prerot) {
@@ -1401,7 +1442,18 @@ bool vk_frame_begin(const float clear[4]) {
 #ifdef __ANDROID__
     if (!android_surface_ready()) return false;
 #endif
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
+#ifdef __ANDROID__
+    int sw = w, sh = h;
+    swap_size(&sw, &sh);  // (LARECOMP_SWAP_H: the window images' own size)
+    static bool b_was;
+    bool b_flip = false;
+    if (swap_ab()) { bool b = swap_b_now(); b_flip = b != b_was; b_was = b; }
+#else
+    int sw = w, sh = h;
+    bool b_flip = false;
+#endif
+    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
+        recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -1731,7 +1783,17 @@ void backend_present(NvnTexture *t) {
 #else
         double gpu_ms = -1;
 #endif
+#ifdef __ANDROID__
+        // (LARECOMP_SWAP_H: the game's sizes from the window's own, as without it - only where the image goes is scaled
+        // into the smaller window images)
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        double swap_k = win_h > 0 && dh < win_h ? dh / win_h : 1;
+        output_scale(swap_k < 1 ? win_w : dw, swap_k < 1 ? win_h : dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, gpu_ms, &os);
+        if (swap_k < 1) os.vx *= swap_k, os.vy *= swap_k, os.vw *= swap_k, os.vh *= swap_k;
+#else
         output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, gpu_ms, &os);
+#endif
         {
             static double last_shape = -1;
             if (os.shape != last_shape && getenv("LARECOMP_LOG_ASPECT"))
@@ -2128,6 +2190,10 @@ void vk_shaders_init(void);
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
 static void quick_exit_handler(void) {
+#ifdef __ANDROID__
+    extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back)
+    vk_gpu_turbo_background(true);
+#endif
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
     if (trace) LOG("[vk] exit: waiting for the GPU\n");
@@ -2252,8 +2318,9 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 void nvn_background(bool on);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false);
+    extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back meanwhile)
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true), vk_gpu_turbo_background(true);
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false), vk_gpu_turbo_background(false);
     return true;
 }
 #endif
@@ -2470,6 +2537,17 @@ bool vk_driver_is_turnip(void) {
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
         t = d.driverID == VK_DRIVER_ID_MESA_TURNIP;
+    }
+    return t > 0;
+}
+
+bool vk_driver_is_panvk(void) {  // (Mesa's PanVK, a user's driver on a Mali: textures.c BC)
+    static int t = -1;
+    if (t < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        t = d.driverID == VK_DRIVER_ID_MESA_PANVK;
     }
     return t > 0;
 }

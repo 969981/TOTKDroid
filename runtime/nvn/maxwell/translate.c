@@ -47,6 +47,7 @@ bool maxwell_native_half;
 bool maxwell_fast_minmax;
 bool maxwell_cb_window;
 bool maxwell_cb1_opaque;
+bool maxwell_finite_position;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
 int maxwell_dbg_reg;
@@ -3510,6 +3511,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     free(body.buf);
     if (stage == STAGE_VERTEX) {
+        if (maxwell_finite_position && c->glsl)
+            sp(&s, "  if (any(greaterThan(floatBitsToUint(gl_Position) & 0x7FFFFFFFu, uvec4(0x7F800000u)))) "
+                   "gl_Position = vec4(1e30, 1e30, 0.0, 1.0);\n");
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
