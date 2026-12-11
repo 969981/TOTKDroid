@@ -3649,7 +3649,11 @@ static VkRect2D scissor_rect(void) {
         if (g_game_version == 143 && t0 && vk_texture_scale_group(t0) == RS_OUT && sw < 16384 && sh < 16384 &&
             !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height)) {
             float k = t0->height / 1080.0f;  // (target pixels a layout unit)
-            float dy = widescreen_hud_top((x + sw * 0.5f - t0->width * 0.5f) / k, (t0->height * 0.5f - (y + sh * 0.5f)) / k);
+            float ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;  // (its middle's y in layout units, up)
+            float dy = widescreen_hud_top((x + sw * 0.5f - t0->width * 0.5f) / k, ly);
+            // (a taller screen: up or down with its panes, widescreen_hud_shift_v_143 - cbuf_info tall_layout)
+            extern float widescreen_hud_shift_v_143(float y);
+            dy += widescreen_hud_shift_v_143(ly + dy);
             if (dy != 0) y -= (int)lroundf(dy * k);
             // (and out to the screen's edge with its panes: widescreen_hud_shift_143 - the minimap's own scissor stayed
             // in the middle 16:9 part, and only a sliver of the map showed in its moved disc)
@@ -5799,6 +5803,93 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
         }
 }
 
+// TOTK on a screen taller than 16:9 (cbuf_info tall_layout): the layouts draw in the final image's middle 16:9 band, but
+// a draw that copies a piece of the final image into a texture of its own - nn::ui2d's captures (fs 541c3f6c: the save
+// list's header band, the gauges' discs by the minimap), the piece given by its vertices - takes it where the 16:9
+// image had it: the save list's header showed again, 44 px under itself (1920x1200, 2026-12-08). Such a draw, into a
+// target of even scale (not the presented image, not a target widened to the window), samples a copy of that band
+// stretched over the whole image instead: one blit a capture, only while the tall layout is on. Not on the map: its
+// layout is spread over the whole height (tall_layout, its terrain drawn this frame or the one before), as the image
+// is, and its captures (the info box's blue bars) take the image as it is - with the band they showed its texts twice.
+// On a screen wider than 16:9 the same, across, outside the world: the save list's header showed a dark band under
+// itself and its line squeezed to 1/g of its width (20:9, 2026-12-08). Not while playing (widescreen_world_play): the
+// HUD's panes go out to the screen's edges (hud_dx_143) and its gauges' discs, with the middle band, turned purple.
+// Not on the map either (cbuf_info: its layout spread across the whole width, wide_map_frame): with the band - in the
+// middle, or moved with each pane - its info box's rows showed bright blue bars.
+static NvnTexture *band_tex;  // (the final image this draw samples; texture_info binds band_view for it)
+static VkImageView band_view;
+static TexBackend band_img;
+static uint64_t tall_map_frame;  // (tall_layout: the frame the map's terrain was last drawn in)
+static uint64_t wide_map_frame;  // (cbuf_info, a screen wider than 16:9: the same)
+static bool wide_map_on(void);
+static void resolve_band(Prog *pr) {
+    band_tex = NULL;
+    if (g_game_version != 143 || !pr->fi || !pr->fi->ntex || !st.rt.ncolor || !st.rt.color[0]) return;
+    if (tall_map_frame && renderer_present_count() - tall_map_frame <= 1) return;
+    extern float widescreen_factor(void);
+    extern bool widescreen_allowed(void);
+    extern bool widescreen_tall_shape(double shape);
+    extern bool widescreen_world_play(void);
+    float g = widescreen_factor();
+    bool tall = g < 0.999f && widescreen_tall_shape(g);
+    if (!(tall || g > 1.001f) || !widescreen_allowed()) return;
+    if (!tall && (widescreen_world_play() ||
+                  (wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on())))
+        return;
+    float rsx, rsy;
+    renderer_texture_scale(st.rt.color[0], &rsx, &rsy);
+    if (vk_texture_scale_group(st.rt.color[0]) == RS_OUT || fabsf(rsx - rsy) > 0.01f * rsy) return;
+    for (int i = 0; i < pr->fi->ntex; i++) {
+        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        if (!t || !t->backend || vk_texture_scale_group(t) != RS_OUT || t->levels > 1) continue;
+        float sx, sy;
+        renderer_texture_scale(t, &sx, &sy);
+        if (fabsf(sx - sy) <= 0.01f * sy) continue;
+        vk_end_pass();
+        TexBackend *s = vk_tex(t, true);
+        if (naliases || nstale) { alias_catch_up(t); s = alias_read(t)->backend; }
+        if (!s || !s->image || s->samples > 1 || (s->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+        TexBackend *d = &band_img;
+        if (d->image && (d->width != s->width || d->height != s->height || d->format != s->format)) {
+            vk_views_forget(d);  // (resolution change)
+            vk_defer_image(d->image, d->mem);
+            d->image = VK_NULL_HANDLE;
+            d->mem = VK_NULL_HANDLE;
+        }
+        if (!d->image) {
+            VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = s->format,
+                                    .extent = {s->width, s->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                    .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) { d->image = VK_NULL_HANDLE; return; }
+            d->format = s->format; d->width = s->width; d->height = s->height; d->depth = 1; d->layers = 1; d->levels = 1;
+            d->samples = 1; d->aspect = s->aspect; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
+            vk_image_init_layout(vk_cmd(), d->image, d->aspect);
+        }
+        // (the band: the 16:9 image at the smaller of the two scales, in the middle - as scissor_rect places it)
+        float u = fminf(sx, sy);
+        int bw = (int)lroundf(t->width * u), bh = (int)lroundf(t->height * u);
+        if (bw > (int)s->width) bw = (int)s->width;
+        if (bh > (int)s->height) bh = (int)s->height;
+        int ox = ((int)s->width - bw) / 2, oy = ((int)s->height - bh) / 2;
+        VkCommandBuffer cb = vk_cmd();
+        vk_full_barrier(cb);
+        gp_mark(cb, "%s capture band %dx%d of %ux%u", tall ? "tall" : "wide", bw, bh, s->width, s->height);
+        VkImageBlit bl = {.srcSubresource = {s->aspect, 0, 0, 1}, .srcOffsets = {{ox, oy, 0}, {ox + bw, oy + bh, 1}},
+                          .dstSubresource = {d->aspect, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)d->width, (int32_t)d->height, 1}}};
+        vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                       rt_kind(t->format) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        static const VkComponentMapping id = {0};
+        band_view = vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, d->format, 0, 1, 0, 1, id, d->aspect);
+        band_tex = t;
+        if (ct_on())
+            LOG("[ct] %s capture band %p %dx%d+%d+%d of %ux%u\n", tall ? "tall" : "wide", (void *)t, bw, bh, ox, oy, s->width, s->height);
+        st.rt_dirty = true;
+        return;
+    }
+}
+
 // ================================================================== resource binding
 static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
     uint64_t max = g_vk.props.limits.maxUniformBufferRange;
@@ -5978,6 +6069,42 @@ static float hud_dx_143(float x) {  // (per shader: a heart's fill and frame may
     if (i == 8) i = (int)(next++ & 7);
     row[i].fs = g_cur_fs_hash, row[i].frame = pf, row[i].x = x, row[i].d = d;
     return d;
+}
+
+// TOTK's layouts on a screen taller than 16:9 (cbuf_info, its copy m of the pane's constants f; v: how much taller than
+// the 16:9 band the screen is): each draws in the middle 16:9 band, in its own proportions (the projection's y row / v;
+// text: its one matrix's y row), and a pane covering the whole layout - a screen's background, a menu's blurred world or
+// dimming, the loading screens' black - still covers the whole height (its y row * v). The map (#66) spreads up and down
+// with its terrain, as across on a wide screen. While playing in the world the HUD's top and bottom pieces move out to
+// the screen's edges (widescreen.c widescreen_hud_shift_v_143), from where the minimap group's move up puts them (dy:
+// widescreen_hud_top).
+static void tall_layout(const float *f, float *m, uint64_t size, float v, float dy) {
+    extern float widescreen_hud_shift_v_143(float y);
+    uint64_t pf = renderer_present_count();
+    bool pane = size >= 0x230;
+    if (pane && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f && fabsf(f[134] + 1125.0f) < 0.5f &&
+        fabsf(f[19]) < 1.0f && wide_map_on())
+        tall_map_frame = pf;  // (its terrain: resolve_band reads it too)
+    bool map = tall_map_frame && pf - tall_map_frame <= 1;
+    bool full = pane && f[132] >= 1919.5f && f[133] >= 1079.5f && fabsf(fabsf(f[135]) - f[133] * 0.5f) < 0.5f &&
+                fabsf(f[23]) < 1.0f;
+    for (int i = 4; i < 8; i++) m[i] /= v;
+    if (full)
+        for (int i = 20; i < 24; i++) m[i] *= v;
+    else if (map && pane) {
+        if (fabsf(f[23]) < 1.0f && f[133] > 1081.0f)  // (a piece reaching past the band's top and bottom: whole)
+            for (int i = 20; i < 24; i++) m[i] *= v;
+        else
+            m[23] = fabsf(f[23]) <= 540.0f ? f[23] * v : f[23] + copysignf(540.0f * (v - 1), f[23]);
+    } else if (map)
+        m[7] = f[7];  // (text: its origin where the spread layout puts it)
+    else if (pane)
+        m[23] += widescreen_hud_shift_v_143(f[23] + dy);
+    else
+        m[7] += widescreen_hud_shift_v_143(f[7] * 540.0f + dy) / (540.0f * v);  // (text: its origin, in NDC)
+    if (pane) m[23] += dy;
+    else m[7] += dy / (540.0f * v);  // (#138: the clock up with the minimap group)
+    if (pane && (full || m[23] != f[23] + dy)) panefix_log(full ? "tall full" : map ? "tall map" : "tall hud", f);
 }
 
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -6187,7 +6314,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
-        static uint64_t map_frame;  // (TOTK's map was drawn in it: below)
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
@@ -6215,6 +6341,16 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 dy = widescreen_hud_top(f[3] * 960.0f, f[7] * 540.0f);
             }
             float g = widescreen_factor();
+            // (a screen taller than 16:9 - widescreen.c widescreen_tall_shape: the same, up and down - below: tall)
+            extern bool widescreen_tall_shape(double shape);
+            bool tall = widescreen_allowed() && g < 0.999f && widescreen_tall_shape(g);
+            if (tall) {
+                float v = 1.0f / g;  // (how much taller than the 16:9 band the screen is)
+                VkSpan c = vk_transient_copy(f, size, 256);
+                float *m = (float *)c.ptr;
+                tall_layout(f, m, size, v, dy);
+                return ubo_span(c, size);
+            }
             if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
                 // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
                 // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
@@ -6238,8 +6374,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 uint64_t pf = renderer_present_count();
                 if (size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                     fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f)
-                    map_frame = pf;
-                bool map = g > 1.001f && map_frame && pf - map_frame <= 1 && wide_map_on();
+                    wide_map_frame = pf;  // (resolve_band reads it too)
+                bool map = g > 1.001f && wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                 bool full = size >= 0x230 && f[132] >= 1919.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f && fabsf(f[19]) < 1.0f;
                 for (int i = 0; i < 4; i++) m[i] /= g;
                 if (full)
@@ -6269,16 +6405,28 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern float widescreen_hud_top(float x, float y);
             float dy = widescreen_hud_top(f[11] * 960.0f, f[15] * 540.0f), g = widescreen_factor();
             bool wide = widescreen_allowed() && g > 1.001f;
-            if (wide || dy != 0) {
+            // (a screen taller than 16:9: as its text in tall_layout - in the band, its y row / v, and to the top or bottom
+            // edge with it)
+            extern bool widescreen_tall_shape(double shape);
+            extern float widescreen_hud_shift_v_143(float y);
+            bool tall = widescreen_allowed() && g < 0.999f && widescreen_tall_shape(g);
+            if (wide || tall || dy != 0) {
                 float m[64];
                 memcpy(m, f, sizeof m);
                 if (wide) {
-                    bool map = map_frame && renderer_present_count() - map_frame <= 1 && wide_map_on();
+                    bool map = wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
                     if (map) m[11] = f[11];
                     else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
                 }
-                m[15] += dy / 540.0f;
+                if (tall) {
+                    float v = 1.0f / g;
+                    bool map = tall_map_frame && renderer_present_count() - tall_map_frame <= 1;
+                    for (int i = 12; i < 16; i++) m[i] /= v;
+                    if (map) m[15] = f[15];
+                    else m[15] += (widescreen_hud_shift_v_143(f[15] * 540.0f + dy) + dy) / (540.0f * v);
+                } else
+                    m[15] += dy / 540.0f;
                 return ubo_span(vk_transient_copy(m, size, 256), size);
             }
         }
@@ -9234,6 +9382,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                              : vk_image_view(sn, VK_IMAGE_VIEW_TYPE_2D, sn->format, lv0, nlv, ly0, 1, idm, sa2);
                     } else if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);
                 }
+            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = band_view;  // (resolve_band)
         }
     }
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
@@ -10236,6 +10385,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
     const uint32_t draw_w = draw_writes(pr);
     resolve_feedback(pr, draw_w);
+    resolve_band(pr);
     scene_upscale(pr, r);
     snap_reason = "draw-depthwrite";
     if (st.rt.depth && st.ds[0] && st.ds[1]) {

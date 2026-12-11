@@ -325,17 +325,27 @@ uint32_t rt_interval_pick(uint32_t game);
 static int fix_interval_pick(Cpu *c) { c->x[21] = rt_interval_pick((uint32_t)c->x[21]); return 0; }  // mov w8, #0x3c
 // Free aspect: the four places 1.4.3 hands an aspect ratio to a camera's perspective projection (sead's +0xb0), the
 // sites MacNativeGames found for its own wide screens: the camera's update and setup copying it, and two viewport
-// width / height divisions. Each runs here and gives a ratio near 16:9 the window's shape (hle/widescreen.c).
+// width / height divisions. Each runs here and gives a ratio near 16:9 the window's shape (hle/widescreen.c). On a
+// screen taller than 16:9 the projection's vertical field of view opens too (rt_widen_fov, Vert+): at the first two
+// the game has just copied the camera's near, far and fovy into it (+0x98..+0xac: fovy, then the sine, cosine and
+// tangent of its half), the projection in x20 / x23; at the viewport ones it is x8 (the stores right after).
 float rt_widen_aspect(float a);
-static int fix_aspect_load(Cpu *c, int rn, uint32_t off) {  // ldr s0, [x<rn>, #off]
+void rt_widen_fov(uint64_t proj, float game_aspect);
+static int fix_aspect_load(Cpu *c, int rn, uint32_t off, int rp) {  // ldr s0, [x<rn>, #off]
     float a;
     memcpy(&a, (const void *)(uintptr_t)(c->x[rn] + off), 4);
     vset(c, 0, rt_widen_aspect(a));
+    rt_widen_fov(c->x[rp], a);
     return 3;
 }
-static int fix_aspect_cam(Cpu *c) { return fix_aspect_load(c, 19, 0x140); }
-static int fix_aspect_setup(Cpu *c) { return fix_aspect_load(c, 22, 0x68); }
-static int fix_aspect_view(Cpu *c) { vset(c, 0, rt_widen_aspect(vget(c, 0) / vget(c, 1))); return 3; }  // fdiv s0, s0, s1
+static int fix_aspect_cam(Cpu *c) { return fix_aspect_load(c, 19, 0x140, 20); }
+static int fix_aspect_setup(Cpu *c) { return fix_aspect_load(c, 22, 0x68, 23); }
+static int fix_aspect_view(Cpu *c) {  // fdiv s0, s0, s1
+    float a = vget(c, 0) / vget(c, 1);
+    vset(c, 0, rt_widen_aspect(a));
+    rt_widen_fov(c->x[8], a);
+    return 3;
+}
 // Equipment-switch cooldown: the threshold the player update steps its countdown down to, FLT_EPSILON in the game, 0 on
 // real time - a measured step's remainder in (0, FLT_EPSILON] kept weapon, shield and bow changes locked until a load.
 bool rt_realtime(void);  // nvn/objects.c
