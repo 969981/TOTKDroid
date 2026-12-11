@@ -976,3 +976,7 @@
  "프레임 레이트 색 표시"},
 {"The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, red well below it.",
  "프레임 레이트에서 고른 값을 유지하는 동안 초록, 조금 낮으면 노랑, 많이 낮으면 빨강으로 표시합니다."},
+{"Scaling to the screen",
+ "화면으로 확대"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "출력 해상도의 이미지를 화면까지 확대하는 방법입니다. GPU: 게임의 마지막 패스에서 화면 해상도로 확대합니다. 화면: 화면 자체 하드웨어가 확대하므로 마지막 패스와 메뉴가 더 적은 픽셀로 그려지고 GPU에 조금 더 여유가 생깁니다(Mali-G68에서 540p일 때 약 3%). 메뉴와 터치 컨트롤이 조금 덜 선명해 보입니다. 출력 해상도의 줄 수가 화면보다 적을 때만 적용됩니다."},

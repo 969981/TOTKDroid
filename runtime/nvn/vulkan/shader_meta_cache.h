@@ -62,6 +62,7 @@ enum {
     MW_TF_GMEM_CHUNKS     = 1u << 15,  // (the heap in blocks: maxwell_gmem_chunk_shift in bits 16-20)
     MW_TF_GMEM_BDA_COMPUTE = 1u << 21, // (maxwell_gmem_bda_compute: the imported heap, Mali)
     MW_TF_CB1_OPAQUE      = 1u << 22,  // (maxwell_cb1_opaque: Mali r42-r47)
+    MW_TF_FINITE_POS      = 1u << 23,  // (maxwell_finite_position: Mali)
 };
 enum {
     MW_TE_NO_VS_SNAP        = 1u << 0,

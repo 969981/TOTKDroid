@@ -82,6 +82,8 @@ Settings g_settings = {
                                 // 300 frames after each load. BOTW saw Link's legs sink with it: to check in TOTK's play)
     .out_lines = OUT_AUTO,      // (POCO F7 Ultra, 3200x1440, 1.8.2's Great Plateau: GPU 22.8 ms a frame at the screen's,
                                 // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
+    .out_display = false,       // (the GPU, as before; the display - Note 12 Pro+, Mali-G68, 2026-12-11, medians: 720p 7.7 GPU /
+                                // 7.8 display fps, 540p 8.9 / 9.2, the menus' text visibly rougher - docs/MALI-DICAS-OUTROS-PORTS)
 #else
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
 #endif
@@ -219,6 +221,7 @@ void settings_reset_defaults(void) {
     g_settings.res_mode = d->res_mode;
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
+    g_settings.out_display = d->out_display;
     g_settings.antialias = d->antialias;
     g_settings.volume = d->volume;
     g_settings.reverb = d->reverb;
@@ -380,9 +383,10 @@ void settings_load(void) {
                                 : UPSCALE_SHARP;
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720)
             int n = atoi(val);
-            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 ? n : 0;
+            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 || n == 540 ? n : 0;
             output_key = true;
         }
+        else if (!strcmp(key, "output_scaling")) g_settings.out_display = !strcmp(val, "display");  // ("gpu" / "display")
         else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
             int n = atoi(val);                                         // written by every save - read as Auto now)
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 ? n : g_defaults.out_lines;
@@ -475,6 +479,9 @@ void settings_save(void) {
                                    g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
+#ifdef __ANDROID__
+    fprintf(f, "output_scaling = %s\n", g_settings.out_display ? "display" : "gpu");
+#endif
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
