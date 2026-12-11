@@ -617,7 +617,13 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->bc_vf = VK_FORMAT_UNDEFINED;
     static int no_bc = -1, no_astc;  // LARECOMP_NO_BC=1 / LARECOMP_NO_ASTC=1 (tests): as a GPU without BC / ASTC -
     if (no_bc < 0) {                 // the CPU decode on an Adreno
-        no_bc = getenv("LARECOMP_NO_BC") != NULL;
+        // PanVK (faux123 v1.1.8 / v1.1.9, Mali-G68 on kbase r32p1, 2026-12-11) lists BC, but the game's draws into its
+        // BC textures (nvn 0x49, 64x64 passes at the boot logo) hang the GPU: decoded on the CPU there, as on Arm's own
+        // driver, which has no BC (LARECOMP_NO_BC=0: the driver's BC)
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_NO_BC");
+        no_bc = e ? atoi(e) != 0 || !*e : vk_driver_is_panvk();
+        if (no_bc && !e) LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
         no_astc = getenv("LARECOMP_NO_ASTC") != NULL;
     }
     if (!format_supports(vf, need) || (no_bc && is_bc(vf)) ||

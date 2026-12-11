@@ -2541,6 +2541,17 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+bool vk_driver_is_panvk(void) {  // (Mesa's PanVK, a user's driver on a Mali: textures.c BC)
+    static int t = -1;
+    if (t < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        t = d.driverID == VK_DRIVER_ID_MESA_PANVK;
+    }
+    return t > 0;
+}
+
 // The overlay's driver badge (ui/perf_overlay.mm): "" with the system's driver; with the user's (files/drivers) its
 // short name by driverID - TURNIP, PANVK, RADV... (another: the first word of its driverName, upper case) - and in
 // *full a longer one for the detailed panel ("Turnip (Mesa)")
