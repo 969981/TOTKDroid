@@ -1295,6 +1295,59 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         }
     }
 
+    // Co-op room discovery (runtime/coop_net.c coop_net_discover): Wi-Fi drops broadcast / multicast datagrams unless
+    // the app holds a MulticastLock. Taken while the multiplayer menu listens for rooms, released after. (from
+    // BOTWRecomp's co-op)
+    private static android.net.wifi.WifiManager.MulticastLock multicastLock;
+
+    public static synchronized void setMulticastLock(boolean on) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (multicastLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    multicastLock = wm.createMulticastLock("totkrecomp-coop");
+                    multicastLock.setReferenceCounted(false);
+                }
+                if (!multicastLock.isHeld()) multicastLock.acquire();
+            } else if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("TOTKRecompAndroid", "setMulticastLock: " + t);
+        }
+    }
+
+    // Co-op (runtime/coop_net.c net_thread): Wi-Fi power save adds 100-300 ms spikes to the other players' packets. Held
+    // while a room is on; low-latency mode (API 29) works only with the app in front and the screen on.
+    private static android.net.wifi.WifiManager.WifiLock wifiLock;
+
+    public static synchronized void setWifiLock(boolean on) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (wifiLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    int mode = android.os.Build.VERSION.SDK_INT >= 29 ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                                                      : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "totkrecomp-coop");
+                    wifiLock.setReferenceCounted(false);
+                }
+                if (!wifiLock.isHeld()) wifiLock.acquire();
+            } else if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("TOTKRecompAndroid", "setWifiLock: " + t);
+        }
+    }
+
     // The fastest refresh the screen offers at its current resolution (vulkan/device.c, Frame rate 40 / 45): SDL knows
     // only the current mode, and HyperOS keeps a game at 60 Hz on a 120 Hz screen until the window asks for more. 0:
     // unknown. (from BOTWRecomp 8964997)

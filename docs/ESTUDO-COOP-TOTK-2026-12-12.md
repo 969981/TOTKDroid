@@ -1,0 +1,108 @@
+# Co-op no TOTKRecompAndroid: estudo e plano (12/12/2026)
+
+Branch `coop` (local, nada enviado). Segue a orientação do co-op do BOTWRecompAndroid
+(`BOTWRecomp/docs/ESTUDO-PORT-SAVAGEWIND-COOP-2026-11-27.md`, branch `coop`, em main desde a 0.6.0-beta).
+
+## Decisões herdadas do BOTW (27/11/2026)
+
+- Só **uma versão do jogo**: aqui a 1.4.3 (GAME_V_143), a única que o port roda.
+- **Até 4 celulares, todos em sincronia** (o host repassa o mundo a todos os convidados, não só ao primeiro).
+- **O mundo é do host (estilo Genshin)**: baús, santuários, torres, história, mapa, hora e clima vêm do host. O que é
+  simulado ao vivo (inimigos, física) fica com o jogador mais perto, porque cada celular só carrega o mundo em volta do
+  próprio Link.
+- **Saves**: o convidado entra no mundo do host com o próprio Link (corações, vigor, itens, roupas) e, ao sair, fica com
+  o que ganhou; o progresso do mundo fica no save do host.
+- **Sem tela dividida.** Rede local ou hotspot primeiro; internet por código de convite (STUN, IPv6), **sem servidor
+  nosso** (nada de lobby, relay ou matchmaking).
+
+## O que muda em relação ao BOTW
+
+1. **Não há mod pronto para portar.** O BOTW portou o SavageWind-Coop (MIT): 277 endereços de 1.9.0 já achados, o
+   construtor do overlay, o protocolo. Para o TOTK não achei nada equivalente de código aberto: o "Tears of the Kingdom
+   Online" (Kirbymimi) é fechado, distribuído pelo Discord dele; há relatos de um co-op do daurosk sobre uma
+   recompilação para PC, sem código encontrado. **Todo endereço do lado do jogo é trabalho nosso**, na 1.4.3.
+2. **Sem RTTI das classes do jogo.** O `main` 1.4.3 (descomprimido em `output/coop-re/main143.bin`, fora do git) tem
+   RTTI só do SDK (`nn::hid::VibrationPlayer`...). Tem ~67 mil strings (`ActorBase`, `ActorInstanceHeap`,
+   `ActorHolder`, nomes de módulos e de jobs, `Chm_*_Multi`...): servem de âncora, mas a maior parte sai de observar o
+   jogo rodando.
+3. **O TOTK roda só no modo nativo.** `hle_override` não age no modo nativo; os ganchos do co-op entram pela tabela
+   `fixes[]` de `runtime/native.c` (uma instrução trocada por um desvio para C, com a palavra original conferida). É o
+   mesmo mecanismo dos 60 fps e da resolução, já testado.
+4. **Formatos novos.** O "Link do outro jogador" do BOTW é um ator novo (Dm_CoopLinkE) gerado no celular a partir dos
+   arquivos do jogador (SARC/AAMP/BYML/RSTB). No TOTK os arquivos são Zstd (com os dicionários `ZsDic`), SARC, BYML v7,
+   RESTBL, parâmetros `.bgyml`, animação ASB e IA AINB: o construtor do overlay teria de ser outro. Antes disso vale
+   procurar um ator do próprio jogo que já seja um Link sem física (de cutscene), como o Dm_PlayerStole2 serviu de base
+   no BOTW.
+5. **Sem jogo de PC para jogar junto.** No BOTW o PC com Savage Wind Co-op servia de segundo aparelho nos testes. Aqui o
+   segundo aparelho é outro celular (POCO + Note 12, pelas filas `POCO-FILA.md` / `MALI-FILA.md`) ou um bot de PC
+   (`tools/coop_bot.c` do BOTW, a adaptar no P3).
+6. **Mais pesado.** O TOTK já está no limite de memória (Tab A9+ morto ao carregar a Ilha do Céu; 4 GB em modo de pouca
+   RAM). Cada Link a mais custa memória de ator e GPU: medir no P3 e limitar por aparelho.
+
+## O que já reaproveitei do BOTW (feito nesta branch)
+
+- **A rede inteira** (`runtime/coop_net.c/.h`, `coop_wire.inc`, `coop_stun.inc`, `coop_xfer.inc`,
+  `coop_voice_wire.inc`, `coop_upnp.h`), de BOTWRecomp `origin/main` 6251c5cf (0.7.0-beta): salas na Wi-Fi, nomes
+  únicos, até 4 jogadores em estrela no host, convites pela internet (STUN, IPv4/IPv6), código de resposta, transferência
+  do mundo do host, validação de todo pacote recebido, SipHash pela senha da sala.
+  Identidade própria do TOTK, para não cruzar com salas do BOTW na mesma rede: magics `TKC?` em vez de `SWC?`, convites
+  `TOTK-...`, porta 47100 (salas) e 47101 (anúncios na LAN), variáveis `TOTK_COOP_*`. Os payloads do BOTW (flechas,
+  Feras Divinas, Stasis...) e o modo PC vieram juntos e ficam parados; os do TOTK entram fase a fase, como no BOTW
+  ("portar a unidade inteira e ligar por partes").
+- **Testes**: `tools/test_coop_wire.c` + `tools/test_coop_net_units.c` (ASan/UBSan, no WSL):
+  `wsl -d Ubuntu-26.04 -e bash -lc 'sh /mnt/d/Projetos/Jogos/Android/TOTKRecompAndroid/.claude/worktrees/coop/tools/test_coop_net_units.sh'`
+  → 2415 verificações, 0 falhas; o convite sai como `TOTK-AEBAG-...`.
+- **App**: `setMulticastLock` / `setWifiLock` na activity (ouvir anúncios de sala; Wi-Fi sem economia de energia
+  durante a sala), permissão `CHANGE_WIFI_MULTICAST_STATE`, `plat_multicast_lock` / `plat_wifi_lock` em
+  `runtime/platform/android.c`.
+- **Gancho por quadro**: `rt_coop_frame` (`runtime/coop.c`) chamado de `fix_step_ratio` (0x70002daa54, o passo do
+  controlador de quadros) na thread principal do jogo. Liga a rede pelas variáveis de ambiente, manda um estado vazio e,
+  com `LARECOMP_COOP_PROBE=1`, registra uma vez por segundo quadros/s, thread e jogadores ouvidos. **Não rodou no
+  celular ainda**: a primeira coisa a confirmar é que o gancho roda uma vez por quadro (≈30/s) e sempre na mesma thread.
+
+Ainda não trazidos (por fase abaixo): `coop_session.c` / `coop_save.c` (o formato de save do TOTK é outro),
+`ui/coop_menu.mm` + `ui/coop_draw.mm` (menu Multiplayer, nomes sobre as cabeças, setas no mapa), `tools/coop_bot.c`,
+i18n.
+
+## Plano por fases (TOTK)
+
+| Fase | O quê | Dias | Teste |
+|---|---|---|---|
+| **P0** (em curso) | Gancho por quadro (feito, falta confirmar no celular). Achar na 1.4.3: o ator do jogador, posição e direção, a área atual (superfície / céu / Profundezas / santuário), a chamada que cria um ator por nome e a que o remove. Teste: um ator existente criado ao lado do Link e movido todo quadro. | 4–6 | Um celular. Iniciar, carregar, teleporte, reiniciar sem travar. |
+| **P1** | Rede no jogo: estado de cada um 20×/s, boneco substituto (ator existente) onde o outro está. Menu Multiplayer (ImGui do BOTW), salas na LAN, convite, nomes. Parar de enviar em segundo plano. | 3–4 | POCO + Note 12 na mesma Wi-Fi, depois hotspot. Banda e latência. |
+| **P2** | O Link do outro de verdade: ator de cutscene do jogo ou overlay gerado no celular (Zstd/SARC/BYML/RESTBL); animação pelo estado ASB; roupa, arma, escudo, arco, planador. | 10–15 | Andar, correr, planar, escalar, nadar, golpes, arco. Memória antes/depois. |
+| **P3** | 3–4 jogadores, bot de PC (`coop_bot`), limite de Links desenhados por aparelho. | 3–4 | 2 celulares + bots. |
+| **P4** | Hora e clima do host; inimigos (dono = o mais perto, dano por totais que só crescem, como no BOTW); ganchos nativos para a IA congelada dos inimigos copiados. | 8–12 | Um acampamento de Bokoblins a dois. |
+| **P5** | Mundo: baús, flags (GameData por hash), santuários, torres, Raízes de Luz nas Profundezas, portas, interruptores, história. Mundo do host + junção de saves (formato do TOTK). | 8–12 + 10–15 | Dois santuários juntos; save do host certo, o normal intacto. |
+| **P6** | O que é só do TOTK: Ultrahand / Fusão / dispositivos Zonai (objetos montados), Recordar, Ascensão, veículos. | aberto | — |
+
+Primeiro marco que vale (P0–P3): **~20–29 dias úteis**. Resultado: 2–4 celulares vendo o Link do outro animado, cada
+um no próprio mundo.
+
+## Como achar os endereços do P0
+
+- **Eden no PC com o stub de GDB herdado do yuzu** (conferir se o Eden ainda o tem; é o mesmo TOTK 1.4.3 que já uso
+  para os quadros de referência): watchpoint na posição do Link → a função que a escreve → o ator do jogador e o
+  `PlayerInfo`-equivalente. É o caminho mais rápido; o celular confirma depois.
+- **Cadeia da câmera já conhecida** (`runtime/hle/motion.c`: o nó da câmera do jogador,
+  `ExecutePlayerCameraPreUpdate` 0x8749b0): o alvo da câmera aponta para o jogador.
+- **Strings como âncora**: `ActorBase`, `ActorInstanceHeap`, `ActorHolder`, nomes de jobs; as funções que as usam e quem
+  as chama.
+- **Busca na memória** no celular: a posição salva no save de teste (seeds `seed-slot01-1102` etc.) contra floats na
+  heap, com `LARECOMP_COOP_PROBE`.
+- Achados vão para o cabeçalho de `runtime/coop.c` como no BOTW (endereço canônico 0x70..., o que é, como chamar), com a
+  primeira palavra conferida antes de usar, para um build diferente parar o co-op e não o jogo.
+
+## Riscos
+
+Os mesmos do BOTW (confiança total dentro da sala, manutenção de protocolo, exposição legal: só LAN/hotspot e convite,
+nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
+- engenharia reversa do zero: cada fase depende de achar endereços, e só o jogo rodando mostra o offset errado;
+- memória e GPU do TOTK já no limite;
+- dois aparelhos de teste compartilhados (filas do POCO e do Note 12).
+
+## Fontes
+
+- [Tears of the Kingdom Online is here with unofficial multiplayer co-op](https://www.generationamiga.com/2026/08/19/tears-of-the-kingdom-online-is-here-with-unofficial-multiplayer-co-op/)
+- [Mod traz co-op para Zelda: Tears of the Kingdom](https://criticalhits.com.br/games/mod-traz-co-op-para-zelda-tears-of-the-kingdom/)
+- [Zelda Tears of the Kingdom zu zweit? (PC Games)](https://www.pcgames.de/The-Legend-of-Zelda-Tears-of-the-Kingdom-Spiel-67721/News/Online-Mod-1551662/)
