@@ -28,7 +28,8 @@ void vk_device_fault_report(void);
 #ifdef __ANDROID__
 void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools / system) into volk
 const char *vk_driver_rejected(void);  // (the chosen driver package the system's stood in for; "" none)
-void vk_wait_ready(void);    // device.c: until the device exists (the window's thread makes it)
+bool vk_driver_custom(void);           // (the user's driver, not the system's, is in use)
+void vk_wait_ready(void);   // device.c: until the device exists (the window's thread makes it)
 void vk_vamm_before_map(uint64_t addr, uint64_t size);
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 void vk_vamm_reset(void);

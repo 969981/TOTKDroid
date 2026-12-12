@@ -33,6 +33,8 @@ typedef struct {
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
+    bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
+                         // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
