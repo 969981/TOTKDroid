@@ -2314,10 +2314,14 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+// (the times the app went to the background: ui/perf_overlay.mm starts its 1% low over after one - even with
+// LARECOMP_BG_PAUSE=0, which keeps nvn_background from stopping the game)
+static _Atomic unsigned g_background_count;
+unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
     extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back meanwhile)
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true), vk_gpu_turbo_background(true);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), vk_gpu_turbo_background(true);
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false), vk_gpu_turbo_background(false);
     return true;
 }

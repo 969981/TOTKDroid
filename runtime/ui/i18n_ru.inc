@@ -101,6 +101,8 @@
  "Память"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "Память игры (и её график) и свободная память телефона."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "Частота самого медленного 1% кадров игры за последние 10 с: падает при рывках, которые скрывает ровное среднее. Показывает -- до 100 кадров; начинается заново после меню, фона или перезапуска."},
 {"A file in the chosen folder couldn't be read. Copy the whole game folder again and try again.",
  "Не удалось прочитать файл в выбранной папке. Скопируйте всю папку игры заново и попробуйте снова."},
 {"These files can't be read where they are. Choose Copy them, or a folder on the phone's storage.",

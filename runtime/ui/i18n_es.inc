@@ -89,6 +89,8 @@
  "Memoria"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "La memoria del juego (y su gráfica) y la memoria libre del teléfono."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "La tasa de fotogramas del 1 % más lento de los fotogramas del juego en los últimos 10 s: baja con los tirones que una media estable oculta. Muestra -- hasta 100 fotogramas; empieza de nuevo tras el menú, el segundo plano o un reinicio."},
 {"A file in the chosen folder couldn't be read. Copy the whole game folder again and try again.",
  "No se pudo leer un archivo de la carpeta elegida. Copia de nuevo la carpeta completa del juego e inténtalo otra vez."},
 {"These files can't be read where they are. Choose Copy them, or a folder on the phone's storage.",

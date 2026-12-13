@@ -101,6 +101,8 @@
  "메모리"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "게임 메모리(와 그래프)와 휴대폰의 여유 메모리."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "최근 10초 동안 게임에서 가장 느린 1% 프레임의 속도. 안정된 평균에 가려지는 끊김에서 떨어집니다. 100프레임까지는 --를 표시하며, 메뉴, 백그라운드, 재시작 후에는 다시 시작합니다."},
 {"A file in the chosen folder couldn't be read. Copy the whole game folder again and try again.",
  "선택한 폴더의 파일 하나를 읽지 못했습니다. 게임 폴더 전체를 다시 복사한 뒤 다시 시도하세요."},
 {"These files can't be read where they are. Choose Copy them, or a folder on the phone's storage.",
