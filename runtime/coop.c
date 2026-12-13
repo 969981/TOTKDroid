@@ -66,6 +66,237 @@ static void net_start_once(void) {
         LOG("[coop] network not started: %s\n", coop_net_error());
 }
 
+// ---- P0 search (dev only): where the game keeps Link's position.
+// LARECOMP_COOP_SCAN=<x>,<y>,<z>[,<tolerance>] (the save's PlayerStatus.SavePos: Link stands there after a load):
+// every 10 s from frame 600 the guest's writable memory is searched for that point, as three floats in a row (a
+// vector) and as a matrix's translation column (floats 16 bytes apart: sead::Matrix34f, translation at +0x0c/+0x1c/
+// +0x2c). The first search with more than LARECOMP_COOP_SCAN_MIN hits (default 50: the world, not the title's save
+// data) keeps them as candidates; every later one rereads the candidates and logs those that moved (Link walked), with
+// their region and the 8-byte words around them (a vtable at an object's start shows as main+offset). On the game
+// thread, so no region goes away under the search.
+typedef struct { uint64_t a; float v[3]; uint8_t kind, told; } ScanCand;
+static void scan_read(const ScanCand *k, float out[3]) {
+    const float *f = (const float *)(uintptr_t)k->a;
+    out[0] = f[0], out[1] = k->kind == 1 ? f[1] : f[4], out[2] = k->kind == 1 ? f[2] : f[8];
+}
+static void scan_words(uint64_t a, uint64_t lo, uint64_t hi) {
+    uint64_t from = (a & ~7ull) >= lo + 0x80 ? (a & ~7ull) - 0x80 : lo;
+    char line[900];
+    int n = 0;
+    for (uint64_t p = from; p < (a & ~7ull) + 0x10 && p + 8 <= hi && n < (int)sizeof line - 40; p += 8) {
+        uint64_t w = *(const uint64_t *)(uintptr_t)p;
+        if (w >= MAIN_BASE && w < MAIN_BASE + 0x4000000ull)
+            n += snprintf(line + n, sizeof line - n, " [%+d]main+%llx", (int)(p - a), (unsigned long long)(w - MAIN_BASE));
+        else if (w)
+            n += snprintf(line + n, sizeof line - n, " [%+d]%llx", (int)(p - a), (unsigned long long)w);
+    }
+    LOG("[coop-scan]   words:%s\n", line);
+}
+// The pointer chains from main's static data (data + bss, 1.4.3: main+0x3569000 .. main+0x3adf000) to the moved points:
+// main+S -> object (the point at +off, off < 0x1000), or main+S -> Q, [Q + k] -> object (k < 0x400). Q must be inside a
+// writable region (regions sorted by address).
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static int region_of(const uint64_t *ra, const uint64_t *rs, int nr, uint64_t a) {
+    int lo = 0, hi = nr - 1;
+    while (lo <= hi) {
+        int m = (lo + hi) / 2;
+        if (a < ra[m]) hi = m - 1;
+        else if (a >= ra[m] + rs[m]) lo = m + 1;
+        else return m;
+    }
+    return -1;
+}
+// the first point at or after v (sorted pts): v points into its object when that point is less than 0x1000 after v
+static int64_t point_after(const uint64_t *pts, int np, uint64_t v) {
+    int lo = 0, hi = np;
+    while (lo < hi) {
+        int m = (lo + hi) / 2;
+        if (pts[m] < v) lo = m + 1;
+        else hi = m;
+    }
+    return lo < np && pts[lo] - v < 0x1000 ? (int64_t)(pts[lo] - v) : -1;
+}
+static void scan_chains(uint64_t *pts, int np, const uint64_t *ra, const uint64_t *rs, int nr) {
+    qsort(pts, np, sizeof *pts, cmp_u64);
+    uint64_t lo = MAIN_BASE + 0x3569000ull, hi = MAIN_BASE + 0x3adf000ull, t0 = plat_now_ns();
+    int n1 = 0, n2 = 0;
+    for (uint64_t s = lo; s < hi; s += 8) {
+        uint64_t q = *(const uint64_t *)(uintptr_t)s;
+        if (q < GUEST_LO || q >= GUEST_HI) continue;
+        int64_t off = point_after(pts, np, q);
+        if (off >= 0 && n1 < 200) {
+            n1++;
+            LOG("[coop-chain] main+%llx -> %llx, point at +%llx\n", (unsigned long long)(s - MAIN_BASE), (unsigned long long)q,
+                (unsigned long long)off);
+        }
+        int r = region_of(ra, rs, nr, q);
+        if (r < 0) continue;
+        uint64_t end = ra[r] + rs[r];
+        for (uint64_t k = 0; k < 0x400 && q + k + 8 <= end; k += 8) {
+            uint64_t v = *(const uint64_t *)(uintptr_t)(q + k);
+            if (v < GUEST_LO || v >= GUEST_HI) continue;
+            int64_t o2 = point_after(pts, np, v);
+            if (o2 >= 0 && n2 < 300) {
+                n2++;
+                LOG("[coop-chain] main+%llx -> %llx [+%llx] -> %llx, point at +%llx\n", (unsigned long long)(s - MAIN_BASE),
+                    (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o2);
+            }
+        }
+    }
+    LOG("[coop-chain] %d one-step and %d two-step chains to %d points, %.0f ms\n", n1, n2, np, (plat_now_ns() - t0) / 1e6);
+}
+static void scan_point(uint64_t frame) {
+    static int on = -1, scans, min_hits = 50;
+    static float want[3], tol = 0.5f;
+    static ScanCand cand[8192];
+    static int ncand = -1;
+    static uint64_t ra[16384], rs[16384];
+    static int nr;
+    if (on < 0) {
+        const char *v = getenv("LARECOMP_COOP_SCAN");
+        on = v && sscanf(v, "%f,%f,%f,%f", &want[0], &want[1], &want[2], &tol) >= 3;
+        if (getenv("LARECOMP_COOP_SCAN_MIN")) min_hits = atoi(getenv("LARECOMP_COOP_SCAN_MIN"));
+    }
+    if (!on || frame < 600 || frame % 300 || scans >= 60) return;
+    scans++;
+    uint64_t t0 = plat_now_ns();
+    if (ncand < 0) {
+        extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+        nr = kernel_data_regions(ra, rs, 16384);
+        int hits = 0;
+        for (int r = 0; r < nr; r++) {
+            const uint8_t *lo = (const uint8_t *)(uintptr_t)ra[r];
+            for (uint64_t o = 0; o + 48 <= rs[r]; o += 4) {
+                const float *f = (const float *)(lo + o);
+                if (!(fabsf(f[0] - want[0]) < tol)) continue;
+                int kind = 0;
+                if (fabsf(f[1] - want[1]) < tol && fabsf(f[2] - want[2]) < tol) kind = 1;
+                else if (fabsf(f[4] - want[1]) < tol && fabsf(f[8] - want[2]) < tol) kind = 2;
+                if (!kind) continue;
+                if (hits < 8192) {
+                    ScanCand *k = &cand[hits];
+                    k->a = ra[r] + o, k->kind = (uint8_t)kind, k->told = 0;
+                    scan_read(k, k->v);
+                }
+                hits++;
+            }
+        }
+        LOG("[coop-scan] #%d: %d hits for %.2f %.2f %.2f +-%.2f, %.0f ms%s\n", scans, hits, want[0], want[1], want[2], tol,
+            (plat_now_ns() - t0) / 1e6, hits > min_hits ? ": kept as candidates" : "");
+        if (hits > min_hits) ncand = hits < 8192 ? hits : 8192;
+        return;
+    }
+    int moved = 0, logged = 0;
+    for (int i = 0; i < ncand; i++) {
+        ScanCand *k = &cand[i];
+        int r = 0;
+        while (r < nr && !(k->a >= ra[r] && k->a < ra[r] + rs[r])) r++;
+        if (r == nr) continue;
+        float v[3];
+        scan_read(k, v);
+        float dx = v[0] - k->v[0], dy = v[1] - k->v[1], dz = v[2] - k->v[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (!(d > 0.3f && d < 200.0f)) continue;
+        moved++;
+        if (logged >= 48) continue;
+        logged++;
+        LOG("[coop-scan] #%d moved %s %llx (region %llx +%llx): %.3f %.3f %.3f (%.2f m)\n", scans, k->kind == 1 ? "vec" : "mtx",
+            (unsigned long long)k->a, (unsigned long long)ra[r], (unsigned long long)rs[r], v[0], v[1], v[2], d);
+        if (!k->told) k->told = 1, scan_words(k->a, ra[r], ra[r] + rs[r]);
+    }
+    LOG("[coop-scan] #%d: %d of %d candidates moved, %.0f ms\n", scans, moved, ncand, (plat_now_ns() - t0) / 1e6);
+    static bool chained;
+    if (!chained && moved >= 20) {
+        chained = true;
+        static uint64_t pts[8192];
+        int np = 0;
+        for (int i = 0; i < ncand; i++) {
+            float v[3];
+            scan_read(&cand[i], v);
+            float dx = v[0] - cand[i].v[0], dz = v[2] - cand[i].v[2];
+            if (dx * dx + dz * dz > 0.09f) pts[np++] = cand[i].a;
+        }
+        scan_chains(pts, np, ra, rs, nr);
+    }
+}
+
+// ---- P0 inspector (dev only): LARECOMP_COOP_PEEK=<file> (the app's own files/, written with adb run-as): read about
+// once a second; when it changes, each line runs and the file's commands are logged once:
+//   d <addr> <len>        the 8-byte words there: hex, as two floats, main+offset for a pointer into main, the text a
+//                         pointer leads to (4+ printable bytes)
+//   p <addr> <off>...     follow pointers: [[addr]+off1]+off2..., then dump 0x100 bytes there
+// <addr> is hex, or main+<hex>. Only readable memory (main's image or a writable region) is read.
+static bool peek_readable(uint64_t a, uint64_t n) {
+    static uint64_t ra[16384], rs[16384];
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    if (a >= MAIN_BASE && a + n <= MAIN_BASE + 0x3adf000ull) return true;
+    int nr = kernel_data_regions(ra, rs, 16384);
+    int r = region_of(ra, rs, nr, a);
+    return r >= 0 && a + n <= ra[r] + rs[r];
+}
+static uint64_t peek_addr(const char *t) {
+    if (!strncmp(t, "main+", 5)) return MAIN_BASE + strtoull(t + 5, NULL, 16);
+    return strtoull(t, NULL, 16);
+}
+static void peek_text(uint64_t v, char *out, size_t cap) {
+    out[0] = 0;
+    if (v < GUEST_LO || v >= GUEST_HI || !peek_readable(v, 48)) return;
+    const char *c = (const char *)(uintptr_t)v;
+    size_t n = 0;
+    while (n < 40 && c[n] >= 0x20 && c[n] < 0x7f) n++;
+    if (n >= 4) snprintf(out, cap, " \"%.*s\"", (int)n, c);
+}
+static void peek_dump(uint64_t a, uint64_t len) {
+    if (len > 0x800) len = 0x800;
+    if (!peek_readable(a, len)) { LOG("[coop-peek] %llx +%llx: not readable\n", (unsigned long long)a, (unsigned long long)len); return; }
+    for (uint64_t o = 0; o < len; o += 8) {
+        uint64_t w = *(const uint64_t *)(uintptr_t)(a + o);
+        float f[2];
+        memcpy(f, &w, 8);
+        char extra[96] = "";
+        if (w >= MAIN_BASE && w < MAIN_BASE + 0x3adf000ull) snprintf(extra, sizeof extra, " main+%llx", (unsigned long long)(w - MAIN_BASE));
+        else peek_text(w, extra, sizeof extra);
+        LOG("[coop-peek] %llx +%03llx: %016llx  %g %g%s\n", (unsigned long long)a, (unsigned long long)o, (unsigned long long)w,
+            f[0], f[1], extra);
+    }
+}
+static void peek_poll(uint64_t frame) {
+    static const char *path;
+    static int on = -1;
+    static char last[4096];
+    if (on < 0) on = (path = getenv("LARECOMP_COOP_PEEK")) != NULL;
+    if (!on || frame % 30) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (!strcmp(buf, last)) return;
+    memcpy(last, buf, n + 1);
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+        char *tok[16];
+        int nt = 0;
+        for (char *save = NULL, *t = strtok_r(line, " \t\r", &save); t && nt < 16; t = strtok_r(NULL, " \t\r", &save)) tok[nt++] = t;
+        if (nt >= 3 && !strcmp(tok[0], "d")) {
+            LOG("[coop-peek] > d %s %s\n", tok[1], tok[2]);
+            peek_dump(peek_addr(tok[1]), strtoull(tok[2], NULL, 16));
+        } else if (nt >= 2 && !strcmp(tok[0], "p")) {
+            uint64_t a = peek_addr(tok[1]);
+            bool ok = true;
+            for (int i = 2; i <= nt && ok; i++) {
+                if (!peek_readable(a, 8)) { ok = false; break; }
+                a = *(const uint64_t *)(uintptr_t)a;
+                if (i < nt) a += strtoull(tok[i], NULL, 16);
+            }
+            LOG("[coop-peek] > p %s ... -> %llx%s\n", tok[1], (unsigned long long)a, ok ? "" : " (stopped: not readable)");
+            if (ok) peek_dump(a, 0x100);
+        }
+    }
+}
+
 // Once per game frame, on the game's main thread (native.c).
 void rt_coop_frame(Cpu *c) {
     (void)c;
@@ -77,6 +308,8 @@ void rt_coop_frame(Cpu *c) {
     frames++;
     if (frames == 1) LOG("[coop] first game frame on thread %ld (TOTK 1.4.3, P0)\n", thread_id());
     net_start_once();
+    scan_point(frames);
+    peek_poll(frames);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).

@@ -106,3 +106,11 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - [Tears of the Kingdom Online is here with unofficial multiplayer co-op](https://www.generationamiga.com/2026/08/19/tears-of-the-kingdom-online-is-here-with-unofficial-multiplayer-co-op/)
 - [Mod traz co-op para Zelda: Tears of the Kingdom](https://criticalhits.com.br/games/mod-traz-co-op-para-zelda-tears-of-the-kingdom/)
 - [Zelda Tears of the Kingdom zu zweit? (PC Games)](https://www.pcgames.de/The-Legend-of-Zelda-Tears-of-the-Kingdom-Spiel-67721/News/Online-Mod-1551662/)
+
+## P0: posição do Link (12/12, 20:46-21:00, POCO, cópia do save seed-slot01-1102)
+
+- Busca (LARECOMP_COOP_SCAN, runtime/coop.c): com o Link parado no ponto do save (448.38, 1640.73, 1313.06), ~550 cópias do ponto (tolerância 0,5); andando, ~300 acompanham o Link. Os endereços do heap se repetem entre execuções da mesma cópia (por ex. 0x34492fcc0 nas três).
+- Caminho estático de leitura que segue o Link: `[main+0x3a4e6e0]` (bss) → objeto do sistema "ケミカル" (química; vtable main+0x362a7e0, nome em main+0x2cc0af7) → Vec3 em +0x50. Confirmado andando e caindo da ilha (Y 1640 → 1522).
+  - É a cópia da posição que esse sistema guarda, não o ator: serve para ler (P1: mandar a posição do host), não para mover o Link.
+  - Outras cópias estão em sistemas com nome em japonês: ゲームエフェクト (efeitos), GameUI, Rumble.
+- Ainda falta: o ator do jogador (para escrever posição e para o fantoche), a área atual e a criação/remoção de atores. Próximo passo: o inspetor (LARECOMP_COOP_PEEK=<arquivo>, comandos `d`/`p`) nos objetos 0x344923a00 (vtable main+0x362ee78) e nas cópias de região 0x3596xxxxx/0x3668fxxxx, e um teste de escrita para ver qual cópia move o Link.
