@@ -148,17 +148,19 @@ static void scan_chains(uint64_t *pts, int np, const uint64_t *ra, const uint64_
     }
     LOG("[coop-chain] %d one-step and %d two-step chains to %d points, %.0f ms\n", n1, n2, np, (plat_now_ns() - t0) / 1e6);
 }
+static ScanCand cand[8192];
+static int ncand = -1;
+static uint64_t ra[16384], rs[16384];
+static int nr;
 static void scan_point(uint64_t frame) {
     static int on = -1, scans, min_hits = 50;
-    static float want[3], tol = 0.5f;
-    static ScanCand cand[8192];
-    static int ncand = -1;
-    static uint64_t ra[16384], rs[16384];
-    static int nr;
+    static float want[3], tol = 0.5f, up;
     if (on < 0) {
         const char *v = getenv("LARECOMP_COOP_SCAN");
         on = v && sscanf(v, "%f,%f,%f,%f", &want[0], &want[1], &want[2], &tol) >= 3;
         if (getenv("LARECOMP_COOP_SCAN_MIN")) min_hits = atoi(getenv("LARECOMP_COOP_SCAN_MIN"));
+        // LARECOMP_COOP_SCAN_UP=<m>: y only from tolerance to <m> above the point (a body's centre of mass, not its feet)
+        if (getenv("LARECOMP_COOP_SCAN_UP")) up = strtof(getenv("LARECOMP_COOP_SCAN_UP"), NULL);
     }
     if (!on || frame < 600 || frame % 300 || scans >= 60) return;
     scans++;
@@ -173,8 +175,10 @@ static void scan_point(uint64_t frame) {
                 const float *f = (const float *)(lo + o);
                 if (!(fabsf(f[0] - want[0]) < tol)) continue;
                 int kind = 0;
-                if (fabsf(f[1] - want[1]) < tol && fabsf(f[2] - want[2]) < tol) kind = 1;
-                else if (fabsf(f[4] - want[1]) < tol && fabsf(f[8] - want[2]) < tol) kind = 2;
+                float y1 = f[1] - want[1], y4 = f[4] - want[1];
+                bool ok1 = up > 0 ? y1 >= tol && y1 <= up : fabsf(y1) < tol, ok4 = up > 0 ? y4 >= tol && y4 <= up : fabsf(y4) < tol;
+                if (ok1 && fabsf(f[2] - want[2]) < tol) kind = 1;
+                else if (ok4 && fabsf(f[8] - want[2]) < tol) kind = 2;
                 if (!kind) continue;
                 if (hits < 8192) {
                     ScanCand *k = &cand[hits];
@@ -222,6 +226,75 @@ static void scan_point(uint64_t frame) {
     }
 }
 
+
+// ---- P0 nudge (dev only): LARECOMP_COOP_NUDGE=1, after the search kept its candidates and with Link standing still:
+// one candidate at a time, x += 2 m once, then 6 frames later Link's position is read through the chemistry system's
+// copy ([main+0x3a4e6e0] + 0x50). A copy the game derives from Link is rewritten and changes nothing; the copy the game
+// takes Link's position from moves him 2 m. Every candidate that moved Link more than 0.3 m is logged with its words.
+static bool link_pos(float out[3]) {
+    uint64_t o = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x3a4e6e0ull);
+    if (o < GUEST_LO || o >= GUEST_HI || region_of(ra, rs, nr, o) < 0) return false;
+    memcpy(out, (const void *)(uintptr_t)(o + 0x50), 12);
+    return true;
+}
+// ---- P0 watch (dev only): LARECOMP_COOP_WATCH=1 (with LARECOMP_WATCH_READ_DELAY=1): from frame 2400, the 12 bytes of
+// Link's position in the chemistry system ([main+0x3a4e6e0] + 0x50) go under the runtime's range watch (dispatch.c):
+// every function that reads or writes them is logged once, with main+offset and its registers.
+static void watch_step(uint64_t frame) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_COOP_WATCH") != NULL;
+    if (on != 1 || frame < 2400) return;
+    uint64_t o = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x3a4e6e0ull);
+    if (o < GUEST_LO || o >= GUEST_HI) return;
+    extern void rt_range_watch(uint64_t lo, uint64_t hi);
+    LOG("[coop-watch] watching %llx (Link's position in the chemistry system)\n", (unsigned long long)(o + 0x50));
+    rt_range_watch(o + 0x50, o + 0x5c);
+    on = 2;
+}
+static void nudge_step(uint64_t frame) {
+    static int on = -1, i, wait, hits;
+    static uint64_t start;
+    static float p0[3];
+    if (on < 0) on = getenv("LARECOMP_COOP_NUDGE") != NULL;
+    if (!on || ncand <= 0 || i >= ncand) return;
+    if (!start) { start = frame + 450; LOG("[coop-nudge] %d candidates, starting at frame %llu\n", ncand, (unsigned long long)start); }
+    if (frame < start) return;
+    if (wait) {
+        if (--wait) return;
+        float p1[3];
+        if (link_pos(p1)) {
+            float dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+            if (fabsf(dx) > 0.3f || fabsf(dz) > 0.3f) {
+                ScanCand *k = &cand[i];
+                int r = region_of(ra, rs, nr, k->a);
+                hits++;
+                LOG("[coop-nudge] HIT #%d %s %llx (region %llx): Link moved %.2f %.2f %.2f\n", i, k->kind == 1 ? "vec" : "mtx",
+                    (unsigned long long)k->a, r >= 0 ? (unsigned long long)ra[r] : 0ull, dx, dy, dz);
+                if (r >= 0) scan_words(k->a, ra[r], ra[r] + rs[r]);
+            }
+        }
+        if (++i == ncand) LOG("[coop-nudge] done: %d of %d candidates moved Link\n", hits, ncand);
+        return;
+    }
+    // next candidate still near Link (both readable; the regions are read again, a candidate's region may be gone)
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    nr = kernel_data_regions(ra, rs, 16384);
+    for (; i < ncand; i++) {
+        ScanCand *k = &cand[i];
+        if (region_of(ra, rs, nr, k->a) < 0 || !link_pos(p0)) continue;
+        uint64_t chem = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x3a4e6e0ull) + 0x50;
+        if (k->a == chem) continue;
+        float v[3];
+        scan_read(k, v);
+        float dx = v[0] - p0[0], dy = v[1] - p0[1], dz = v[2] - p0[2];
+        if (dx * dx + dy * dy + dz * dz > 9.0f) continue;
+        *(float *)(uintptr_t)k->a += 2.0f;
+        wait = 6;
+        if (i % 50 == 0) LOG("[coop-nudge] at %d of %d\n", i, ncand);
+        return;
+    }
+    LOG("[coop-nudge] done: %d of %d candidates moved Link\n", hits, ncand);
+}
 // ---- P0 inspector (dev only): LARECOMP_COOP_PEEK=<file> (the app's own files/, written with adb run-as): read about
 // once a second; when it changes, each line runs and the file's commands are logged once:
 //   d <addr> <len>        the 8-byte words there: hex, as two floats, main+offset for a pointer into main, the text a
@@ -310,6 +383,8 @@ void rt_coop_frame(Cpu *c) {
     net_start_once();
     scan_point(frames);
     peek_poll(frames);
+    nudge_step(frames);
+    watch_step(frames);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).

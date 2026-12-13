@@ -447,6 +447,8 @@ void rt_range_watch(uint64_t lo, uint64_t hi) {
     }
 }
 int g_fault_wnr = -1;  // (set by the platform's handler when it knows: 1 a write, 0 a read)
+uint64_t g_fault_regs[32];  // (x0-x30 and sp at the fault, when g_fault_regs_ok: set by the platform's handler)
+int g_fault_regs_ok;
 static bool range_watch_fault(uint64_t fa, uint64_t pc) {
     int r = -1;
     for (int i = 0; i < rw_n; i++)
@@ -459,6 +461,8 @@ static bool range_watch_fault(uint64_t fa, uint64_t pc) {
     static char seen[128][48];
     static int nseen, nhits;
     const char *nm = host_sym(pc, NULL);
+    char gname[24];
+    if (pc >= GUEST_LO && pc < GUEST_HI) snprintf(gname, sizeof gname, "main+%llx", (unsigned long long)(pc - MAIN_BASE)), nm = gname;
     if (!nm) nm = "?";
     nhits++;
     bool found = false;
@@ -475,7 +479,14 @@ static bool range_watch_fault(uint64_t fa, uint64_t pc) {
 #endif
         LOG("[rwatch] range %d +%#llx %s by %s (host pc %llx, library +%llx) thread t%llu hit %d\n", r, (unsigned long long)(fa - rw_exact_lo[r]),
             g_fault_wnr == 1 ? "write" : g_fault_wnr == 0 ? "read" : "access", nm, (unsigned long long)pc, (unsigned long long)lib, (unsigned long long)(kt ? kt->id : 0), nhits);
-        if (getenv("LARECOMP_WATCH_REGS")) {  // (the guest registers at that access: x0-x30)
+        if (pc >= GUEST_LO && pc < GUEST_HI) {  // (native game code: its place in main and the signal's registers)
+            LOG("[rwatch]   guest pc main+%llx, lr main+%llx\n", (unsigned long long)(pc - MAIN_BASE),
+                (unsigned long long)(g_fault_regs[30] - MAIN_BASE));
+            for (int i = 0; g_fault_regs_ok && i < 32; i += 4)
+                LOG("[rwatch]   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i, (unsigned long long)g_fault_regs[i],
+                    i + 1, (unsigned long long)g_fault_regs[i + 1], i + 2, (unsigned long long)g_fault_regs[i + 2], i + 3,
+                    (unsigned long long)g_fault_regs[i + 3]);
+        } else if (getenv("LARECOMP_WATCH_REGS")) {  // (the guest registers at that access: x0-x30)
             Cpu *gc = kernel_current_cpu();
             for (int i = 0; gc && i < 31; i += 4)
                 LOG("[rwatch]   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i, (unsigned long long)gc->x[i], i + 1,

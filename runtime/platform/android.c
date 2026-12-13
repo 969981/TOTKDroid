@@ -726,6 +726,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         for (int i = 0; i < 64 && h->magic && h->size; i++, h = (struct _aarch64_ctx *)((char *)h + h->size))
             if (h->magic == ESR_MAGIC) { g_fault_wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
     }
+    {  // (the registers at the fault, for the watches: native game code runs on the CPU, not in a Cpu)
+        extern uint64_t g_fault_regs[32];
+        extern int g_fault_regs_ok;
+        memcpy(g_fault_regs, uc->uc_mcontext.regs, 31 * sizeof g_fault_regs[0]);
+        g_fault_regs[31] = uc->uc_mcontext.sp;
+        g_fault_regs_ok = 1;
+    }
     if (rt_fault_watch(fa, pc)) return;  // (debugging watches first: a watched page may be write-tracked too)
     {   // (the null page read: zero, above)
         extern int g_fault_wnr;

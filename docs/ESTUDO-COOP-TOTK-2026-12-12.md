@@ -114,3 +114,12 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
   - É a cópia da posição que esse sistema guarda, não o ator: serve para ler (P1: mandar a posição do host), não para mover o Link.
   - Outras cópias estão em sistemas com nome em japonês: ゲームエフェクト (efeitos), GameUI, Rumble.
 - Ainda falta: o ator do jogador (para escrever posição e para o fantoche), a área atual e a criação/remoção de atores. Próximo passo: o inspetor (LARECOMP_COOP_PEEK=<arquivo>, comandos `d`/`p`) nos objetos 0x344923a00 (vtable main+0x362ee78) e nas cópias de região 0x3596xxxxx/0x3668fxxxx, e um teste de escrita para ver qual cópia move o Link.
+
+## P0: atrás do ator do Link (12-13/12)
+
+- Empurrões (LARECOMP_COOP_NUDGE): somar 2 m no x de cada cópia, uma por vez, não moveu o Link. Foram 569 cópias exatas e depois 675 de 0,3 a 3 m acima dos pés (o centro de massa). Nenhuma cópia em coordenadas de mundo é a fonte; cerca de 150 são retratos que ninguém reescreve.
+- Vigia (LARECOMP_COOP_WATCH, usando a vigia de faixa do runtime, agora com os registradores do código nativo): a escrita em [main+0x3a4e6e0]+0x50 vem de main+0x7224b8. Essa função (início em main+0x7216f0) passa a posição do jogador a vários sistemas a partir de sp+0x58, que ela copia de [x19+0x2b4] (x, y) e [x19+0x2bc] (z).
+- O caminho até x19: this → [+0x10] → [+0x58] (lista de sistemas) → entrada 13 (+0x68) → cast virtual. A entrada 13 é o sistema de câmera ("PlayerCamera", "EventCamera"; vtable main+0x36d8598). Então a posição vem do alvo da câmera do jogador. É mais uma cópia, ainda não o ator.
+- A vigia derrubou o jogo duas vezes logo depois de registrar a escrita (SIGSEGV lendo 0x43daebe0818c7 em main+0x1337f8). Antes de usá-la de novo é preciso achar a causa.
+- Próximo passo: achar quem grava o alvo da câmera (+0x2b4 no objeto da câmera); o ator do jogador deve estar um passo antes.
+- Ferramentas no PC: tools/coop_re_xref.py (quem forma um endereço de main), tools/coop_re_vt.py (funções de uma vtable), tools/coop_re_near.py (acessos perto das referências).
