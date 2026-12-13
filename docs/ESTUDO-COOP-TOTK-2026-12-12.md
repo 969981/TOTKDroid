@@ -123,3 +123,12 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - A vigia derrubou o jogo duas vezes logo depois de registrar a escrita (SIGSEGV lendo 0x43daebe0818c7 em main+0x1337f8). Antes de usá-la de novo é preciso achar a causa.
 - Próximo passo: achar quem grava o alvo da câmera (+0x2b4 no objeto da câmera); o ator do jogador deve estar um passo antes.
 - Ferramentas no PC: tools/coop_re_xref.py (quem forma um endereço de main), tools/coop_re_vt.py (funções de uma vtable), tools/coop_re_near.py (acessos perto das referências).
+
+## P0: o alvo da câmera é um ator (13/12, no PC)
+
+- Em main+0x7216f0, o x19 das leituras em +0x2b4 não é o sistema de câmera: é o que main+0x2804d0 devolve. Essa função resolve um link de ator (o padrão do ActorLink): [+8] o slot do ator, [+0x10] o id. O id do slot ([+0x48]) tem de bater; o ator é [slot+0x40] e o estado dele é [ator+0x24] (2..6 vivo, 7..11 indo embora). O link vem da última entrada (0x70 bytes cada) do vetor do sistema de câmera ([+0x28], contagem em [+0x20]).
+- Então a posição que a câmera segue é ator+0x2b4 (x, y, z), no ator que a câmera do jogador acompanha: o Link, fora de cenas. Outros campos lidos ali: +0x2c0, +0x2c8, +0x2d4, +0x2dc, +0x2e0, +0x320, +0x32c, e ponteiros em +0x228 e +0x518.
+- Busca estática de quem grava +0x2b4: centenas de stores com esse deslocamento no código, sem tipo não dá para filtrar. Fica para a vigia no ator, no celular.
+- A queda da vigia: esta branch ainda lê os arquivos com pread direto na memória do jogo (o ae9ac2fb, leitura por buffer, só está na 0.5.5). Um pread numa página que a vigia fechou falha com EFAULT em vez de gerar falta, o jogo segue com um arquivo pela metade, e cai 0,2 s depois no mesmo ponteiro ruim. Além disso, os registradores da vigia ficavam num global que a falta de outra thread sobrescrevia: no primeiro registro deles o x8 não batia com o endereço vigiado.
+- Correção (13ad7b6a): plat_write_prepare abre as páginas vigiadas antes de o SO escrever (500 ms); o tratador de sinal só registra o acesso, com os registradores daquela falta, e a thread da vigia escreve no log; a página reaberta conta como escrita para o write tracking; rt_range_watch_once para na primeira escrita do jogo.
+- LARECOMP_COOP_ACTOR=1 segue esse caminho no celular: acha o objeto pela vtable main+0x36d8228, segue até o ator, despeja o ator e procura cadeias estáticas até ele. LARECOMP_COOP_WATCH=2 vigia ator+0x2b4 depois disso.
