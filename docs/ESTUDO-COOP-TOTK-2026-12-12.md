@@ -143,3 +143,13 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - A vigia consertada rodou 4 vezes sem derrubar o jogo, mas não pega quem escreve ator+0x2b4: o bloco de 16 KB do ator é tocado o tempo todo por outros campos, e cada toque reabre o bloco. Com o bloco fechado de novo a cada 0,5 ms (LARECOMP_WATCH_READ_PERIOD_US=500) ela pegou ~20 leitores (main+0x1db800, 0x4cc17c, 0x322300, 0x3193b4, 0x300a9c, 0x5e4498, 0x262728, 0x305e54, 0x884a64, 0x5e53c4, 0x193a70, 0x4cc08c, 0x24d794, 0x723ba0, 0x2b0118, 0x29069c, 0x1dae6c, 0x205ac80, 0x884ab8, 0x2906b0, 0x330c50) e nenhuma escrita, também com a faixa a partir de +0x2a0. Quem escreve deve tocar outro campo do ator logo antes, com o bloco já aberto.
 - Próximo passo: achar no código quem escreve +0x2b4 (as funções da vtable main+0x3633078 que gravam em +0x2b0..+0x2bc) e, a partir dele, a fonte (o corpo físico) e a função de teleporte.
 - Logs: output/coop-re/actor-1213074359.log (cadeias e despejo do ator), actor-1213075634.log (posição andando), actor-1213075908.log (empurrão).
+
+## P0: a fonte da posição e o teleporte (13/12, 12:53-12:56, POCO, cópia gentest-coop-1213125312)
+
+- O ator guarda dois blocos de transformação: o do quadro anterior em +0x284 e o atual em +0x2b4. O atual tem a posição (x, y, z) e depois as linhas da rotação 3x3 em +0x2c0, +0x2cc e +0x2d8; a escala (1, 1, 1) vem em +0x2e4.
+- A virtual 64 do Player (main+0x6c9ad0) monta uma matriz 3x4 com esse bloco e, com o bit 0 do segundo argumento, entrega ao corpo físico ([ator+0x228] → +0x50 → +0x20 → [+0x10] → [+8]; o set-transform é a virtual +0xc0 do corpo; o caminho alternativo chama main+0x25a450). Sem o bit 0, só marca o ator ([+0x188] |= 3).
+- Teste (LARECOMP_COOP_TELEPORT=1): x += 3 m em +0x2b4 e virtual 64 (ator, 1) pelo guest_call do gancho, na thread do jogo, com os registradores salvos em volta. O Link ficou em x 451,376 por mais de 70 s; a cópia da química acompanhou, e o y assentou 1 cm (1640,729 → 1640,718), como a física faria. O empurrão sem a chamada voltava em 2 s.
+- Então a fonte da posição é o corpo físico, e a virtual 64 é o caminho para mudá-la: serve para teleportar o Link e para mover os bonecos no P2.
+- A vigia só de escrita (LARECOMP_WATCH_WRITES_ONLY=1) não pegou nenhuma escrita do jogo com o Link parado, por 30 s: a física não reescreve um corpo em repouso. Quem copia do corpo para o ator a cada quadro em movimento ainda não foi achado; para o co-op não é preciso, a leitura em +0x2b4 basta.
+- Log: output/coop-re/actor-1213125312.log.
+- Falta no P0: a área atual (o nome do mapa e a troca de área), e a criação e remoção de atores (para o boneco).
