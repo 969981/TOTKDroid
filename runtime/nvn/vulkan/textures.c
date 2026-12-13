@@ -1517,10 +1517,25 @@ static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, ui
     if (ok) {
         tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect};
         prof_tex_helper_jobs++;
-        pthread_cond_signal(&tcheck_more);
+        // The thread woken for 16 checks at a time (and at each present: tex_check_kick), not for each: a wake is a
+        // system call, and one per texture check was ~4% of the render thread on the POCO F7 Ultra (2026-12-13; two
+        // in-run A/Bs at ~53 fps, unlocked: +2.1% and +3.5%). Its answer is read at the texture's next check, a frame
+        // or more later. LARECOMP_TEX_CHECK_BATCH=0 / LARECOMP_AB=<frames>:tcbatch:
+        // each check wakes it, as before.
+        static int batch = -1;
+        if (batch < 0) batch = !getenv("LARECOMP_TEX_CHECK_BATCH") || atoi(getenv("LARECOMP_TEX_CHECK_BATCH"));
+        extern int vk_ab(const char *what);
+        int ab = vk_ab("tcbatch");
+        if (!(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16) pthread_cond_signal(&tcheck_more);
     }
     pthread_mutex_unlock(&tcheck_lock);
     return ok;
+}
+void tex_check_kick(void) {  // (each present: the checks queued since the last wake)
+    if (!tcheck_started) return;
+    pthread_mutex_lock(&tcheck_lock);
+    if (tcheck_tail != tcheck_head) pthread_cond_signal(&tcheck_more);
+    pthread_mutex_unlock(&tcheck_lock);
 }
 static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     pthread_mutex_lock(&tcheck_lock);
