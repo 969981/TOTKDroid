@@ -4306,6 +4306,7 @@ static void translate_program(void *arg) {
         signal_build_done(&p->state, 2);
         return;
     }
+    if (p->vkey.perf & MW_PERF_VSTRIM) maxwell_trim_outputs(p->vi, p->fi->attr_mask);  // (what the fragment shader reads)
 #ifdef __ANDROID__
     {   // LARECOMP_DUMP_FS=<fs hash, as [gpuprof] / [fshash] / [wdraw] print it>[,...]: those fragment shaders' GLSL
         // (and their vertex shaders') to build/fs_<hash>.glsl (LARECOMP_DEBUG_DIR's folder if set), to look at
@@ -4349,7 +4350,8 @@ static void translate_program(void *arg) {
         p->fs_gather = slot >= 0 && slot < p->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
     }
 #ifdef __ANDROID__
-    if (meta_cache_on()) {  // (the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
+    // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
+    if (meta_cache_on() && !(p->vkey.perf & MW_PERF_VSTRIM)) {  // (the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
         p->meta_key_ok[1] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &p->fkey,
@@ -4470,7 +4472,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     p->vkey = *vkey;
     p->fkey = *fkey;
 #ifdef __ANDROID__
-    if (meta_cache_on()) {  // (a .smeta file for its vertex stage: a build job, not the translator's queue - the fast path, or the translation after it)
+    if (meta_cache_on() && !(vkey->perf & MW_PERF_VSTRIM)) {  // (a .smeta file for its vertex stage: a build job, not the translator's queue - the fast path, or the translation after it)
         MwTransCfg cfg;
         trans_cfg_get(&cfg);
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
@@ -10068,11 +10070,28 @@ static void draw(CmdRec *r, bool indexed) {
     PROF_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
+// LARECOMP_TRSW=<MW_PERF_* mask> (shader.h: 1 NMINMAX, 2 IPA, 4 VSTRIM - MHGU gu-native's translator switches): the
+// programs drawn translated with them (ShaderKey.perf: programs of their own). LARECOMP_AB=<frames>:trsw alternates
+// them in one run - side 1 the mask, side 0 none (each side's programs built the first time it draws them).
+// By default IPA + VSTRIM on Mali (vendor 0x13B5): +4.9% world fps on the Note 12's r32p1 (12/12 A/B), picture
+// unchanged; NMINMAX gave nothing there (MW_TF_FAST_MINMAX already does it). Off elsewhere; LARECOMP_TRSW=0 turns it off.
+static uint8_t trsw_perf(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("LARECOMP_TRSW");
+        m = e ? (int)(strtol(e, NULL, 0) & 7) : g_vk.props.vendorID == 0x13B5 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : 0;
+        if (m) LOG("[vk] shaders: translator switches %d (NMINMAX %d, IPA %d, VSTRIM %d)%s\n", m, m & 1, m >> 1 & 1, m >> 2 & 1,
+                   vk_ab("trsw") >= 0 ? ", alternated (LARECOMP_AB)" : "");
+    }
+    if (!m) return 0;
+    return AB("trsw") == 0 ? 0 : (uint8_t)m;
+}
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
+    vkey.perf = fkey.perf = trsw_perf();
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
     vkey.depth_minus_one = nvn_depth_mode() == 0;
     for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
