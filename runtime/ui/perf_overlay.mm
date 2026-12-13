@@ -237,27 +237,32 @@ static void gpu_load_clock(int *pct, int *mhz) {
 // The 1% low (ui/low1.h): each game frame's time, from the overlay's last draw to this one. Only frames that follow on
 // from each other count: the window starts over after a frame the overlay missed (Show FPS off a while, no window
 // image), a time in the background, a restart of the game or a return to the start screen, the menu (it covers the
-// game: none of its frames count) and frame generation switched on or off. Its value once a second.
+// game: none of its frames count) and frame generation switched on or off. The time up to the draw after the one that
+// started it over is not a frame either: it can hold what caused it (the pause in the background, a restart's
+// teardown). Its value once a second.
 static Low1 low1;
 static float low1_update(uint64_t now, bool menu_open) {
     static uint64_t last_ns, last_frame, next_ns;
     static unsigned last_bg, last_reboots;
     static int last_gen = -1;
+    static bool skip;
     static float value = NAN;
     static int log_on = -1;
     if (log_on < 0) log_on = getenv("LARECOMP_LOW1_LOG") && atoi(getenv("LARECOMP_LOW1_LOG"));
     uint64_t frame = vk_frame_counter();
     unsigned bg = vk_background_count(), reboots = rt_reboot_count();
     int gen = vk_fg_state() >= 1;
-    if (last_ns && !menu_open && frame == last_frame + 1 && bg == last_bg && reboots == last_reboots && gen == last_gen)
-        low1_add(&low1, now, (float)((now - last_ns) / 1e6));
-    else {
+    bool follows = !menu_open && frame == last_frame + 1 && bg == last_bg && reboots == last_reboots && gen == last_gen;
+    if (!follows) {
         if (log_on && low1.count)
             fprintf(stderr, "[low1] window starts over (%s)\n", menu_open ? "menu" : bg != last_bg ? "background"
                     : reboots != last_reboots ? "restart" : gen != last_gen ? "frame generation" : "frames missed");
         low1_reset(&low1);
-        value = NAN, next_ns = now + 1000000000ull;
-    }
+        value = NAN, next_ns = now + 1000000000ull, skip = true;
+    } else if (skip || !last_ns)
+        skip = false;  // (timing starts again from this draw)
+    else
+        low1_add(&low1, now, (float)((now - last_ns) / 1e6));
     last_ns = menu_open ? 0 : now, last_frame = frame, last_bg = bg, last_reboots = reboots, last_gen = gen;
     if (now >= next_ns) {
         value = low1_fps(&low1, now);
