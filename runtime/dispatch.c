@@ -461,11 +461,15 @@ static void *range_watch_thread(void *a) {
     rw_armed = 1;
     const char *pe = getenv("LARECOMP_WATCH_READ_PERIOD_US");  // (a busy page reopens at once: re-close it more often)
     long period = pe ? atol(pe) : 50000;
+    // LARECOMP_WATCH_WRITES_ONLY=1: the pages stay readable, only writes fault - a function that reads the watched bytes
+    // before writing them (or touches its object's other fields) no longer reopens the page before its write.
+    int closed = getenv("LARECOMP_WATCH_WRITES_ONLY") && atoi(getenv("LARECOMP_WATCH_WRITES_ONLY")) > 0 ? PLAT_PROT_READ : PLAT_PROT_NONE;
+    if (closed == PLAT_PROT_READ) LOG("[rwatch] writes only\n");
     uint64_t told_os = 0;
     while (!rw_stop) {
         uint64_t now = plat_now_ns();
         for (int i = 0; i < rw_n; i++)
-            if (atomic_load(&rw_hold_until[i]) <= now) plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], PLAT_PROT_NONE);
+            if (atomic_load(&rw_hold_until[i]) <= now) plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], closed);
         if (period > 0) usleep((useconds_t)period); else sched_yield();
         range_watch_drain();
         uint64_t os = atomic_load(&rw_os_opens);

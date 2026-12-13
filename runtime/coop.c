@@ -287,7 +287,29 @@ static uint64_t find_by_vtable(uint64_t vt, int *count) {
 }
 static void peek_dump(uint64_t a, uint64_t len);
 static uint64_t g_player;  // (the actor found, for the watch and later phases)
-static void actor_step(uint64_t frame) {
+// LARECOMP_COOP_TELEPORT=1 (dev only): the Player actor's virtual 64 (main+0x6c9ad0, 13/12) builds a matrix from the
+// actor's transform (rotation rows at +0x2c0, position at +0x2b4) and, with bit 0 of its second argument, hands it to
+// the physics body (its virtual at +0xc0) - the way back of the per-frame copy that rewrites +0x2b4. Test: x += 3 m at
+// +0x2b4, then that virtual (actor, 1), on this guest thread with its registers saved around the call.
+static void teleport_test(Cpu *c) {
+    uint64_t vt = rd64(g_player), fn = rd64(vt + 64 * 8);
+    if (fn != MAIN_BASE + 0x6c9ad0ull) {
+        LOG("[coop-tp] the actor's virtual 64 is %llx, not main+6c9ad0: no call\n", (unsigned long long)fn);
+        return;
+    }
+    static Cpu saved;
+    memcpy(&saved, c, sizeof saved);
+    float *p = (float *)(uintptr_t)(g_player + 0x2b4);
+    float before = p[0];
+    p[0] += 3.0f;
+    c->x[0] = g_player, c->x[1] = 1;
+    extern void guest_call(Cpu *c, uint64_t addr);
+    guest_call(c, fn);
+    memcpy(c, &saved, 336);  // (x0-x30, sp, pc, flags, TLS, exclusive, FP control: not the gate's padding)
+    memcpy(c->v, saved.v, sizeof c->v);
+    LOG("[coop-tp] x %.3f -> %.3f, virtual 64 called (actor %llx)\n", before, p[0], (unsigned long long)g_player);
+}
+static void actor_step(uint64_t frame, Cpu *cpu) {
     static int on = -1, tries;
     static uint64_t obj;
     if (on < 0) on = env_on("LARECOMP_COOP_ACTOR");
@@ -296,13 +318,18 @@ static void actor_step(uint64_t frame) {
         float p[3] = {0}, c[3] = {0};
         extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
         nr = kernel_data_regions(ra, rs, 16384);
+        static uint64_t teleported;  // LARECOMP_COOP_TELEPORT=1: once at frame 2700, x += 3 m and the actor's virtual 64
+        if (!teleported && frame >= 2700 && env_on("LARECOMP_COOP_TELEPORT") && can_read(g_player + 0x2b4, 12)) {
+            teleported = frame;
+            teleport_test(cpu);
+        }
         static uint64_t nudged;  // LARECOMP_COOP_ACTOR_NUDGE=1: once, 10 s after the actor is found, x += 2 m at +0x2b4
         if (!nudged && frame > 2400 && env_on("LARECOMP_COOP_ACTOR_NUDGE") && can_read(g_player + 0x2b4, 12)) {
             nudged = frame;
             *(float *)(uintptr_t)(g_player + 0x2b4) += 2.0f;
             LOG("[coop-actor] frame %llu: nudged the actor's x by +2 m\n", (unsigned long long)frame);
         }
-        if (told++ < 40 && can_read(g_player + 0x2a0, 0x40)) {
+        if (told++ < 60 && can_read(g_player + 0x2a0, 0x40)) {
             memcpy(p, (const void *)(uintptr_t)(g_player + 0x2b4), 12);
             link_pos(c);
             LOG("[coop-actor] frame %llu: actor +0x2b4 %.3f %.3f %.3f, chemistry %.3f %.3f %.3f, state %u\n",
@@ -492,7 +519,7 @@ void rt_coop_frame(Cpu *c) {
     peek_poll(frames);
     nudge_step(frames);
     watch_step(frames);
-    actor_step(frames);
+    actor_step(frames, c);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).
