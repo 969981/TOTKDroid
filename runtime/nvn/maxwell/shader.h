@@ -52,7 +52,14 @@ typedef struct {
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
     bool early_z;             // fragment: the NVN control section's early-Z-force flag (+0x718; in the padding: older
                               // keys hash as before)
+    uint8_t perf;             // MW_PERF_*: translator switches from MHGU's gu-native (1df350c1; in the padding too: 0
+                              // hashes as before)
 } ShaderKey;
+// ShaderKey.perf (gu-native, khorne-hub, 1df350c1 - measured on a Mali-G57: the main pass 18% faster with all three):
+// NMINMAX fmin / fmax / saturate as GLSL.std.450 NMin / NMax / NClamp (one instruction each, NaN rules kept); IPA a
+// varying the shader multiplies by w and then by 1 / w read as it is; VSTRIM the vertex outputs the fragment shader
+// doesn't read become plain variables (maxwell_trim_outputs; the renderer calls it).
+enum { MW_PERF_NMINMAX = 1, MW_PERF_IPA = 2, MW_PERF_VSTRIM = 4 };
 
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
@@ -173,6 +180,8 @@ extern const uint8_t *maxwell_dbg_vs;
 
 // code: shader binary (with the 0x50-byte SPH header for graphics stages)
 ShaderInfo *maxwell_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key);
+// (MW_PERF_VSTRIM) A GLSL vertex shader's outputs not in keep (its fragment shader's attr_mask) become plain variables.
+void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
 void maxwell_free(ShaderInfo *s);
