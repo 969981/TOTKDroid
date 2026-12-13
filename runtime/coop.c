@@ -237,19 +237,108 @@ static bool link_pos(float out[3]) {
     memcpy(out, (const void *)(uintptr_t)(o + 0x50), 12);
     return true;
 }
-// ---- P0 watch (dev only): LARECOMP_COOP_WATCH=1 (with LARECOMP_WATCH_READ_DELAY=1): from frame 2400, the 12 bytes of
-// Link's position in the chemistry system ([main+0x3a4e6e0] + 0x50) go under the runtime's range watch (dispatch.c):
-// every function that reads or writes them is logged once, with main+offset and its registers.
-static void watch_step(uint64_t frame) {
+// ---- P0 watch (dev only), with LARECOMP_WATCH_READ_DELAY=1: the runtime's range watch (dispatch.c) logs every function
+// that reads or writes the bytes once, with main+offset and its registers, until the game's first write
+// (rt_range_watch_once). LARECOMP_COOP_WATCH=1: from frame 2400, Link's position in the chemistry system ([main+0x3a4e6e0]
+// + 0x50). LARECOMP_COOP_WATCH=2: the player actor's position (+0x2b4), once actor_step found the actor.
+extern void rt_range_watch_once(uint64_t lo, uint64_t hi);
+static int watch_mode(void) {
     static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_COOP_WATCH") != NULL;
-    if (on != 1 || frame < 2400) return;
+    if (on < 0) on = getenv("LARECOMP_COOP_WATCH") ? atoi(getenv("LARECOMP_COOP_WATCH")) : 0;
+    return on;
+}
+static void watch_step(uint64_t frame) {
+    static bool done;
+    if (done || watch_mode() != 1 || frame < 2400) return;
     uint64_t o = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x3a4e6e0ull);
     if (o < GUEST_LO || o >= GUEST_HI) return;
-    extern void rt_range_watch(uint64_t lo, uint64_t hi);
     LOG("[coop-watch] watching %llx (Link's position in the chemistry system)\n", (unsigned long long)(o + 0x50));
-    rt_range_watch(o + 0x50, o + 0x5c);
-    on = 2;
+    rt_range_watch_once(o + 0x50, o + 0x5c);
+    done = true;
+}
+
+// ---- P0 player actor (dev only): LARECOMP_COOP_ACTOR=1. Found 13/12 in main+0x7216f0, the function that hands Link's
+// position to the chemistry system and others (main+0x7224b8 writes the chemistry copy): its object (vtable
+// main+0x36d8228) -> [+0x10] a list of systems (count at +0x50, array at +0x58) -> entry 13 (+0x68), the camera system
+// (vtable main+0x36d8598, "PlayerCamera"), cast through its virtual 0 -> an array of 0x70-byte entries ([+0x28], count
+// [+0x20]); the last one holds an actor link: [+8] the actor's slot, [+0x10] its id. main+0x2804d0 resolves it: the
+// slot's id ([+0x48]) must match, the actor is [slot+0x40], its state [actor+0x24] 2..6 (7..11: going away). The
+// position the camera follows is the actor's +0x2b4 (x, y, z). The cast's virtual is not called here (no guest calls
+// from this hook yet): the entry is taken as the cast's result, and the chain is checked at each step.
+// From frame 1800, every 5 s until found: the object is searched for by its vtable, the chain followed and logged, the
+// actor's first 0x340 bytes dumped, and the chains from main's static data to the actor and its slot searched.
+static bool can_read(uint64_t a, uint64_t n) {
+    if (a >= MAIN_BASE && a + n <= MAIN_BASE + 0x3adf000ull) return true;
+    if (a < GUEST_LO || a >= GUEST_HI) return false;
+    int r = region_of(ra, rs, nr, a);
+    return r >= 0 && a + n <= ra[r] + rs[r];
+}
+static uint64_t rd64(uint64_t a) { return can_read(a, 8) ? *(const uint64_t *)(uintptr_t)a : 0; }
+static uint64_t find_by_vtable(uint64_t vt, int *count) {
+    uint64_t first = 0;
+    *count = 0;
+    for (int r = 0; r < nr; r++)
+        for (uint64_t o = 0; o + 8 <= rs[r]; o += 8)
+            if (*(const uint64_t *)(uintptr_t)(ra[r] + o) == vt) {
+                if (!first) first = ra[r] + o;
+                ++*count;
+            }
+    return first;
+}
+static void peek_dump(uint64_t a, uint64_t len);
+static uint64_t g_player;  // (the actor found, for the watch and later phases)
+static void actor_step(uint64_t frame) {
+    static int on = -1, tries;
+    static uint64_t obj;
+    if (on < 0) on = env_on("LARECOMP_COOP_ACTOR");
+    if (!on || g_player || frame < 1800 || frame % 150 || tries >= 40) return;
+    tries++;
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    nr = kernel_data_regions(ra, rs, 16384);
+    uint64_t t0 = plat_now_ns();
+    const uint64_t vt_obj = MAIN_BASE + 0x36d8228ull, vt_cam = MAIN_BASE + 0x36d8598ull;
+    if (!obj || rd64(obj) != vt_obj) {
+        int n;
+        obj = find_by_vtable(vt_obj, &n);
+        LOG("[coop-actor] #%d: %d objects with vtable main+36d8228, first %llx (%.0f ms)\n", tries, n, (unsigned long long)obj,
+            (plat_now_ns() - t0) / 1e6);
+        if (!obj) return;
+    }
+    uint64_t list = rd64(obj + 0x10), n = rd64(list + 0x50) & 0xffffffffu, arr = rd64(list + 0x58);
+    uint64_t cam = n >= 0xe ? rd64(arr + 0x68) : 0;
+    uint64_t cvt = rd64(cam);
+    LOG("[coop-actor] #%d: object %llx, systems %llx (%llu at %llx), camera system %llx (vtable %s%llx)\n", tries,
+        (unsigned long long)obj, (unsigned long long)list, (unsigned long long)n, (unsigned long long)arr,
+        (unsigned long long)cam, cvt >= MAIN_BASE ? "main+" : "", (unsigned long long)(cvt >= MAIN_BASE ? cvt - MAIN_BASE : cvt));
+    if (!cam) return;
+    if (cvt != vt_cam) LOG("[coop-actor]   (not the camera's vtable main+36d8598: the cast may return another object)\n");
+    int64_t cnt = (int32_t)(rd64(cam + 0x20) & 0xffffffffu);
+    uint64_t ents = rd64(cam + 0x28);
+    if (cnt <= 0 || cnt > 64 || !ents) { LOG("[coop-actor]   camera entries: %lld at %llx - no\n", (long long)cnt, (unsigned long long)ents); return; }
+    uint64_t e = ents + 0x70 * (uint64_t)(cnt - 1), slot = rd64(e + 8);
+    uint32_t id = (uint32_t)rd64(e + 0x10), cur = (uint32_t)rd64(slot + 0x48);
+    uint64_t actor = rd64(slot + 0x40);
+    uint32_t state = (uint32_t)rd64(actor + 0x24);
+    float p[3] = {0}, c[3] = {0};
+    if (actor && can_read(actor + 0x2b4, 12)) memcpy(p, (const void *)(uintptr_t)(actor + 0x2b4), 12);
+    bool chem = link_pos(c);
+    uint64_t avt = rd64(actor);
+    LOG("[coop-actor]   %lld camera entries at %llx: last %llx, slot %llx (id %x, slot's %x), actor %llx (vtable %s%llx, state %u)\n",
+        (long long)cnt, (unsigned long long)ents, (unsigned long long)e, (unsigned long long)slot, id, cur, (unsigned long long)actor,
+        avt >= MAIN_BASE ? "main+" : "", (unsigned long long)(avt >= MAIN_BASE ? avt - MAIN_BASE : avt), state);
+    LOG("[coop-actor]   actor +0x2b4: %.3f %.3f %.3f; chemistry copy: %.3f %.3f %.3f%s\n", p[0], p[1], p[2], c[0], c[1], c[2],
+        chem ? "" : " (not readable)");
+    if (!actor || id != cur || state < 2 || state > 6) return;
+    g_player = actor;
+    LOG("[coop-actor] the player actor: %llx\n", (unsigned long long)actor);
+    peek_dump(actor, 0x340);
+    static uint64_t pts[2];
+    pts[0] = actor, pts[1] = slot;
+    scan_chains(pts, 2, ra, rs, nr);
+    if (watch_mode() == 2) {
+        LOG("[coop-watch] watching %llx (the player actor's position, +0x2b4)\n", (unsigned long long)(actor + 0x2b4));
+        rt_range_watch_once(actor + 0x2b4, actor + 0x2c0);
+    }
 }
 static void nudge_step(uint64_t frame) {
     static int on = -1, i, wait, hits;
@@ -385,6 +474,7 @@ void rt_coop_frame(Cpu *c) {
     peek_poll(frames);
     nudge_step(frames);
     watch_step(frames);
+    actor_step(frames);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).

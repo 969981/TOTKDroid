@@ -400,6 +400,10 @@ static int plat_write_tracking_state(uint64_t a, uint64_t *odd) {
 }
 
 void plat_write_prepare(uint64_t addr, uint64_t size) {
+    rt_range_watch_open(addr, size);  // (a debugging watch's closed pages too)
+    plat_write_mark(addr, size);
+}
+void plat_write_mark(uint64_t addr, uint64_t size) {
     if (!wt_state || !size || addr + size <= wt_lo || addr >= wt_hi) return;
     uint64_t a = addr < wt_lo ? wt_lo : addr, e = addr + size > wt_hi ? wt_hi : addr + size;
     uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
@@ -719,25 +723,22 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (sig == SIGABRT && depth++ > 0) { signal(SIGABRT, SIG_DFL); abort(); }  // (nested: just die)
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
     uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
+    int wnr = -1;
     {  // (the fault's ESR, when the kernel gives it: WnR, bit 6)
         extern int g_fault_wnr;
-        g_fault_wnr = -1;
         struct _aarch64_ctx *h = (struct _aarch64_ctx *)(void *)uc->uc_mcontext.__reserved;
         for (int i = 0; i < 64 && h->magic && h->size; i++, h = (struct _aarch64_ctx *)((char *)h + h->size))
-            if (h->magic == ESR_MAGIC) { g_fault_wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
+            if (h->magic == ESR_MAGIC) { wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
+        g_fault_wnr = wnr;
     }
-    {  // (the registers at the fault, for the watches: native game code runs on the CPU, not in a Cpu)
-        extern uint64_t g_fault_regs[32];
-        extern int g_fault_regs_ok;
-        memcpy(g_fault_regs, uc->uc_mcontext.regs, 31 * sizeof g_fault_regs[0]);
-        g_fault_regs[31] = uc->uc_mcontext.sp;
-        g_fault_regs_ok = 1;
-    }
-    if (rt_fault_watch(fa, pc)) return;  // (debugging watches first: a watched page may be write-tracked too)
+    uint64_t regs[32];  // (the registers at the fault, for the watches: native game code runs on the CPU, not in a Cpu)
+    memcpy(regs, uc->uc_mcontext.regs, 31 * sizeof regs[0]);
+    regs[31] = uc->uc_mcontext.sp;
+    if (rt_fault_watch(fa, pc, wnr, regs)) return;  // (debugging watches first: a watched page may be write-tracked too)
     {   // (the null page read: zero, above)
         extern int g_fault_wnr;
         if (sig == SIGSEGV && pc < 0x10000 && null_call_native(uc, pc)) return;
-        if (sig == SIGSEGV && g_fault_wnr != 1 && null_read(uc, fa, pc)) return;
+        if (sig == SIGSEGV && wnr != 1 && null_read(uc, fa, pc)) return;
     }
     if (sig == SIGSEGV && wt_fault(fa)) return;  // (write tracking - whatever the code: mprotect decides, #70)
     if (sig == SIGSEGV) {  // (what the next report needs: the kernel's code, and the page's tracking state)
