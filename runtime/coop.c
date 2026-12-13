@@ -309,6 +309,42 @@ static void teleport_test(Cpu *c) {
     memcpy(c->v, saved.v, sizeof c->v);
     LOG("[coop-tp] x %.3f -> %.3f, virtual 64 called (actor %llx)\n", before, p[0], (unsigned long long)g_player);
 }
+// LARECOMP_COOP_SPAWN=<actor name> (dev only): once, at frame 2800, the game's actor creation (main+0x599670, 108 callers,
+// the AI action ExecuteGenericRequestCreateActor's way, 13/12) with that name, 2 m over Link's x. Its arguments, as that
+// action passes them: x0 the actor manager [main+0x3ad7450], x1 -> {const char *name}, x2 -> the creation argument
+// (+0 position, +0xc the 3x3 rotation, +0x30 scale, +0x40 a pointer the other caller fills with main+0x2d027d8, then
+// zeros up to a byte 3 at +0x90), x3 -> the handle (8 bytes, kept), w4 1, x5-x7 0, and on the stack a byte and two
+// words of 0. The structs go below the guest's stack pointer; the handle stays in coop's memory.
+static uint64_t g_spawn_handle;
+static void spawn_test(Cpu *c, const char *name) {
+    uint64_t mgr = rd64(MAIN_BASE + 0x3ad7450ull);
+    if (!mgr) { LOG("[coop-spawn] no actor manager\n"); return; }
+    static Cpu saved;
+    memcpy(&saved, c, sizeof saved);
+    uint64_t sp = (c->sp - 0x400) & ~15ull;
+    uint8_t *b = (uint8_t *)(uintptr_t)sp;
+    memset(b, 0, 0x300);
+    char *nm = (char *)(b + 0x200);
+    snprintf(nm, 0x80, "%s", name);
+    *(uint64_t *)(b + 0x20) = (uint64_t)(uintptr_t)nm;
+    float *arg = (float *)(b + 0x28);
+    const float *pos = (const float *)(uintptr_t)(g_player + 0x2b4);
+    arg[0] = pos[0] + 2.0f, arg[1] = pos[1] + 0.5f, arg[2] = pos[2];
+    arg[3] = 1, arg[7] = 1, arg[11] = 1;  // (identity rotation)
+    arg[12] = 1, arg[13] = 1, arg[14] = 1;  // (scale)
+    *(uint64_t *)(b + 0x28 + 0x40) = MAIN_BASE + 0x2d027d8ull;
+    b[0x28 + 0x90] = 3;
+    c->sp = sp;  // (the stack arguments at sp+0, +8, +0x10: zero)
+    c->x[0] = mgr, c->x[1] = sp + 0x20, c->x[2] = sp + 0x28, c->x[3] = (uint64_t)(uintptr_t)&g_spawn_handle;
+    c->x[4] = 1, c->x[5] = 0, c->x[6] = 0, c->x[7] = 0;
+    extern void guest_call(Cpu *c, uint64_t addr);
+    LOG("[coop-spawn] creating \"%s\" at %.2f %.2f %.2f (manager %llx)\n", name, arg[0], arg[1], arg[2], (unsigned long long)mgr);
+    guest_call(c, MAIN_BASE + 0x599670ull);
+    uint64_t ret = c->x[0];
+    memcpy(c, &saved, 336);
+    memcpy(c->v, saved.v, sizeof c->v);
+    LOG("[coop-spawn] returned %llx, handle %llx\n", (unsigned long long)ret, (unsigned long long)g_spawn_handle);
+}
 static void actor_step(uint64_t frame, Cpu *cpu) {
     static int on = -1, tries;
     static uint64_t obj;
@@ -323,6 +359,15 @@ static void actor_step(uint64_t frame, Cpu *cpu) {
             teleported = frame;
             teleport_test(cpu);
         }
+        static uint64_t spawned;
+        const char *sp_name = getenv("LARECOMP_COOP_SPAWN");
+        if (!spawned && frame >= 2800 && sp_name && *sp_name && can_read(g_player + 0x2b4, 12)) {
+            spawned = frame;
+            spawn_test(cpu, sp_name);
+        }
+        if (spawned && g_spawn_handle && (frame - spawned) % 60 == 0 && frame - spawned <= 600)
+            LOG("[coop-spawn] frame %llu: handle %llx -> %llx %llx\n", (unsigned long long)frame, (unsigned long long)g_spawn_handle,
+                (unsigned long long)rd64(g_spawn_handle), (unsigned long long)rd64(g_spawn_handle + 8));
         static uint64_t nudged;  // LARECOMP_COOP_ACTOR_NUDGE=1: once, 10 s after the actor is found, x += 2 m at +0x2b4
         if (!nudged && frame > 2400 && env_on("LARECOMP_COOP_ACTOR_NUDGE") && can_read(g_player + 0x2b4, 12)) {
             nudged = frame;
@@ -504,6 +549,43 @@ static void peek_poll(uint64_t frame) {
     }
 }
 
+// ---- P0 area (dev only): LARECOMP_COOP_AREA=1. Once at frame 1900 (in the world), the guest's writable memory is searched
+// for the stage names of 1.4.3's maps (MainField, MainFieldSky, MinusField - the Depths -, SmallDungeon, LargeDungeon):
+// each hit is logged with the text there, and the chains from main's static data to them. Run on saves in different
+// places, the hit that follows the place is the current area.
+static void area_step(uint64_t frame) {
+    static int on = -1;
+    if (on < 0) on = env_on("LARECOMP_COOP_AREA");
+    if (!on || frame != 1900) return;
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    nr = kernel_data_regions(ra, rs, 16384);
+    static const char *names[] = {"MainField", "MinusField", "SmallDungeon", "LargeDungeon"};
+    static uint64_t pts[512];
+    int np = 0, hits = 0;
+    uint64_t t0 = plat_now_ns();
+    for (int r = 0; r < nr; r++) {
+        const char *lo = (const char *)(uintptr_t)ra[r];
+        for (uint64_t o = 0; o + 16 <= rs[r]; o++) {
+            if (lo[o] != 'M' && lo[o] != 'S' && lo[o] != 'L') continue;
+            if (o && lo[o - 1] >= 0x21 && lo[o - 1] < 0x7f) continue;  // (the start of a string, not inside a path)
+            for (int k = 0; k < 4; k++) {
+                size_t n = strlen(names[k]);
+                if (o + n + 48 > rs[r] || memcmp(lo + o, names[k], n)) continue;
+                char txt[49];
+                size_t m = 0;
+                while (m < 48 && lo[o + m] >= 0x20 && lo[o + m] < 0x7f) txt[m] = lo[o + m], m++;
+                txt[m] = 0;
+                hits++;
+                if (np < 512) pts[np++] = ra[r] + o;
+                if (hits <= 120) LOG("[coop-area] %llx (region %llx): \"%s\"\n", (unsigned long long)(ra[r] + o), (unsigned long long)ra[r], txt);
+                break;
+            }
+        }
+    }
+    LOG("[coop-area] %d hits, %.0f ms\n", hits, (plat_now_ns() - t0) / 1e6);
+    if (np) scan_chains(pts, np, ra, rs, nr);
+}
+
 // Once per game frame, on the game's main thread (native.c).
 void rt_coop_frame(Cpu *c) {
     (void)c;
@@ -520,6 +602,7 @@ void rt_coop_frame(Cpu *c) {
     nudge_step(frames);
     watch_step(frames);
     actor_step(frames, c);
+    area_step(frames);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).
