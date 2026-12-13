@@ -291,6 +291,24 @@ static void actor_step(uint64_t frame) {
     static int on = -1, tries;
     static uint64_t obj;
     if (on < 0) on = env_on("LARECOMP_COOP_ACTOR");
+    if (on && g_player && frame % 60 == 0) {  // (after: the actor's position next to the chemistry copy, 2 s apart)
+        static int told;
+        float p[3] = {0}, c[3] = {0};
+        extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+        nr = kernel_data_regions(ra, rs, 16384);
+        static uint64_t nudged;  // LARECOMP_COOP_ACTOR_NUDGE=1: once, 10 s after the actor is found, x += 2 m at +0x2b4
+        if (!nudged && frame > 2400 && env_on("LARECOMP_COOP_ACTOR_NUDGE") && can_read(g_player + 0x2b4, 12)) {
+            nudged = frame;
+            *(float *)(uintptr_t)(g_player + 0x2b4) += 2.0f;
+            LOG("[coop-actor] frame %llu: nudged the actor's x by +2 m\n", (unsigned long long)frame);
+        }
+        if (told++ < 40 && can_read(g_player + 0x2a0, 0x40)) {
+            memcpy(p, (const void *)(uintptr_t)(g_player + 0x2b4), 12);
+            link_pos(c);
+            LOG("[coop-actor] frame %llu: actor +0x2b4 %.3f %.3f %.3f, chemistry %.3f %.3f %.3f, state %u\n",
+                (unsigned long long)frame, p[0], p[1], p[2], c[0], c[1], c[2], (uint32_t)rd64(g_player + 0x24));
+        }
+    }
     if (!on || g_player || frame < 1800 || frame % 150 || tries >= 40) return;
     tries++;
     extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
@@ -336,8 +354,8 @@ static void actor_step(uint64_t frame) {
     pts[0] = actor, pts[1] = slot;
     scan_chains(pts, 2, ra, rs, nr);
     if (watch_mode() == 2) {
-        LOG("[coop-watch] watching %llx (the player actor's position, +0x2b4)\n", (unsigned long long)(actor + 0x2b4));
-        rt_range_watch_once(actor + 0x2b4, actor + 0x2c0);
+        LOG("[coop-watch] watching %llx (the player actor's position, +0x2b4, from +0x2a0: a 16-byte store reports its start)\n", (unsigned long long)(actor + 0x2a0));
+        rt_range_watch_once(actor + 0x2a0, actor + 0x2c0);
     }
 }
 static void nudge_step(uint64_t frame) {
