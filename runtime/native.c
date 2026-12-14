@@ -241,7 +241,9 @@ static int dynres_tier(Cpu *c, int reg) {  // str w<reg>, [x19, #0x134]
 }
 static int fix_dynres_tier24(Cpu *c) { return dynres_tier(c, 24); }
 static int fix_dynres_tier0(Cpu *c) { return dynres_tier(c, 0); }
+void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
 static int fix_step_ratio(Cpu *c) {  // ldr s0, [x19, #0x250] -> the step ratio itself
+    rt_coop_frame(c);  // (once per game frame: the frame controller's step, before the world's update)
     int32_t fps = *(const int32_t *)(uintptr_t)(c->x[19] + 0x250);
     vset(c, 0, rt_frame_ratio30(30.0f / (float)fps));
     return 3;
