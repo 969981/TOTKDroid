@@ -174,3 +174,17 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - A área: a busca pelos nomes dos mapas acha 14 mil textos, quase todos tabelas de nomes. Para separar a área atual são precisos saves em áreas diferentes (superfície, Profundezas, santuário); a Ilha do Céu também é MainField. Fica para depois.
 - Cuidado: uma execução (21:10) abriu sem as variáveis, por uma corrida com o install. Carregou a pasta save/ do app (uma cópia de teste de 04/12) e não gravou os slots. O script do teste agora fecha o app antes de abrir e para se a cópia do save não estiver em uso.
 - Logs: output/coop-re/actor-1213210625.log (área + maçã), actor-1213211648.log (o ator criado), actor-1213212040.log (a posição do ator criado), shot-*.png.
+
+## P0: a maçã no mundo (13/12, 21:54-21:58, POCO, cópia gentest-coop-1213215407)
+
+- O segundo passo é main+0x89fe48(&handle, 1). O handle é um ponteiro para um objeto com o estado em +0 (u16) e o ator em +8:
+  - estado 2: carregando; 3: criado; 4: falhou (main+0xc72a20); 5 ou 6: main+0x2ae4cd4.
+- Com o estado 3, main+0x89fe48 chama main+0x50d6bc(objeto, 1). Esse, com o bit 0, chama main+0x9d5414(ator, 1, 0), que mexe no estado do ator e nas filas do gerenciador. Depois solta o objeto do handle, zera o handle e devolve o ator.
+- A ação de IA faz o mesmo por main+0x1877160(&handle, ação+0x28, 1, 0), que guarda o ator num vínculo em ação+0x28 (main+0x61aa24).
+- Teste: maçã criada 2 m ao lado do Link e 1,5 m acima do chão.
+  - Um segundo depois, o handle ficou no estado 3, e main+0x89fe48 devolveu o ator.
+  - O estado do ator passou de 3 para 4.
+  - A maçã caiu de y 1642,23 para 1640,97 (o chão; o Link está em 1640,73) e aparece na tela (shot-1213215407-3.png).
+- Então criar um ator no mundo é: main+0x599670 (pedido), esperar o handle chegar a 3, e chamar main+0x89fe48(&handle, 1).
+- Depois disso nada guarda o ator: para o boneco é preciso um vínculo (como o da ação, main+0x61aa24), ou seguir o ponteiro conferindo nome e estado.
+- Falta no P0: remover o ator, escolher o ator do boneco (um que pareça o Link), e a área atual.
