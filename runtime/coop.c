@@ -10,11 +10,13 @@
 // rt_coop_frame runs once per game frame on the game's main thread (native.c: the frame controller's step-ratio fix,
 // 0x70002daa54), because guest functions must run on a guest thread.
 //
-// P0 (this file now): the per-frame hook, checked by a probe; the network (runtime/coop_net.c, BOTW's main, with TOTK's
-//     own magics, invite prefix "TOTK-" and ports 47100 / 47101); remote players logged. Still to find in 1.4.3: the
-//     player actor and its position / facing, the actor creation call, the current area.
+// P0 (done 14/12): the per-frame hook; the network (runtime/coop_net.c, BOTW's main, with TOTK's own magics, invite
+//     prefix "TOTK-" and ports 47100 / 47101); the player actor, teleport, creating and removing actors, the current map.
+// P1 (now, players_step): our position, facing and map go to the others; each of them is shown by a puppet (a second
+//     "Player" actor) moved to where they are, on the same map.
 //   TOTK_COOP_PORT=<port> hosts, TOTK_COOP_PEER=<ip>[:<port>] joins (TOTK_COOP_CODE, TOTK_COOP_NAME: coop_net.c);
-//   LARECOMP_COOP_PROBE=1 logs the hook's rate and thread and the players heard of, once a second.
+//   LARECOMP_COOP_PROBE=1 logs the hook's rate and thread, the players heard of and the puppets, once a second;
+//   LARECOMP_COOP_GHOST=<frames> (one phone) a pretend player replays our own state late, 2 m to the right.
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -35,7 +37,8 @@ static int env_on(const char *name) {
     return v && *v && strcmp(v, "0") != 0;
 }
 
-// Co-op asked for in this run (latched at the first call: the network starts once per boot, as BOTW's).
+// Co-op asked for by the environment in this run (latched at the first call: then the network starts at the first frame).
+// Without it the co-op runs while the menu's room is up (coop_net_on).
 bool rt_coop_wanted(void) {
     static int wanted = -1;
     if (wanted < 0) wanted = getenv("TOTK_COOP_PORT") || getenv("TOTK_COOP_PEER") || env_on("LARECOMP_COOP");
@@ -50,10 +53,10 @@ static long thread_id(void) {
 #endif
 }
 
-// The network, once: from the environment (the multiplayer menu comes in P1).
+// The network, once: from the environment (else the Multiplayer menu starts it).
 static void net_start_once(void) {
     static bool tried;
-    if (tried) return;
+    if (tried || !rt_coop_wanted()) return;
     tried = true;
     CoopNetConfig cfg;
     if (!coop_net_env_config(&cfg)) {
@@ -679,16 +682,348 @@ static void gdstr_dump(uint64_t frame) {
     }
 }
 
+// ---- P1: our state for the others, and a puppet for each of them.
+// Our Link: the actor "Player" (vtable main+0x3633078), found through main's static data: [[main+0x3ad7528] + 0x330]
+// (the same in every run since 13/12, on the POCO and the Note 12; [[main+0x3ada570] + 0xa0] and [[main+0x3adb2b0] +
+// 0x288] are checked if it fails). Position at +0x2b4, rotation rows at +0x2c0 / +0x2cc / +0x2d8 (the forward is the
+// third column: yaw = atan2(R02, R22)); state u32 at +0x24 (2..6 alive; 7..11 going away); name at [+0x18].
+// The map: the GameData string of hash 0x1d6189da ("MainField", "OpeningField"...); its crc32 is CoopState.area, so a
+// puppet shows only for a player on the same map. Sky, surface and Depths are all "MainField": the same coordinates.
+// A puppet is a second "Player" actor (P0, 14/12): main+0x599670 asks for it, main+0x89fe48(&handle, 1) puts it in the
+// world once the handle's object is in state 3, the virtual 64 (main+0x6c9ad0) hands it a transform every frame, and
+// main+0x63baa8(actor, 0) removes it (its memory is reused at once: the pointer is dropped on the spot).
+#define VT_ACTOR (MAIN_BASE + 0x3633078ull)
+#define FN_CREATE (MAIN_BASE + 0x599670ull)
+#define FN_PLACE (MAIN_BASE + 0x89fe48ull)
+#define FN_SET_TRANSFORM (MAIN_BASE + 0x6c9ad0ull)
+#define FN_DELETE (MAIN_BASE + 0x63baa8ull)
+#define PUPPET_NEAR 250.0f  // a puppet is made only for a player this close (metres); beyond PUPPET_FAR it goes
+#define PUPPET_FAR 320.0f
+
+static uint32_t crc32_text(const char *s) {
+    uint32_t c = 0xffffffffu;
+    for (; *s; s++) {
+        c ^= (uint8_t)*s;
+        for (int k = 0; k < 8; k++) c = c & 1 ? (c >> 1) ^ 0xedb88320u : c >> 1;
+    }
+    return ~c;
+}
+
+static bool actor_named(uint64_t a, const char *name) {
+    if (!can_read(a, 0x2f0) || rd64(a) != VT_ACTOR) return false;
+    uint32_t st = *(const uint32_t *)(uintptr_t)(a + 0x24);
+    if (st < 2 || st > 6) return false;
+    uint64_t s = rd64(a + 0x18);
+    size_t n = strlen(name);
+    return s && can_read(s, n + 1) && !memcmp((const void *)(uintptr_t)s, name, n + 1);
+}
+
+typedef struct {
+    uint64_t actor;      // in the world (0: none)
+    uint64_t *handle;    // the creation's handle while it is pending (a slot of handles[], never reused unresolved)
+    uint64_t asked_at;   // frame of the request
+    uint64_t retry_at;   // no new request before this frame
+    float shown[3], shown_yaw;  // what the puppet shows (eased toward the player's state)
+    bool removing;       // placed after it was no longer wanted: removed at once
+} Puppet;
+static Puppet puppets[COOP_MAX_PLAYERS];
+static uint64_t handles[64];  // the creation handles (the game writes them from its loading thread: they live here)
+static uint8_t handle_busy[64];
+
+static bool is_puppet(uint64_t a) {
+    for (int i = 0; i < COOP_MAX_PLAYERS; i++)
+        if (puppets[i].actor == a) return true;
+    return false;
+}
+
+static uint64_t own_player(void) {
+    static const uint32_t chain[][2] = {{0x3ad7528, 0x330}, {0x3ada570, 0xa0}, {0x3adb2b0, 0x288}};
+    for (int i = 0; i < 3; i++) {
+        uint64_t a = rd64(rd64(MAIN_BASE + chain[i][0]) + chain[i][1]);
+        if (a && actor_named(a, "Player") && !is_puppet(a)) return a;
+    }
+    return 0;
+}
+
+// The current map's text, read straight from the GameData table (no guest call): "" when there is none.
+static void map_name(char *out, size_t cap) {
+    out[0] = 0;
+    uint64_t mgr = rd64(rd64(MAIN_BASE + 0x395dff0ull));
+    if (!mgr || !can_read(mgr + 0x600, 0x90)) return;
+    uint64_t ht = rd64(mgr + 0x620), ent = rd64(mgr + 0x618);
+    uint32_t hs = *(const uint32_t *)(uintptr_t)(mgr + 0x62c), cnt = *(const uint32_t *)(uintptr_t)(mgr + 0x610);
+    if (!ht || !ent || hs > 100000 || !can_read(ht, (uint64_t)hs * 8)) return;
+    for (uint32_t i = 0; i < hs; i++) {
+        const uint32_t *slot = (const uint32_t *)(uintptr_t)(ht + i * 8ull);
+        if (slot[0] != 0x1d6189dau || slot[1] >= cnt) continue;
+        uint64_t s = rd64(ent + (uint64_t)slot[1] * 0x108 + 0x68);
+        if (!s || !can_read(s, 64)) return;
+        const char *p = (const char *)(uintptr_t)s;
+        size_t m = 0;
+        while (m + 1 < cap && m < 63 && p[m] >= 0x21 && p[m] < 0x7f) out[m] = p[m], m++;
+        out[m] = 0;
+        return;
+    }
+}
+
+static float yaw_of(uint64_t actor) {
+    const float *r = (const float *)(uintptr_t)(actor + 0x2c0);
+    return atan2f(r[2], r[8]) * (180.0f / 3.14159265f);
+}
+
+// The actor's transform: position and a rotation about the vertical by yaw degrees; then the virtual 64 hands it to the
+// physics body (as the P0 teleport).
+static void set_transform(Cpu *c, uint64_t actor, const float pos[3], float yaw) {
+    if (rd64(rd64(actor) + 64 * 8) != FN_SET_TRANSFORM) return;
+    float s = sinf(yaw * (3.14159265f / 180.0f)), co = cosf(yaw * (3.14159265f / 180.0f));
+    float *t = (float *)(uintptr_t)(actor + 0x2b4);
+    t[0] = pos[0], t[1] = pos[1], t[2] = pos[2];
+    t[3] = co, t[4] = 0, t[5] = s;
+    t[6] = 0, t[7] = 1, t[8] = 0;
+    t[9] = -s, t[10] = 0, t[11] = co;
+    call_game(c, FN_SET_TRANSFORM, actor, 1, 0, 0);
+}
+
+// The game's actor creation (P0's spawn_test): name at pos, turned by yaw; the handle is the game's to fill. True if asked.
+static bool create_actor(Cpu *c, const char *name, const float pos[3], float yaw, uint64_t *handle) {
+    uint64_t mgr = rd64(MAIN_BASE + 0x3ad7450ull);
+    if (!mgr) return false;
+    static Cpu saved;
+    memcpy(&saved, c, sizeof saved);
+    uint64_t sp = (c->sp - 0x400) & ~15ull;
+    uint8_t *b = (uint8_t *)(uintptr_t)sp;
+    memset(b, 0, 0x300);
+    char *nm = (char *)(b + 0x200);
+    snprintf(nm, 0x80, "%s", name);
+    *(uint64_t *)(b + 0x20) = (uint64_t)(uintptr_t)nm;
+    float *arg = (float *)(b + 0x28), s = sinf(yaw * (3.14159265f / 180.0f)), co = cosf(yaw * (3.14159265f / 180.0f));
+    arg[0] = pos[0], arg[1] = pos[1], arg[2] = pos[2];
+    arg[3] = co, arg[5] = s, arg[7] = 1, arg[9] = -s, arg[11] = co;
+    arg[12] = 1, arg[13] = 1, arg[14] = 1;
+    *(uint64_t *)(b + 0x28 + 0x40) = MAIN_BASE + 0x2d027d8ull;
+    b[0x28 + 0x90] = 3;
+    *handle = 0;
+    c->sp = sp;
+    c->x[0] = mgr, c->x[1] = sp + 0x20, c->x[2] = sp + 0x28, c->x[3] = (uint64_t)(uintptr_t)handle;
+    c->x[4] = 1, c->x[5] = 0, c->x[6] = 0, c->x[7] = 0;
+    extern void guest_call(Cpu *c, uint64_t addr);
+    guest_call(c, FN_CREATE);
+    uint64_t ret = c->x[0];
+    memcpy(c, &saved, 336);
+    memcpy(c->v, saved.v, sizeof c->v);
+    return (ret & 0xff) != 0;
+}
+
+static uint64_t *handle_take(void) {
+    for (int i = 0; i < 64; i++)
+        if (!handle_busy[i]) { handle_busy[i] = 1; handles[i] = 0; return &handles[i]; }
+    return NULL;
+}
+static void handle_free(uint64_t *h) { handle_busy[h - handles] = 0; }
+
+static float dist2_xz_y(const float a[3], const float b[3]) {
+    float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return x * x + y * y + z * z;
+}
+
+static void puppet_remove(Cpu *c, int pid, uint64_t me, const char *why) {
+    Puppet *p = &puppets[pid];
+    if (!p->actor) return;
+    uint64_t a = p->actor;
+    p->actor = 0;  // (dropped before the call: the memory is reused at once)
+    if (a != me && actor_named(a, "Player")) {
+        uint64_t r = call_game(c, FN_DELETE, a, 0, 0, 0);
+        LOG("[coop-p1] player %d's puppet %llx removed (%s): %llu\n", pid, (unsigned long long)a, why, (unsigned long long)r);
+    } else
+        LOG("[coop-p1] player %d's puppet %llx already gone (%s)\n", pid, (unsigned long long)a, why);
+}
+
+static const char *puppet_actor_name(void) {
+    const char *v = getenv("LARECOMP_COOP_PUPPET");
+    return v && *v ? v : "Player";
+}
+
+// One player's puppet, once a frame. want: the state to show (NULL: none).
+static void puppet_step(Cpu *c, int pid, const CoopState *want, uint64_t me, const float my_pos[3], uint64_t frame) {
+    Puppet *p = &puppets[pid];
+    const char *name = puppet_actor_name();
+    // a pending creation: put it in the world when the handle is ready (state 3), give up on 4 or after 20 s
+    if (p->handle) {
+        uint64_t obj = *p->handle;
+        uint32_t st = obj && can_read(obj, 16) ? (uint32_t)(rd64(obj) & 0xffff) : 0;
+        if (st == 3) {
+            uint64_t a = call_game(c, FN_PLACE, (uint64_t)(uintptr_t)p->handle, 1, 0, 0);
+            LOG("[coop-p1] player %d's puppet placed: %llx (frame %llu, %llu frames after the request)\n", pid,
+                (unsigned long long)a, (unsigned long long)frame, (unsigned long long)(frame - p->asked_at));
+            handle_free(p->handle);
+            p->handle = NULL;
+            p->actor = a;
+            if (a && !want) puppet_remove(c, pid, me, "no longer wanted when it arrived");
+        } else if (st == 4 || frame - p->asked_at > 600) {
+            LOG("[coop-p1] player %d's puppet not created (handle state %u after %llu frames)\n", pid, st,
+                (unsigned long long)(frame - p->asked_at));
+            if (st == 4) handle_free(p->handle);  // (a handle still loading stays busy: the game may write it later)
+            p->handle = NULL;
+            p->retry_at = frame + 300;
+        }
+        return;
+    }
+    if (p->actor && !actor_named(p->actor, name)) {
+        LOG("[coop-p1] player %d's puppet %llx is gone (the game removed it)\n", pid, (unsigned long long)p->actor);
+        p->actor = 0;
+        p->retry_at = frame + 30;
+    }
+    if (!want) {
+        puppet_remove(c, pid, me, "player left");
+        return;
+    }
+    float d2 = dist2_xz_y(want->pos, my_pos);
+    if (p->actor && d2 > PUPPET_FAR * PUPPET_FAR) {
+        puppet_remove(c, pid, me, "too far");
+        p->retry_at = frame + 60;
+        return;
+    }
+    if (!p->actor) {
+        if (frame < p->retry_at || d2 > PUPPET_NEAR * PUPPET_NEAR) return;
+        uint64_t *h = handle_take();
+        if (!h) return;
+        if (!create_actor(c, name, want->pos, want->yaw, h)) {
+            LOG("[coop-p1] player %d's puppet: the creation refused \"%s\"\n", pid, name);
+            handle_free(h);
+            p->retry_at = frame + 300;
+            return;
+        }
+        p->handle = h, p->asked_at = frame;
+        memcpy(p->shown, want->pos, sizeof p->shown), p->shown_yaw = want->yaw;
+        LOG("[coop-p1] player %d's puppet asked for (\"%s\" at %.1f %.1f %.1f, frame %llu)\n", pid, name, want->pos[0],
+            want->pos[1], want->pos[2], (unsigned long long)frame);
+        return;
+    }
+    // ease toward the player's state (it comes 20 times a second; the game draws 30); jump when far
+    if (dist2_xz_y(p->shown, want->pos) > 8.0f * 8.0f) memcpy(p->shown, want->pos, sizeof p->shown), p->shown_yaw = want->yaw;
+    for (int i = 0; i < 3; i++) p->shown[i] += (want->pos[i] - p->shown[i]) * 0.5f;
+    float dy = fmodf(want->yaw - p->shown_yaw + 540.0f, 360.0f) - 180.0f;
+    p->shown_yaw = fmodf(p->shown_yaw + dy * 0.5f + 540.0f, 360.0f) - 180.0f;
+    set_transform(c, p->actor, p->shown, p->shown_yaw);
+}
+
+// LARECOMP_COOP_GHOST=<frames> (dev, one phone): a pretend player (the last id) replays our own state that many frames
+// late (default 45: 1.5 s), 2 m to our Link's right - a puppet that follows our Link, without a network.
+#define GHOST_PID (COOP_MAX_PLAYERS - 1)
+static int ghost_delay(void) {
+    static int d = -1;
+    if (d < 0) d = getenv("LARECOMP_COOP_GHOST") ? atoi(getenv("LARECOMP_COOP_GHOST")) : 0;
+    if (d > 255) d = 255;
+    return d;
+}
+
+static void players_step(Cpu *c, uint64_t frame, bool probe_now) {
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    nr = kernel_data_regions(ra, rs, 16384);
+    static uint64_t me_was;
+    static char map[64];
+    static uint32_t area;
+    static float last_pos[3], speed;
+    uint64_t me = own_player();
+    if (me != me_was) {
+        LOG("[coop-p1] frame %llu: our Link %llx%s\n", (unsigned long long)frame, (unsigned long long)me, me ? "" : " (none: not in the world)");
+        if (!me)  // (a load: the game drops its actors, the puppets with them)
+            for (int i = 0; i < COOP_MAX_PLAYERS; i++) puppets[i].actor = 0;
+        me_was = me;
+    }
+    if (me && (frame % 15 == 0 || !area)) {
+        char now[64];
+        map_name(now, sizeof now);
+        if (strcmp(now, map)) {
+            LOG("[coop-p1] frame %llu: map \"%s\"\n", (unsigned long long)frame, now);
+            memcpy(map, now, sizeof map);
+            area = map[0] ? crc32_text(map) : 0;
+        }
+    }
+    CoopState st;
+    memset(&st, 0, sizeof st);
+    float my_pos[3] = {0};
+    if (me && area) {
+        memcpy(my_pos, (const void *)(uintptr_t)(me + 0x2b4), 12);
+        if (isfinite(my_pos[0]) && isfinite(my_pos[1]) && isfinite(my_pos[2])) {
+            float dx = my_pos[0] - last_pos[0], dz = my_pos[2] - last_pos[2], v = sqrtf(dx * dx + dz * dz) * 30.0f;
+            speed = v < 1000 ? speed * 0.7f + v * 0.3f : 0;
+            memcpy(last_pos, my_pos, sizeof last_pos);
+            memcpy(st.pos, my_pos, sizeof st.pos);
+            st.yaw = yaw_of(me);
+            if (!isfinite(st.yaw)) st.yaw = 0;
+            st.speed = speed;
+            st.area = area;
+            st.flags = COOP_FLAG_IN_WORLD;
+        }
+    }
+    coop_net_set_local(&st);
+
+    // the others: each one heard of within 3 s, in the world, on our map
+    uint32_t heard = coop_net_players(3.0);
+    int my_id = coop_net_my_id();
+    static CoopState ghost_ring[256];
+    int gd = ghost_delay();
+    if (gd) ghost_ring[frame & 255] = st;
+    for (int pid = 0; pid < COOP_MAX_PLAYERS; pid++) {
+        if (pid == my_id) continue;
+        CoopState r, *want = NULL;
+        double age = 0;
+        if (gd && pid == GHOST_PID) {
+            if (frame > (uint64_t)gd) {
+                r = ghost_ring[(frame - gd) & 255];
+                float s = sinf(r.yaw * (3.14159265f / 180.0f)), co = cosf(r.yaw * (3.14159265f / 180.0f));
+                r.pos[0] += 2.0f * co, r.pos[2] -= 2.0f * s;  // (the rotation's first column: the right side)
+                want = &r;
+            }
+        } else if (heard & (1u << pid)) {
+            coop_net_view(pid);
+            if (coop_net_get_remote(&r, &age)) want = &r;
+            coop_net_view(-1);
+        }
+        if (want && (!me || !area || !(want->flags & COOP_FLAG_IN_WORLD) || want->area != area)) want = NULL;
+        if (!me) {  // not in the world: nothing to show, and the actors are the game's to drop
+            if (puppets[pid].handle) puppet_step(c, pid, NULL, 0, my_pos, frame);
+            continue;
+        }
+        puppet_step(c, pid, want, me, my_pos, frame);
+        if (probe_now && (want || puppets[pid].actor))
+            LOG("[coop-p1]   player %d: %s at %.1f %.1f %.1f yaw %.0f (%.2f s old); puppet %llx%s\n", pid,
+                want ? "on our map" : "away", want ? want->pos[0] : 0, want ? want->pos[1] : 0, want ? want->pos[2] : 0,
+                want ? want->yaw : 0, age, (unsigned long long)puppets[pid].actor, puppets[pid].handle ? " (asked)" : "");
+    }
+    if (probe_now)
+        LOG("[coop-p1] me %llx at %.1f %.1f %.1f yaw %.0f speed %.1f, map \"%s\" (%08x)\n", (unsigned long long)me, st.pos[0],
+            st.pos[1], st.pos[2], st.yaw, st.speed, map, area);
+}
+
+// The network stopped (the menu's Leave room): every puppet goes, and pending creations are left to finish into nothing.
+static void puppets_off(Cpu *c, uint64_t frame) {
+    bool any = false;
+    for (int i = 0; i < COOP_MAX_PLAYERS; i++) any |= puppets[i].actor || puppets[i].handle;
+    if (!any) return;
+    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+    nr = kernel_data_regions(ra, rs, 16384);
+    uint64_t me = own_player();
+    float none[3] = {0};
+    for (int i = 0; i < COOP_MAX_PLAYERS; i++) puppet_step(c, i, NULL, me, none, frame);
+}
+
 // Once per game frame, on the game's main thread (native.c).
 void rt_coop_frame(Cpu *c) {
-    (void)c;
-    if (g_game_version != GAME_V_143 || !rt_coop_wanted()) return;
+    if (g_game_version != GAME_V_143) return;
+    static uint64_t game_frames;  // (every frame, co-op on or off: the puppets' timers)
+    game_frames++;
+    if (!rt_coop_wanted() && !coop_net_on()) {  // (the environment, or a room from the menu: ui/coop_menu.mm)
+        puppets_off(c, game_frames);
+        return;
+    }
     static int probe = -1;
     if (probe < 0) probe = env_on("LARECOMP_COOP_PROBE");
     static uint64_t frames, window_start, window_frames;
     uint64_t now = plat_now_ns();
     frames++;
-    if (frames == 1) LOG("[coop] first game frame on thread %ld (TOTK 1.4.3, P0)\n", thread_id());
+    if (frames == 1) LOG("[coop] first game frame on thread %ld (TOTK 1.4.3, P1)\n", thread_id());
     net_start_once();
     scan_point(frames);
     peek_poll(frames);
@@ -700,15 +1035,14 @@ void rt_coop_frame(Cpu *c) {
     if (gd < 0) gd = env_on("LARECOMP_COOP_GDSTR");
     if (gd && (frames == 2000 || frames == 2600)) gdstr_dump(frames);
 
-    // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
-    // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).
-    CoopState me;
-    memset(&me, 0, sizeof me);
-    coop_net_set_local(&me);
-
     if (!window_start) window_start = now;
     window_frames++;
-    if (probe && now - window_start >= 1000000000ull) {
+    bool probe_now = probe && now - window_start >= 1000000000ull;
+
+    // Our state (sent 20 times a second by the network thread) and the others' puppets (P1)
+    players_step(c, game_frames, probe_now);
+
+    if (probe_now) {
         double s = (double)(now - window_start) / 1e9;
         uint32_t players = coop_net_players(3.0);
         uint32_t sent = 0, received = 0;
