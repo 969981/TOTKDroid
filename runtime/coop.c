@@ -689,6 +689,7 @@ static void gdstr_dump(uint64_t frame) {
 // third column: yaw = atan2(R02, R22)); state u32 at +0x24 (2..6 alive; 7..11 going away); name at [+0x18].
 // The map: the GameData string of hash 0x1d6189da ("MainField", "OpeningField"...); its crc32 is CoopState.area, so a
 // puppet shows only for a player on the same map. Sky, surface and Depths are all "MainField": the same coordinates.
+// The title screen is "TitleScene", with a "Player" of its own (Note 12, 14/12): not the world, so no state and no puppet.
 // A puppet is a second "Player" actor (P0, 14/12): main+0x599670 asks for it, main+0x89fe48(&handle, 1) puts it in the
 // world once the handle's object is in state 3, the virtual 64 (main+0x6c9ad0) hands it a transform every frame, and
 // main+0x63baa8(actor, 0) removes it (its memory is reused at once: the pointer is dropped on the spot).
@@ -937,7 +938,7 @@ static void players_step(Cpu *c, uint64_t frame, bool probe_now) {
         if (strcmp(now, map)) {
             LOG("[coop-p1] frame %llu: map \"%s\"\n", (unsigned long long)frame, now);
             memcpy(map, now, sizeof map);
-            area = map[0] ? crc32_text(map) : 0;
+            area = map[0] && strcmp(map, "TitleScene") ? crc32_text(map) : 0;  // (the title has a Link of its own: not the world)
         }
     }
     CoopState st;
@@ -945,7 +946,8 @@ static void players_step(Cpu *c, uint64_t frame, bool probe_now) {
     float my_pos[3] = {0};
     if (me && area) {
         memcpy(my_pos, (const void *)(uintptr_t)(me + 0x2b4), 12);
-        if (isfinite(my_pos[0]) && isfinite(my_pos[1]) && isfinite(my_pos[2])) {
+        // (right after a load the actor stands at the origin for a few seconds before the save's place: not yet)
+        if (isfinite(my_pos[0]) && isfinite(my_pos[1]) && isfinite(my_pos[2]) && (fabsf(my_pos[0]) > 0.5f || fabsf(my_pos[2]) > 0.5f)) {
             float dx = my_pos[0] - last_pos[0], dz = my_pos[2] - last_pos[2], v = sqrtf(dx * dx + dz * dz) * 30.0f;
             speed = v < 1000 ? speed * 0.7f + v * 0.3f : 0;
             memcpy(last_pos, my_pos, sizeof last_pos);
@@ -987,10 +989,14 @@ static void players_step(Cpu *c, uint64_t frame, bool probe_now) {
             continue;
         }
         puppet_step(c, pid, want, me, my_pos, frame);
-        if (probe_now && (want || puppets[pid].actor))
-            LOG("[coop-p1]   player %d: %s at %.1f %.1f %.1f yaw %.0f (%.2f s old); puppet %llx%s\n", pid,
+        if (probe_now && (want || puppets[pid].actor)) {
+            float at[3] = {0, 0, 0};  // where the puppet really stands (the game's copy, after its physics)
+            uint64_t pa = puppets[pid].actor;
+            if (pa && can_read(pa + 0x2b4, 12)) memcpy(at, (const void *)(uintptr_t)(pa + 0x2b4), 12);
+            LOG("[coop-p1]   player %d: %s at %.1f %.1f %.1f yaw %.0f (%.2f s old); puppet %llx%s at %.1f %.1f %.1f\n", pid,
                 want ? "on our map" : "away", want ? want->pos[0] : 0, want ? want->pos[1] : 0, want ? want->pos[2] : 0,
-                want ? want->yaw : 0, age, (unsigned long long)puppets[pid].actor, puppets[pid].handle ? " (asked)" : "");
+                want ? want->yaw : 0, age, (unsigned long long)pa, puppets[pid].handle ? " (asked)" : "", at[0], at[1], at[2]);
+        }
     }
     if (probe_now)
         LOG("[coop-p1] me %llx at %.1f %.1f %.1f yaw %.0f speed %.1f, map \"%s\" (%08x)\n", (unsigned long long)me, st.pos[0],

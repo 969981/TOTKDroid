@@ -245,3 +245,19 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
   salas na Wi-Fi, entrar por endereço / link `totkcoop://` / convite `TOTK-...`, criar sala (porta 47100, senha vazia =
   senha aleatória), convite pela internet, jogadores com ping, remover jogador (host), sair. Não reinicia o jogo: o
   co-op roda enquanto a sala está aberta, e sair remove os bonecos.
+
+### Testes do P1 (14/12, POCO F5 + Note 12 na mesma Wi-Fi, cópias do seed-100pct-1102)
+
+- Fantasma no Note (`LARECOMP_COOP_GHOST=45`): o boneco aparece 2 m à direita do nosso Link e anda atrás dele. Dois
+  problemas achados e corrigidos: a tela de título ("TitleScene") tem um "Player" próprio (o boneco nascia na tela de
+  título) e, logo depois da carga, o nosso Link fica uns 10 s na origem (o boneco nascia em 0,0,0, saía por "longe" e
+  voltava). Agora a TitleScene não conta como mundo e uma posição a menos de 0,5 m da origem em x e z não é enviada.
+- A dois (POCO host com `TOTK_COOP_OPEN=1`, Note entra por `TOTK_COOP_PEER`): o Note virou o jogador 1 no primeiro
+  segundo, ~20 pacotes por segundo em cada sentido, sem perda que apareça no log. Cada celular criou o boneco do outro 7 a
+  9 quadros depois do pedido; nas fotos dos dois, os dois Links aparecem um em cima do outro (mesmo save, mesmo lugar).
+- O Note andou ~25 m (para a esquerda e ladeira abaixo) e o POCO recebeu cada passo: a posição real do boneco no POCO
+  (lida do ator, +0x2b4, depois da física do jogo) ficou a até 0,2 m da recebida. Três testes a dois e dois fantasmas sem
+  crash. POCO a 30 fps, Note ~10 fps (o de sempre).
+- Ainda falta, para o P2: o boneco desliza (sem animação de andar/correr), não vira para a direção recebida de forma
+  conferida nas fotos, e tem a mesma roupa do nosso Link. O menu foi compilado mas não foi aberto no celular nesses
+  testes (a rede subiu pelas variáveis de ambiente).
