@@ -188,3 +188,15 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - Então criar um ator no mundo é: main+0x599670 (pedido), esperar o handle chegar a 3, e chamar main+0x89fe48(&handle, 1).
 - Depois disso nada guarda o ator: para o boneco é preciso um vínculo (como o da ação, main+0x61aa24), ou seguir o ponteiro conferindo nome e estado.
 - Falta no P0: remover o ator, escolher o ator do boneco (um que pareça o Link), e a área atual.
+
+## P0: remover o ator (13/12, no PC; teste no celular pendente)
+
+- A ação de IA OneShotGenericDeleteThisActor (vtable main+0x37ef048, função de um disparo no slot 34, main+0x2534c54):
+  - pega o próprio ator: main+0x9a89c4(nó) = [[nó+8]+8]+0x1f8;
+  - chama main+0x63b6b0(ator, 0) ou main+0x63baa8(ator, 0), conforme um bool de entrada.
+- main+0x63baa8 é o pedido de remoção:
+  - recusa atores nos estados 7 a 11 (já saindo) ou com o bit 0x11 em +0x28;
+  - depois mexe nas filas do gerenciador de atores, como o passo que pôs a maçã no mundo.
+- main+0x63b6b0 confere [ator+0x1a8] e uma máscara; no estado 4 vai por outro caminho, senão chama main+0x63baa8.
+- Teste montado (commit f2d70421, LARECOMP_COOP_DELETE=1): 300 quadros depois de pôr a maçã no mundo, main+0x63baa8(maçã, 0); registra o estado do ator a cada 10 quadros por 120 quadros e tira capturas antes e depois.
+- 13/12 à noite o POCO ficou fora (o usuário foi dormir) e o Note 12 caiu do adb: o teste fica para o Note (script no scratchpad, note_actor.sh: entrada por LARECOMP_INPUT, cópia do save de 100%).
