@@ -153,3 +153,24 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - A vigia só de escrita (LARECOMP_WATCH_WRITES_ONLY=1) não pegou nenhuma escrita do jogo com o Link parado, por 30 s: a física não reescreve um corpo em repouso. Quem copia do corpo para o ator a cada quadro em movimento ainda não foi achado; para o co-op não é preciso, a leitura em +0x2b4 basta.
 - Log: output/coop-re/actor-1213125312.log.
 - Falta no P0: a área atual (o nome do mapa e a troca de área), e a criação e remoção de atores (para o boneco).
+
+## P0: criar atores e a área (13/12, 21:07-21:23, POCO, cópias gentest-coop-12132106/1116/1120)
+
+- A criação de atores do jogo é main+0x599670 (108 chamadores; um é a ação de IA ExecuteGenericRequestCreateActor, vtable main+0x3770d00). Argumentos, como essa ação os passa:
+  - x0: o gerenciador de atores [main+0x3ad7450];
+  - x1: aponta para {const char *nome};
+  - x2: a criação, com a posição em +0, a rotação 3x3 em +0xc e a escala em +0x30; em +0x40 um ponteiro, que o outro chamador preenche com main+0x2d027d8; zeros depois, e um byte 3 em +0x90;
+  - x3: o handle (8 bytes, que precisa durar);
+  - w4: 1; x5 a x7: 0;
+  - na pilha: um byte e duas palavras de 0.
+- Teste (LARECOMP_COOP_SPAWN=Item_Fruit_A, no quadro 2800):
+  - a chamada retorna 1;
+  - o handle fica {2, 0} e, um segundo depois, {3, ator};
+  - o ator tem o nome "Item_Fruit_A", a mesma vtable do Player (main+0x3633078), estado 3 e a posição pedida em +0x2b4.
+- Mas a maçã não aparece e não cai: o y fica 0,5 m acima do chão por 20 s.
+  - A ação de IA, nos quadros seguintes, consulta o handle (main+0xc72a00, main+0x2ae4ca0) e chama main+0x1877160(handle, ação+0x28, 1, 0) quando ele fica pronto; senão, main+0xc72a20 e main+0x2ae4d2c.
+  - Esse segundo passo deve ser o que põe o ator no mundo: é o próximo a estudar.
+  - Na saída, a ação solta o handle com main+0x97df04(handle, 1).
+- A área: a busca pelos nomes dos mapas acha 14 mil textos, quase todos tabelas de nomes. Para separar a área atual são precisos saves em áreas diferentes (superfície, Profundezas, santuário); a Ilha do Céu também é MainField. Fica para depois.
+- Cuidado: uma execução (21:10) abriu sem as variáveis, por uma corrida com o install. Carregou a pasta save/ do app (uma cópia de teste de 04/12) e não gravou os slots. O script do teste agora fecha o app antes de abrir e para se a cópia do save não estiver em uso.
+- Logs: output/coop-re/actor-1213210625.log (área + maçã), actor-1213211648.log (o ator criado), actor-1213212040.log (a posição do ator criado), shot-*.png.

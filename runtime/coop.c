@@ -329,7 +329,8 @@ static void spawn_test(Cpu *c, const char *name) {
     *(uint64_t *)(b + 0x20) = (uint64_t)(uintptr_t)nm;
     float *arg = (float *)(b + 0x28);
     const float *pos = (const float *)(uintptr_t)(g_player + 0x2b4);
-    arg[0] = pos[0] + 2.0f, arg[1] = pos[1] + 0.5f, arg[2] = pos[2];
+    const float *rot = (const float *)(uintptr_t)(g_player + 0x2c0);  // (rows; the third column is Link's forward)
+    arg[0] = pos[0] + 3.0f * rot[0], arg[1] = pos[1] + 0.5f, arg[2] = pos[2] + 3.0f * rot[8];  // (3 m to Link's side)
     arg[3] = 1, arg[7] = 1, arg[11] = 1;  // (identity rotation)
     arg[12] = 1, arg[13] = 1, arg[14] = 1;  // (scale)
     *(uint64_t *)(b + 0x28 + 0x40) = MAIN_BASE + 0x2d027d8ull;
@@ -365,9 +366,18 @@ static void actor_step(uint64_t frame, Cpu *cpu) {
             spawned = frame;
             spawn_test(cpu, sp_name);
         }
-        if (spawned && g_spawn_handle && (frame - spawned) % 60 == 0 && frame - spawned <= 600)
+        if (spawned && g_spawn_handle && (frame - spawned) % 60 == 0 && frame - spawned <= 600) {
+            uint64_t o = rd64(g_spawn_handle + 8);
             LOG("[coop-spawn] frame %llu: handle %llx -> %llx %llx\n", (unsigned long long)frame, (unsigned long long)g_spawn_handle,
-                (unsigned long long)rd64(g_spawn_handle), (unsigned long long)rd64(g_spawn_handle + 8));
+                (unsigned long long)rd64(g_spawn_handle), (unsigned long long)o);
+            if (frame - spawned == 120 && o) peek_dump(o, 0x80);
+            uint64_t a = o;  // (the handle's second word is the actor itself, 13/12)
+            if (a && can_read(a + 0x2b4, 12)) {
+                const float *q = (const float *)(uintptr_t)(a + 0x2b4);
+                const char *nm = can_read(rd64(a + 0x18), 32) ? (const char *)(uintptr_t)rd64(a + 0x18) : "?";
+                LOG("[coop-spawn]   actor %llx \"%.40s\" at %.2f %.2f %.2f\n", (unsigned long long)a, nm, q[0], q[1], q[2]);
+            }
+        }
         static uint64_t nudged;  // LARECOMP_COOP_ACTOR_NUDGE=1: once, 10 s after the actor is found, x += 2 m at +0x2b4
         if (!nudged && frame > 2400 && env_on("LARECOMP_COOP_ACTOR_NUDGE") && can_read(g_player + 0x2b4, 12)) {
             nudged = frame;
