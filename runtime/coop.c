@@ -642,6 +642,43 @@ static void area_step(uint64_t frame) {
     if (np) scan_chains(pts, np, ra, rs, nr);
 }
 
+// ---- P0 area, second try (dev only): LARECOMP_COOP_GDSTR=1. The game keeps its string flags in the GameData manager
+// ([[main+0x395dff0]]); main+0x5ff61c(mgr, &out, hash) reads one (14/12, from the caller at main+0x72ca94 that compares the
+// result with "MainField"). Two tables, both {u32 hash, u32 index} open-addressed:
+//   mgr+0x620 (size mgr+0x62c) -> entries mgr+0x618 (count mgr+0x610), 0x108 bytes each, the text at [entry+0x68];
+//   mgr+0x680 (size mgr+0x68c) -> entries mgr+0x678 (count mgr+0x670), 0x90 bytes each, the text at [entry+0x78]+8.
+// At frames 2000 and 2600 every non-empty text is logged with its hash: saves in different places tell which follows the area.
+static void gdstr_dump(uint64_t frame) {
+    uint64_t mgr = rd64(rd64(MAIN_BASE + 0x395dff0ull));
+    if (!mgr || !can_read(mgr + 0x600, 0x90)) { LOG("[coop-gd] frame %llu: no GameData manager\n", (unsigned long long)frame); return; }
+    static const struct { uint32_t ht, hs, ent, cnt, stride; int indirect; } tb[2] = {
+        {0x620, 0x62c, 0x618, 0x610, 0x108, 0}, {0x680, 0x68c, 0x678, 0x670, 0x90, 1}};
+    for (int t = 0; t < 2; t++) {
+        uint64_t ht = rd64(mgr + tb[t].ht), ent = rd64(mgr + tb[t].ent);
+        uint32_t hs = *(const uint32_t *)(uintptr_t)(mgr + tb[t].hs), cnt = *(const uint32_t *)(uintptr_t)(mgr + tb[t].cnt);
+        int shown = 0;
+        LOG("[coop-gd] frame %llu: table %d, %u slots, %u entries\n", (unsigned long long)frame, t, hs, cnt);
+        if (!ht || !ent || hs > 1000000 || !can_read(ht, (uint64_t)hs * 8)) continue;
+        for (uint32_t i = 0; i < hs && shown < 400; i++) {
+            uint32_t h = *(const uint32_t *)(uintptr_t)(ht + i * 8ull), ix = *(const uint32_t *)(uintptr_t)(ht + i * 8ull + 4);
+            if (!h || ix >= cnt) continue;
+            uint64_t e = ent + (uint64_t)ix * tb[t].stride, s;
+            s = tb[t].indirect ? rd64(e + 0x78) : rd64(e + 0x68);
+            if (tb[t].indirect && s) s += 8;
+            if (!s || !can_read(s, 64)) continue;
+            const char *p = (const char *)(uintptr_t)s;
+            if (!p[0]) continue;
+            char txt[65];
+            int m = 0;
+            while (m < 64 && p[m] >= 0x20 && p[m] < 0x7f) txt[m] = p[m], m++;
+            txt[m] = 0;
+            if (!m) continue;
+            LOG("[coop-gd] t%d %08x \"%s\"\n", t, h, txt);
+            shown++;
+        }
+    }
+}
+
 // Once per game frame, on the game's main thread (native.c).
 void rt_coop_frame(Cpu *c) {
     (void)c;
@@ -659,6 +696,9 @@ void rt_coop_frame(Cpu *c) {
     watch_step(frames);
     actor_step(frames, c);
     area_step(frames);
+    static int gd = -1;
+    if (gd < 0) gd = env_on("LARECOMP_COOP_GDSTR");
+    if (gd && (frames == 2000 || frames == 2600)) gdstr_dump(frames);
 
     // Our state (20 times a second by the network thread): nothing to send yet. P0 still has to find the player's
     // position, facing and area in 1.4.3; until then the others only learn that we are here (names, ping).
