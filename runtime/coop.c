@@ -391,7 +391,23 @@ static void actor_step(uint64_t frame, Cpu *cpu) {
             LOG("[coop-spawn] frame %llu: placed: main+89fe48 returned %llx (handle's actor %llx), handle now %llx\n",
                 (unsigned long long)frame, (unsigned long long)g_spawned_actor, (unsigned long long)want, (unsigned long long)g_spawn_handle);
         }
-        if (g_spawned_actor && (frame - spawned) % 30 == 0 && frame - spawned <= 900 && can_read(g_spawned_actor + 0x2b4, 12)) {
+        // LARECOMP_COOP_DELETE=1: 300 frames after it entered the world, the actor's delete request, main+0x63baa8(actor, 0)
+        // (what the AI action OneShotGenericDeleteThisActor reaches: main+0x2534c54 -> 0x63baa8 or 0x63b6b0, 13/12).
+        static uint64_t placed_at, deleted_at;
+        if (g_spawned_actor && !placed_at) placed_at = frame;
+        if (g_spawned_actor && !deleted_at && frame >= placed_at + 300 && env_on("LARECOMP_COOP_DELETE")) {
+            deleted_at = frame;
+            uint32_t st = *(const uint32_t *)(uintptr_t)(g_spawned_actor + 0x24);
+            LOG("[coop-spawn] frame %llu: deleting the apple %llx (state %u)\n", (unsigned long long)frame, (unsigned long long)g_spawned_actor, st);
+            uint64_t r = call_game(cpu, MAIN_BASE + 0x63baa8ull, g_spawned_actor, 0, 0, 0);
+            LOG("[coop-spawn] main+63baa8 returned %llx, state now %u\n", (unsigned long long)r, *(const uint32_t *)(uintptr_t)(g_spawned_actor + 0x24));
+        }
+        if (deleted_at && frame > deleted_at && frame - deleted_at <= 120 && (frame - deleted_at) % 10 == 0 && can_read(g_spawned_actor, 0x30)) {
+            const char *nm = can_read(rd64(g_spawned_actor + 0x18), 16) ? (const char *)(uintptr_t)rd64(g_spawned_actor + 0x18) : "?";
+            LOG("[coop-spawn] frame %llu: after delete: vtable %llx, name \"%.20s\", state %u\n", (unsigned long long)frame,
+                (unsigned long long)rd64(g_spawned_actor), nm, *(const uint32_t *)(uintptr_t)(g_spawned_actor + 0x24));
+        }
+        if (g_spawned_actor && !deleted_at && (frame - spawned) % 30 == 0 && frame - spawned <= 900 && can_read(g_spawned_actor + 0x2b4, 12)) {
             const float *q = (const float *)(uintptr_t)(g_spawned_actor + 0x2b4);
             LOG("[coop-spawn] frame %llu: apple %.2f %.2f %.2f, state %u\n", (unsigned long long)frame, q[0], q[1], q[2],
                 *(const uint32_t *)(uintptr_t)(g_spawned_actor + 0x24));
