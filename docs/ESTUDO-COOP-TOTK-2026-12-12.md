@@ -209,3 +209,19 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - Então remover um ator criado é main+0x63baa8(ator, 0). Depois disso o ponteiro não vale mais: o boneco precisa largar o ponteiro na mesma hora, e nunca ler o ator depois de pedir a remoção.
 - Log: output/coop-re/note-actor-1214032115.log, note-shot-1214032115-{pre,a,b}.png.
 - Falta no P0: escolher o ator do boneco (um que pareça o Link) e a área atual.
+
+## P0: o boneco e a área (14/12 05:19-05:29, Note 12, cópias gentest-coop-1214051819 e -1214052326)
+
+- O boneco: o romfs não tem um ator pronto com o modelo do Link. Os nomes com "Link" são cenário, crina de cavalo e animações de demo, e os Mannequin_* são só peças de armadura. O SavageWind (BOTW) montou um ator próprio, Dm_CoopLinkE.
+- Teste: pedir ao jogo um segundo "Player" pela mesma criação da maçã (main+0x599670, depois main+0x89fe48(&handle, 1)).
+  - Criado no quadro 2820 e posto no mundo no 2880, com o estado indo de 3 para 4.
+  - Caiu 1,7 m até o chão e ficou parado.
+  - Aparece na tela como um segundo Link, de pé, com outra roupa (note-shot-1214051819-a.png). O jogo seguiu sem erro, e a câmera e o controle continuaram com o Link do jogador.
+  - Então o boneco do P1 pode ser um segundo "Player". Falta ver se ele lê o controle, se a roupa pode ser trocada e se a animação pode ser comandada.
+- A área: LARECOMP_COOP_GDSTR=1 lista os textos do GameData (main+0x5ff61c, duas tabelas; ver o comentário em coop.c).
+  - O texto de hash 0x1d6189da é o mapa atual: "MainField" no save de 100% e "OpeningField" no seed-depths-1113, que na verdade está na caverna do começo, sob o castelo.
+  - Esse é o texto que main+0x72ca94 compara com "MainField".
+  - O texto de hash 0xf74e0e8e parece ser a sub-área ou a última masmorra: "Dungeon080" e "HyruleCastleUnderground".
+  - Céu, superfície e Profundezas devem ficar todos em MainField: dentro dele, a altura separa um do outro.
+  - Falta conferir com um save dentro de um santuário.
+- Logs: output/coop-re/note-actor-1214051819.log (boneco + textos da superfície), note-actor-1214052326.log (textos do OpeningField).
