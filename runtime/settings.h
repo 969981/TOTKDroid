@@ -16,6 +16,9 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
+// Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
+// values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
+enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -35,6 +38,8 @@ typedef struct {
                          // screens, Android's default) - nvn/output_scale.c
     bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
                          // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
+    int scale_filter;    // SCALE_FILTER_*: the GPU's resize of the final image to the window when it is smaller (not with
+                         // out_display, where the display scales it; not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
