@@ -125,6 +125,13 @@ typedef struct {
     bool autoplay;       // the start screen plays by itself after a short countdown once the game is set up (a touch or
                          // a key during it stays on the start screen; ui/launcher.mm)
     char mods_off[512];  // game mods turned off (runtime/mods.c: their folder names, separated by '|')
+    // co-op (the menu's Multiplayer page, ui/coop_menu.mm): the page's rooms show while it is on; the nickname others see;
+    // the last address joined; the port and name of a room this phone hosts
+    bool coop_enabled;
+    char coop_name[24];   // (COOP_NAME_LEN)
+    char coop_addr[160];
+    int coop_port;
+    char coop_room[24];
 } Settings;
 
 extern Settings g_settings;

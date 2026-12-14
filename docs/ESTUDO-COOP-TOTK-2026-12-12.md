@@ -225,3 +225,39 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
   - Céu, superfície e Profundezas devem ficar todos em MainField: dentro dele, a altura separa um do outro.
   - Falta conferir com um save dentro de um santuário.
 - Logs: output/coop-re/note-actor-1214051819.log (boneco + textos da superfície), note-actor-1214052326.log (textos do OpeningField).
+
+## P1: estado na rede, bonecos e o menu (14/12, branch coop-p1)
+
+- O nosso Link sem busca na memória: `[[main+0x3ad7528] + 0x330]` aponta para o ator "Player". As cadeias para o ator
+  foram as mesmas 11 em todos os logs do P0 (POCO e Note 12, cinco runs); o código confere vtable, nome e estado e tenta
+  `[[main+0x3ada570] + 0xa0]` e `[[main+0x3adb2b0] + 0x288]` se a primeira falhar.
+- O estado enviado 20 vezes por segundo (o `CoopState` do BOTW, sem mudar o protocolo): posição (+0x2b4), direção
+  (yaw = atan2(R02, R22) das linhas da rotação), velocidade no chão, `COOP_FLAG_IN_WORLD` e a área = crc32 do mapa (o
+  texto do GameData de hash 0x1d6189da, lido direto da tabela, sem chamar o jogo). O app em segundo plano já zera a área
+  no `coop_net.c` (herdado do BOTW).
+- O boneco de cada jogador no mesmo mapa e a menos de 250 m: um segundo "Player" (criação + `main+0x89fe48`), levado
+  todo quadro até a posição recebida (suavizada pela metade a cada quadro, salto acima de 8 m) pela virtual 64. Sai
+  quando o jogador some (3 s sem pacote), troca de mapa, passa de 320 m ou a rede para (`main+0x63baa8`, ponteiro largado
+  na hora). Numa carga (o nosso Link some) os ponteiros são esquecidos sem remover: o jogo já tirou os atores.
+- Teste num celular só: `LARECOMP_COOP_GHOST=<quadros>` cria um jogador de mentira que repete o nosso estado com atraso,
+  2 m à direita.
+- Menu Multiplayer (`runtime/ui/coop_menu.mm`, aba 11): o do BOTW sem voz, sem modo PC e sem o mundo do host. Apelido,
+  salas na Wi-Fi, entrar por endereço / link `totkcoop://` / convite `TOTK-...`, criar sala (porta 47100, senha vazia =
+  senha aleatória), convite pela internet, jogadores com ping, remover jogador (host), sair. Não reinicia o jogo: o
+  co-op roda enquanto a sala está aberta, e sair remove os bonecos.
+
+### Testes do P1 (14/12, POCO F5 + Note 12 na mesma Wi-Fi, cópias do seed-100pct-1102)
+
+- Fantasma no Note (`LARECOMP_COOP_GHOST=45`): o boneco aparece 2 m à direita do nosso Link e anda atrás dele. Dois
+  problemas achados e corrigidos: a tela de título ("TitleScene") tem um "Player" próprio (o boneco nascia na tela de
+  título) e, logo depois da carga, o nosso Link fica uns 10 s na origem (o boneco nascia em 0,0,0, saía por "longe" e
+  voltava). Agora a TitleScene não conta como mundo e uma posição a menos de 0,5 m da origem em x e z não é enviada.
+- A dois (POCO host com `TOTK_COOP_OPEN=1`, Note entra por `TOTK_COOP_PEER`): o Note virou o jogador 1 no primeiro
+  segundo, ~20 pacotes por segundo em cada sentido, sem perda que apareça no log. Cada celular criou o boneco do outro 7 a
+  9 quadros depois do pedido; nas fotos dos dois, os dois Links aparecem um em cima do outro (mesmo save, mesmo lugar).
+- O Note andou ~25 m (para a esquerda e ladeira abaixo) e o POCO recebeu cada passo: a posição real do boneco no POCO
+  (lida do ator, +0x2b4, depois da física do jogo) ficou a até 0,2 m da recebida. Três testes a dois e dois fantasmas sem
+  crash. POCO a 30 fps, Note ~10 fps (o de sempre).
+- Ainda falta, para o P2: o boneco desliza (sem animação de andar/correr), não vira para a direção recebida de forma
+  conferida nas fotos, e tem a mesma roupa do nosso Link. O menu foi compilado mas não foi aberto no celular nesses
+  testes (a rede subiu pelas variáveis de ambiente).

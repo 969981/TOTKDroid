@@ -406,6 +406,11 @@ void settings_load(void) {
         else if (!strcmp(key, "autoplay")) g_settings.autoplay = atoi(val) != 0;
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
+        else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "coop_name")) snprintf(g_settings.coop_name, sizeof g_settings.coop_name, "%s", val);
+        else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
+        else if (!strcmp(key, "coop_port")) g_settings.coop_port = atoi(val);
+        else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
@@ -503,6 +508,11 @@ void settings_save(void) {
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "autoplay = %d\n", g_settings.autoplay);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
+    fprintf(f, "coop_enabled = %d\n", g_settings.coop_enabled);
+    fprintf(f, "coop_name = %s\n", g_settings.coop_name);
+    fprintf(f, "coop_addr = %s\n", g_settings.coop_addr);
+    fprintf(f, "coop_port = %d\n", g_settings.coop_port);
+    fprintf(f, "coop_room = %s\n", g_settings.coop_room);
     bind_settings_save(f);
     fclose(f);
 }

@@ -19,6 +19,7 @@
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "coop_menu.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -113,7 +114,7 @@ static void set_open(bool open) {
         extern int g_tab_request_ext;
         if (nfp_reader_state() == 1) g_tab_request_ext = 8;  // (the game looks for an amiibo: Controls, amiibo on top)
     }
-    else { settings_save(); osk_cancel(); g_text_busy = false; }
+    else { settings_save(); osk_cancel(); g_text_busy = false; coop_menu_leave(); }
 }
 
 static ImGuiKey key_from_scancode(SDL_Scancode sc) {
@@ -1219,6 +1220,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
 #endif
+    case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.4.3)
     }
 }
 
@@ -1234,14 +1236,14 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Quit
+    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 11, 9};  // Controls, Video, Audio, Multiplayer, Quit
 #endif
-    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
+    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT; Multiplayer: 1.4.3 only)
+        if ((i != 9 || !prelaunch) && (i != 11 || coop_menu_available())) tabs[ntabs++] = {names[i], i, true};
 #ifdef __ANDROID__
     // The TOTKDroid Zonai Mobile UI frame (design/mobile-menu-v2, ui/ui_theme.h; BOTWRecomp's v2.1 layout): the Hyrule
     // sky islands art under its gradient over the whole screen; in the safe area a header (the Zonai crest, the app's
