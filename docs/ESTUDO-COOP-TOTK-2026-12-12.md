@@ -189,7 +189,7 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - Depois disso nada guarda o ator: para o boneco é preciso um vínculo (como o da ação, main+0x61aa24), ou seguir o ponteiro conferindo nome e estado.
 - Falta no P0: remover o ator, escolher o ator do boneco (um que pareça o Link), e a área atual.
 
-## P0: remover o ator (13/12, no PC; teste no celular pendente)
+## P0: remover o ator (13/12 no PC; 14/12 03:21-03:30 no Note 12, cópia gentest-coop-1214032115)
 
 - A ação de IA OneShotGenericDeleteThisActor (vtable main+0x37ef048, função de um disparo no slot 34, main+0x2534c54):
   - pega o próprio ator: main+0x9a89c4(nó) = [[nó+8]+8]+0x1f8;
@@ -200,3 +200,12 @@ nada derivado dos arquivos do jogo distribuído, nenhum servidor nosso) e mais:
 - main+0x63b6b0 confere [ator+0x1a8] e uma máscara; no estado 4 vai por outro caminho, senão chama main+0x63baa8.
 - Teste montado (commit f2d70421, LARECOMP_COOP_DELETE=1): 300 quadros depois de pôr a maçã no mundo, main+0x63baa8(maçã, 0); registra o estado do ator a cada 10 quadros por 120 quadros e tira capturas antes e depois.
 - 13/12 à noite o POCO ficou fora (o usuário foi dormir) e o Note 12 caiu do adb: o teste fica para o Note (script no scratchpad, note_actor.sh: entrada por LARECOMP_INPUT, cópia do save de 100%).
+- Resultado no Note 12 (Mali, driver do sistema, cópia do save de 100%, entrada por LARECOMP_INPUT):
+  - maçã criada no quadro 2820 a 2 m do Link; no quadro 2880 o handle estava em 3 e main+0x89fe48 devolveu o ator;
+  - a maçã caiu e rolou ladeira abaixo (y 335,8 → 313,6; z -1331 → -1360), fora da tela;
+  - quadro 3180: main+0x63baa8(maçã, 0) devolveu 1, com o estado ainda 4;
+  - quadros 3240 e 3300: no mesmo endereço já está outro ator, "Animal_Wolf_A", estado 3, com a mesma vtable. A memória da maçã foi solta e reaproveitada pelo gerenciador: a remoção funcionou, sem erro e sem travar.
+  - As capturas não mostram nada, porque a maçã já tinha saído da tela.
+- Então remover um ator criado é main+0x63baa8(ator, 0). Depois disso o ponteiro não vale mais: o boneco precisa largar o ponteiro na mesma hora, e nunca ler o ator depois de pedir a remoção.
+- Log: output/coop-re/note-actor-1214032115.log, note-shot-1214032115-{pre,a,b}.png.
+- Falta no P0: escolher o ator do boneco (um que pareça o Link) e a área atual.
