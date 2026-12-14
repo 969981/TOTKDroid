@@ -19,6 +19,7 @@
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "coop_menu.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -113,7 +114,7 @@ static void set_open(bool open) {
         extern int g_tab_request_ext;
         if (nfp_reader_state() == 1) g_tab_request_ext = 8;  // (the game looks for an amiibo: Controls, amiibo on top)
     }
-    else { settings_save(); osk_cancel(); g_text_busy = false; }
+    else { settings_save(); osk_cancel(); g_text_busy = false; coop_menu_leave(); }
 }
 
 static ImGuiKey key_from_scancode(SDL_Scancode sc) {
@@ -578,6 +579,7 @@ extern "C" void renderer_get_scene_scale(float *sx, float *sy);  // (vulkan/text
 extern "C" void renderer_get_scale(float *sx, float *sy);        // (the final image's)
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -648,6 +650,16 @@ static void tab_display(void) {
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
             }
+        // (detailed and compact - the line shows it after the frame time - and off by default: settings.h; Frame rate
+        // only stays the number alone)
+        if (g_settings.overlay_style != 2) {
+            bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
+            if (opt_toggle("1% Low", &on, false,
+                           "The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the "
+                           "stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the "
+                           "background or a restart."))
+                g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_LOW1 : g_settings.overlay_items & ~OVERLAY_LOW1;
+        }
     }
     if (g_settings.show_fps) opt_indent(-1);
 #else
@@ -817,6 +829,34 @@ static void tab_display(void) {
                            "Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when "
                            "Output resolution has fewer lines than the screen.", false))
                 g_settings.out_display = si == 1;
+        }
+        {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter
+            static const char *filters[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1"};
+            static const int filter_id[] = {SCALE_FILTER_NEAREST, SCALE_FILTER_BILINEAR, SCALE_FILTER_BICUBIC, SCALE_FILTER_FSR1};
+            enum { NFILTER = sizeof filter_id / sizeof filter_id[0], FILTER_DEFAULT = 1 };  // (Bilinear: settings.c)
+            int fi = FILTER_DEFAULT;
+            for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
+            const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
+                             "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
+                             "text, more GPU work: about 6 ms on a Mali-G68 at 1920 x 1080 (9.3 to 8.8 fps). Nearest "
+                             "neighbor: no smoothing, hard pixels, uneven at most "
+                             "sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the sharpest, two more "
+                             "passes over the whole screen: about 1 ms of a Snapdragon 8 Elite's frame at 2560 x 1440, but "
+                             "about 18 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (9.5 to 8.1 fps). The "
+                             "3D scene's own upscale is the Upscaler's.";  // (Mali: docs/FILTROS-ESCALA-2026-12-13.md)
+            char fdm[2048];
+            // (Display at work: the menus' - the window images' - lines below the screen's, device.c swap_size)
+            bool by_display = g_screen_h_px > 0 && ImGui::GetIO().DisplaySize.y + 1 < (float)g_screen_h_px;
+            if (by_display || !vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
+                snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd),
+                         by_display ? tr("Not used with Scaling to the screen: Display - the screen's hardware scales the "
+                                         "image with its own filter.")
+                                    : tr("Not used now: the final image already has your screen's resolution."));
+                fd = fdm;
+                opt_disable_next();
+            }
+            if (opt_choice("Scaling filter", &fi, filters, NFILTER, FILTER_DEFAULT, fd, false))
+                g_settings.scale_filter = filter_id[fi];
         }
 #endif
     }
@@ -1180,6 +1220,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
 #endif
+    case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.4.3)
     }
 }
 
@@ -1195,14 +1236,14 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Quit
+    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 11, 9};  // Controls, Video, Audio, Multiplayer, Quit
 #endif
-    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
+    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT; Multiplayer: 1.4.3 only)
+        if ((i != 9 || !prelaunch) && (i != 11 || coop_menu_available())) tabs[ntabs++] = {names[i], i, true};
 #ifdef __ANDROID__
     // The TOTKDroid Zonai Mobile UI frame (design/mobile-menu-v2, ui/ui_theme.h; BOTWRecomp's v2.1 layout): the Hyrule
     // sky islands art under its gradient over the whole screen; in the safe area a header (the Zonai crest, the app's
@@ -1559,8 +1600,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
 #ifdef __ANDROID__
     if (g_settings.show_fps) {  // (the full performance overlay: ui/perf_overlay.mm)
-        extern void perf_overlay_draw(ImVec2 display, float scale);
-        perf_overlay_draw(io.DisplaySize, scale);
+        extern void perf_overlay_draw(ImVec2 display, float scale, bool menu_open);
+        perf_overlay_draw(io.DisplaySize, scale, open);
     }
 #else
     if (g_settings.show_fps) {

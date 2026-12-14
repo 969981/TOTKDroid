@@ -10,8 +10,12 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- The start screen's banner: banner/banner.json and its picture from the repository's main (ui/launcher.mm) -->
+    <!-- The start screen's banner: banner/banner.json and its picture from the repository's main (ui/launcher.mm); co-op
+         rooms (UDP, only while the player hosts or joins one; a public STUN server is asked only when an invite code is
+         made) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Co-op room discovery: receiving the hosts' UDP broadcast beacons (WifiManager.MulticastLock) -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- The game code build in the foreground with the screen off (BuildService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
