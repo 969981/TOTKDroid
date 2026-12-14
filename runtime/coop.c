@@ -315,7 +315,21 @@ static void teleport_test(Cpu *c) {
 // (+0 position, +0xc the 3x3 rotation, +0x30 scale, +0x40 a pointer the other caller fills with main+0x2d027d8, then
 // zeros up to a byte 3 at +0x90), x3 -> the handle (8 bytes, kept), w4 1, x5-x7 0, and on the stack a byte and two
 // words of 0. The structs go below the guest's stack pointer; the handle stays in coop's memory.
-static uint64_t g_spawn_handle;
+static uint64_t g_spawn_handle, g_spawned_actor;
+// A game function called from the co-op hook, on the game's thread: up to 4 arguments, the guest's registers saved
+// around the call; returns x0.
+static uint64_t call_game(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    static Cpu saved;
+    memcpy(&saved, c, sizeof saved);
+    c->sp = (c->sp - 0x100) & ~15ull;
+    c->x[0] = a0, c->x[1] = a1, c->x[2] = a2, c->x[3] = a3;
+    extern void guest_call(Cpu *c, uint64_t addr);
+    guest_call(c, fn);
+    uint64_t r = c->x[0];
+    memcpy(c, &saved, 336);
+    memcpy(c->v, saved.v, sizeof c->v);
+    return r;
+}
 static void spawn_test(Cpu *c, const char *name) {
     uint64_t mgr = rd64(MAIN_BASE + 0x3ad7450ull);
     if (!mgr) { LOG("[coop-spawn] no actor manager\n"); return; }
@@ -330,7 +344,7 @@ static void spawn_test(Cpu *c, const char *name) {
     float *arg = (float *)(b + 0x28);
     const float *pos = (const float *)(uintptr_t)(g_player + 0x2b4);
     const float *rot = (const float *)(uintptr_t)(g_player + 0x2c0);  // (rows; the third column is Link's forward)
-    arg[0] = pos[0] + 3.0f * rot[0], arg[1] = pos[1] + 0.5f, arg[2] = pos[2] + 3.0f * rot[8];  // (3 m to Link's side)
+    arg[0] = pos[0] + 2.0f * rot[0], arg[1] = pos[1] + 1.5f, arg[2] = pos[2] + 2.0f * rot[8];  // (2 m to Link's side, 1.5 m up: it should fall)
     arg[3] = 1, arg[7] = 1, arg[11] = 1;  // (identity rotation)
     arg[12] = 1, arg[13] = 1, arg[14] = 1;  // (scale)
     *(uint64_t *)(b + 0x28 + 0x40) = MAIN_BASE + 0x2d027d8ull;
@@ -366,7 +380,23 @@ static void actor_step(uint64_t frame, Cpu *cpu) {
             spawned = frame;
             spawn_test(cpu, sp_name);
         }
-        if (spawned && g_spawn_handle && (frame - spawned) % 60 == 0 && frame - spawned <= 600) {
+        // The second step (the AI action's: main+0x1877160 -> 0x89fe48): once the handle's object is in state 3 (created),
+        // main+0x89fe48(&handle, 1) takes the actor out of it - main+0x50d6bc(object, 1) calls main+0x9d5414(actor, 1, 0)
+        // first - frees the handle and returns the actor. LARECOMP_COOP_SPAWN_PLACE=0 leaves it out (the 13/12 21:20 test).
+        static int place = -1;
+        if (place < 0) place = getenv("LARECOMP_COOP_SPAWN_PLACE") ? atoi(getenv("LARECOMP_COOP_SPAWN_PLACE")) : 1;
+        if (place && spawned && !g_spawned_actor && g_spawn_handle && (rd64(g_spawn_handle) & 0xffff) == 3) {
+            uint64_t want = rd64(g_spawn_handle + 8);
+            g_spawned_actor = call_game(cpu, MAIN_BASE + 0x89fe48ull, (uint64_t)(uintptr_t)&g_spawn_handle, 1, 0, 0);
+            LOG("[coop-spawn] frame %llu: placed: main+89fe48 returned %llx (handle's actor %llx), handle now %llx\n",
+                (unsigned long long)frame, (unsigned long long)g_spawned_actor, (unsigned long long)want, (unsigned long long)g_spawn_handle);
+        }
+        if (g_spawned_actor && (frame - spawned) % 30 == 0 && frame - spawned <= 900 && can_read(g_spawned_actor + 0x2b4, 12)) {
+            const float *q = (const float *)(uintptr_t)(g_spawned_actor + 0x2b4);
+            LOG("[coop-spawn] frame %llu: apple %.2f %.2f %.2f, state %u\n", (unsigned long long)frame, q[0], q[1], q[2],
+                *(const uint32_t *)(uintptr_t)(g_spawned_actor + 0x24));
+        }
+        if (spawned && !g_spawned_actor && g_spawn_handle && (frame - spawned) % 60 == 0 && frame - spawned <= 600) {
             uint64_t o = rd64(g_spawn_handle + 8);
             LOG("[coop-spawn] frame %llu: handle %llx -> %llx %llx\n", (unsigned long long)frame, (unsigned long long)g_spawn_handle,
                 (unsigned long long)rd64(g_spawn_handle), (unsigned long long)o);
