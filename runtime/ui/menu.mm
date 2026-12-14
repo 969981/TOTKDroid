@@ -840,7 +840,7 @@ static void tab_display(void) {
                              "text, more GPU work: about 6 ms on a Mali-G68 at 1920 x 1080 (9.3 to 8.8 fps). Nearest "
                              "neighbor: no smoothing, hard pixels, uneven at most "
                              "sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the sharpest, two more "
-                             "passes over the whole screen: about 3 ms of a Snapdragon 8 Elite's frame at 3200 x 1440, but "
+                             "passes over the whole screen: about 1 ms of a Snapdragon 8 Elite's frame at 2560 x 1440, but "
                              "about 18 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (9.5 to 8.1 fps). The "
                              "3D scene's own upscale is the Upscaler's.";  // (Mali: docs/FILTROS-ESCALA-2026-12-13.md)
             char fdm[2048];
