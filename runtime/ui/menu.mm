@@ -578,6 +578,7 @@ extern "C" void renderer_get_scene_scale(float *sx, float *sy);  // (vulkan/text
 extern "C" void renderer_get_scale(float *sx, float *sy);        // (the final image's)
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -827,6 +828,34 @@ static void tab_display(void) {
                            "Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when "
                            "Output resolution has fewer lines than the screen.", false))
                 g_settings.out_display = si == 1;
+        }
+        {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter
+            static const char *filters[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1"};
+            static const int filter_id[] = {SCALE_FILTER_NEAREST, SCALE_FILTER_BILINEAR, SCALE_FILTER_BICUBIC, SCALE_FILTER_FSR1};
+            enum { NFILTER = sizeof filter_id / sizeof filter_id[0], FILTER_DEFAULT = 1 };  // (Bilinear: settings.c)
+            int fi = FILTER_DEFAULT;
+            for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
+            const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
+                             "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
+                             "text, more GPU work: about 6 ms on a Mali-G68 at 1920 x 1080 (9.3 to 8.8 fps). Nearest "
+                             "neighbor: no smoothing, hard pixels, uneven at most "
+                             "sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the sharpest, two more "
+                             "passes over the whole screen: about 3 ms of a Snapdragon 8 Elite's frame at 3200 x 1440, but "
+                             "about 18 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (9.5 to 8.1 fps). The "
+                             "3D scene's own upscale is the Upscaler's.";  // (Mali: docs/FILTROS-ESCALA-2026-12-13.md)
+            char fdm[2048];
+            // (Display at work: the menus' - the window images' - lines below the screen's, device.c swap_size)
+            bool by_display = g_screen_h_px > 0 && ImGui::GetIO().DisplaySize.y + 1 < (float)g_screen_h_px;
+            if (by_display || !vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
+                snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd),
+                         by_display ? tr("Not used with Scaling to the screen: Display - the screen's hardware scales the "
+                                         "image with its own filter.")
+                                    : tr("Not used now: the final image already has your screen's resolution."));
+                fd = fdm;
+                opt_disable_next();
+            }
+            if (opt_choice("Scaling filter", &fi, filters, NFILTER, FILTER_DEFAULT, fd, false))
+                g_settings.scale_filter = filter_id[fi];
         }
 #endif
     }
