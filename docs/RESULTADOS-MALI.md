@@ -523,9 +523,115 @@ compilador de shaders do driver (`libGLES_mali.so`, `cmpbe_v2_compile_multiple_s
 da mesma família das paradas do #141.
 
 Com as mesmas configurações (`wt_base.ini` e `pic_base.ini` diferem só no contador de fps e nos controles de toque) e
-no mesmo santuário, o Note conta ~11.400 draws por quadro e o POCO ~1.800. Os fins de pass seguem a mesma proporção
-(~248 contra ~33 por quadro). Na Ilha do Céu a diferença é de 3,4×. A causa não foi investigada. É uma pista: se o
-caminho da Mali multiplica os draws (ou só a contagem), os fins de pass do santuário se multiplicam junto.
+no mesmo santuário, o Note contou ~11.400 draws por quadro e o POCO ~1.800, com os fins de pass na mesma proporção
+(~248 contra ~33 por quadro). **Isso era a câmera, não a Mali** (16/12): as duas execuções giravam a câmera por 60
+quadros (`RSTICK_RIGHT:60`), o que dura ~12 s a 5 fps e ~2 s a 30 fps, e cada uma terminava olhando para outro
+lado. Sem girar, o POCO conta ~12.300 draws por quadro no santuário (u1: 737.691 em 2 s a 30 fps) e o Note ~12.000
+(g1, h1). O caminho da Mali não multiplica draws.
+
+### M09: barreira dentro do pass e leitura como input attachment (16/12)
+
+Na execução sem girar (g1, MaliSX2), quase todos os fins de pass do santuário vêm do `def842899cdd52aa` (126 por
+quadro) e do `ae75baa5eb9fddf8` (122). O GLSL dos dois (`LARECOMP_DUMP_FS`) lê o alvo 3 no **próprio pixel**: a
+coordenada é a posição projetada do fragmento (`v6.xy / v6.w`), e os valores lidos entram numa mistura manual com o
+decalque, que é escrita de volta no mesmo alvo (`c3`). É uma mistura programável. Entre um decalque e o
+próximo algo invalida a leitura anterior (uma barreira do jogo ou um draw que escreve o alvo sem lê-lo; não foi
+separado), por isso há um fim de pass por decalque.
+
+O interruptor novo `fbbar` (`diag14`) troca o fim de pass por uma barreira por região dentro do pass, a mesma da
+auto-dependência que o render pass já tem. A leitura continua sendo de textura e continua indefinida. O que se mede é o
+custo da barreira:
+
+| Execução | Driver | Sem `fbbar` | Com `fbbar` | Diferença | Fins de pass por quadro |
+|---|---|---|---|---|---|
+| b1 | r32p1 | 4,28 fps | 7,44 fps | **+73,6%** | 214,6 → 0 |
+| b2 | MaliSX2 | 5,59 fps | 8,31 fps | **+48,7%** | 218,4 → 0 |
+
+- A barreira por região quase não custa nada na Mali: o ganho é o mesmo do `fbnobreak` (+73%), que não põe barreira
+  nenhuma.
+- Os passes por quadro caem de ~370 para ~162.
+- Isso mostra o caminho certo: ler o alvo como **input attachment** (`subpassLoad`) no mesmo subpass, depois dessa
+  barreira. É Vulkan 1.0 e funciona no r32p1, que não tem nenhuma das extensões de leitura no lugar. A Mali lê o pixel
+  do próprio tile.
+- Implementado como `LARECOMP_FEEDBACK_INPUT_ATT=1`, desligado por padrão (seção a seguir).
+
+Perfis de um quadro sem girar a câmera (`LARECOMP_GPUPROF_AT`): h1 no Note (r32p1) e u1 no POCO (Turnip),
+guardados em `note10/out/h1` e `poco14/out/u1` para comparar passe a passe.
+
+### M09: leitura como input attachment (`LARECOMP_FEEDBACK_INPUT_ATT=1`, 16/12)
+
+Experimental e desligada por padrão. Só age com render passes clássicos (sem dynamic rendering), isto é, na Mali;
+no Turnip não faz nada.
+
+Como funciona:
+- onde `resolve_feedback` terminaria o pass porque um shader de fragmento lê um alvo de cor que o pass já
+  escreveu, o draw recebe uma **variante** do programa;
+- a variante tem o GLSL reescrito (`glsl_input_att.h`): `uniform sampler2D tN` vira
+  `subpassInput tN` com `input_attachment_index` = o alvo, e cada `texture(tN, ...)` vira `subpassLoad(tN)`;
+- antes do draw vai uma barreira por região (`COLOR_ATTACHMENT_WRITE` → `INPUT_ATTACHMENT_READ`), dentro do pass;
+- os render passes do jogo (e os de compatibilidade das pipelines do jogo) declaram cada alvo de cor também como input
+  attachment, em layout GENERAL; os da swapchain não;
+- a variante é traduzida e compilada em segundo plano (sem `.smeta`, sem prewarm); até ficar pronta, o pass termina
+  como antes;
+- a variante pega até 4 alvos por draw; recusa profundidade, estágio de vértice, textura que não é 2D simples e
+  qualquer outro uso de `tN` (`textureLod`, `texelFetch`...): nesses casos o pass termina como antes, com uma linha
+  no log;
+- depois que um draw do pass leu um alvo pela variante, uma leitura amostrada desse alvo no mesmo pass termina o pass
+  (a memória não tem as escritas do pass).
+
+Resultado no santuário (Note, `LARECOMP_AB=60:inatt`, câmera girando como em b1/b2):
+
+| Execução | APK | Driver | Sem | Com | Diferença | Fins de pass por quadro |
+|---|---|---|---|---|---|---|
+| i1 | diag15 (até 2 alvos) | r32p1 | 4,33 fps | 5,16 fps | +19,4% | 215,6 → 117,0 |
+| i2 | diag15 | MaliSX2 | 5,22 fps | 5,54 fps | +6,1% | 217,5 → 116,6 |
+| **i3** | **diag16** (até 4 alvos) | **r32p1** | **4,11 fps** | **7,24 fps** | **+76,2%** | **227,9 → 2,0** |
+| **i4** | **diag16** | **MaliSX2** | **5,59 fps** | **7,68 fps** | **+37,4%** | **217,1 → 2,0** |
+
+- Na diag15 o decalque `def842899cdd52aa` lia 3 alvos do pass (1, 3 e 5) e ficava sem variante; a diag16 aceita até 4.
+- Com a câmera parada (v2, capturas a cada 100 quadros), 7,0 fps contra 3,9 sem a opção (v0).
+- Imagem: as capturas de v0 (sem) e v1/v2 (com) nos quadros 1300–1600 diferem em 0,1–2% dos pixels, a mesma ordem da
+  diferença entre duas execuções sem a opção (animação e névoa). Lado a lado não se vê diferença no chão nem nos
+  decalques.
+- Uns 6 shaders raros são recusados (`t2 is used other than as texture(t2, ...)`) e um lê a profundidade: sobram ~2 fins
+  de pass por quadro.
+- Com a opção desligada (d0, diag16, r32p1), tudo como antes: 3,9 fps e os mesmos ~215 fins de pass por quadro.
+- Correção no caminho: na diag15 as pipelines da apresentação eram feitas contra um render pass de compatibilidade com
+  input attachments, e os passes da swapchain (COLOR_ATTACHMENT_OPTIMAL) não os têm. Pela especificação isso é
+  incompatível; a Mali não reclamou. A diag16 separa os dois (`vk_rp_compat_ex` / `vk_begin_rendering_ex`).
+
+Limites:
+- A reescrita supõe que o shader lê o **próprio pixel**. Os shaders que ganharam variante no santuário leem pela
+  posição projetada do fragmento. Outro shader que lesse um alvo do próprio pass em outra coordenada (um desfoque, por
+  exemplo) ficaria errado com a opção ligada. O log lista cada variante criada (`a variant reading ...`).
+- Dentro de um mesmo draw, triângulos que se sobrepõem não têm ordem garantida na leitura sem
+  `VK_EXT_rasterization_order_attachment_access` (o MaliSX2 tem; não é usada). Na prática a Mali ordena.
+- Só o santuário havia sido medido inicialmente; em 16/12 à tarde a validação foi estendida para **Mundo**, **Ilha do
+  Céu**, **Profundezas** (Note, `diag16`, câmera parada no A/B `LARECOMP_AB=60:inatt`) e **POCO** (Turnip V37):
+
+| Execução | Cena | Driver | Sem | Com | Diferença | Fins de pass por quadro |
+|---|---|---|---|---|---|---|
+| `m09_w_ab_sys` | Mundo (`seed-100pct-1102`) | r32p1 | 5,68 fps | 5,83 fps | +2,7% | 9,6 → 3,3 |
+| `m09_sky_ab_sys` | Ilha do Céu (`seed-sky-1102`) | r32p1 | 6,81 fps | 7,07 fps | +3,7% | 9,3 → 2,9 |
+| `m09_dep_ab_sys` | Profundezas (`seed-depths-1113`) | r32p1 | 9,58 fps | 9,50 fps | −0,9% | 3,0 → 2,0 |
+| `m09_dep_ab_sx2` | Profundezas (`seed-depths-1113`) | MaliSX2 | 9,83 fps | 9,40 fps | −4,4% | 3,0 → 2,0 |
+
+- **Protocolo M04 no Mundo com a opção (`m09_w_prot_sys`, r32p1, 240 s):** giro de câmera, mapa (MINUS), inventário
+  (PLUS) e 3 ciclos da cortina de notificações aos 195 s; 5,9 fps, sem recriação de swapchain e sem erros.
+- **Imagens (`m09_w_prot_sys`, `m09_sky_img_sys`, `m09_dep_img_sys`):** Mundo, mapa, inventário (fundo borrado),
+  Jardim do Tempo na Ilha do Céu e Profundezas renderizaram limpos, sem artefatos.
+- **Rodada longa de 20 min com a opção (`m09_l20_sys`, r32p1, 1260 s, `L20MOVE`, 8.643 quadros, 39 variantes):**
+  - 2–4 min: 6,24 fps (pior quadro 433 ms);
+  - 4–22 min, de 2 em 2 min: 6,17–6,70 fps, pior quadro 180–313 ms (180–198 ms nos últimos 12 min);
+  - `gpu mem` estabilizada em 2144 MB, sem crescimento, sem crash e sem recriação de swapchain (mesma parada de 20,8 s
+    no carregamento inicial pelo compilador do r32p1, #141, já vista na L20 base).
+- **Verificação estática de UV (análise dos `.glsl` despejados):** todos os decalques aceitos no santuário
+  (`def842899cdd52aa`, `ae75baa5eb9fddf8`, `4ffa981dc072b2da`, `b7648c734a55726f`) calculam a coordenada como
+  `v6.xy * (1.0 / v6.w)` (varying projetado vindo do vertex shader, não `gl_FragCoord.xy`). Provar "próprio pixel"
+  estaticamente exigiria cruzar fluxo de dados entre VS e FS; sem isso, a opção permanece experimental e desligada por
+  padrão até validação em outras GPUs Mali (logs de jogadores).
+- **POCO (Turnip V37, `poco15/w1`, `diag16` com os padrões, santuário, 150 s):** 30,0 fps estáveis, 0 skipped, sem
+  erros (opção desligada por padrão e sem efeito com dynamic rendering).
 
 ### Blocos escuros no chão do santuário (Adreno, Turnip)
 
@@ -640,11 +746,11 @@ Pela tabela do TODO, lida para as Mali em geral e não só para o G68:
 1a. **M09: os fins de pass do santuário são o maior custo achado nesta rodada.** São ~200–250 por quadro no Note,
    todos de dois shaders de decalque lendo o alvo de cor 3. Custam ~42% do quadro no r32p1 (4,1 → 7,1 fps quando
    desligados, de forma insegura). Cópias no lugar deles custam ainda mais (−32% / −70%). No mundo são ~14 por quadro
-   e não pesam. Caminhos para tirar sem quebrar a imagem:
-   - nos drivers com rasterization-order access e local read (MaliSX2, Turnip), ler o alvo 3 como input attachment
-     nesses dois shaders, se a leitura for do próprio pixel;
-   - no r32p1, que não tem nenhuma das extensões, só agrupando ou reordenando os draws;
-   - antes de tudo, entender por que o Note conta ~6× mais draws (e fins de pass) por quadro que o POCO na mesma cena.
+   e não pesam. **Atualização de 16/12:** a leitura do próprio pixel como input attachment, depois de uma barreira por
+   região, é Vulkan 1.0 e funciona também no r32p1. Implementada como `LARECOMP_FEEDBACK_INPUT_ATT=1` (desligada):
+   fins de pass 228 → 2 por quadro, **+76% no r32p1 e +37% no MaliSX2** no santuário, imagem igual. Os "6× mais
+   draws" do Note eram a câmera apontando para outro lado, não a Mali. Próximos passos: medir no mundo, nas
+   Profundezas e em outros santuários; testar numa Mali de outra geração; então decidir se vira padrão na Mali.
 2. **M06 e M07 ficam adiados para todas as Mali.** Na Ilha do Céu, os BC shadows continuam só na abertura, e a
    conversão na CPU fica em ~1% do quadro (pior janela ~8%). Levar a conversão para a GPU (M07) poria trabalho numa
    GPU que já é o limite no G68 e nas Mali pequenas.
@@ -686,7 +792,8 @@ e precisa ser conferida em outro driver da ARM antes de virar trabalho.
 | `LARECOMP_BC3_ASTC=1` (experimental, M05) | desligado | BC3 como ASTC 4×4 em vez de RGBA8 |
 | `LARECOMP_VK_DIVISOR_EXPAND=1` (experimental, M08) | desligado | streams com divisor acima de 1 sem extensão: expandidos por draw |
 | `LARECOMP_BREAK_TRACE=1` (diagnóstico) | desligado | linha `[break]` a cada 2 s: os fins de pass por leitura no lugar, por shader de fragmento e alvo |
-| `LARECOMP_AB=<quadros>:fbnobreak` / `:dcopy` (testes) | — | alterna no meio da execução: ler no lugar sem terminar o pass (inseguro) / copiar a profundidade em vez de terminar o pass |
+| `LARECOMP_FEEDBACK_INPUT_ATT=1` (experimental, M09) | desligado | render passes clássicos (Mali): um alvo de cor que o pass escreveu é lido como input attachment, sem terminar o pass |
+| `LARECOMP_AB=<quadros>:fbnobreak` / `:dcopy` / `:fbbar` / `:inatt` (testes) | — | alterna no meio da execução: ler no lugar sem terminar o pass (inseguro) / copiar a profundidade em vez de terminar o pass / barreira por região em vez de terminar o pass (leitura ainda indefinida; mede a barreira) / com `LARECOMP_FEEDBACK_INPUT_ATT=1`, o lado 0 termina o pass como sem a opção |
 | cache `files/cache/bc_eac_unorm.bin`, `bc_eac_snorm.bin` | gravados na primeira execução com `LARECOMP_BC_EAC=1` | paletas EAC prontas (versão e checksum; um arquivo ruim é recalculado) |
 
 Mudanças de comportamento padrão:
@@ -723,6 +830,13 @@ Mudanças de comportamento padrão:
   `[vk-cap] target feedback`.
 - `bc_eac.c`, `bc_eac.h`: aquecimento das paletas (com e sem sinal) numa thread em nice 10, com os arquivos
   `cache/bc_eac_unorm.bin` e `cache/bc_eac_snorm.bin`; `textures.c` o inicia quando o EAC é ligado.
+- `runtime/nvn/vulkan/glsl_input_att.h` (novo): a reescrita do GLSL para input attachments; `tools/test_glsl_input_att.c`
+  (novo) a testa.
+- `exec.c`: variantes de programa (`get_program_fetch`), escolha em `resolve_feedback`, descritores
+  `INPUT_ATTACHMENT` em `stage_set`, barreira por região antes do draw, interruptores `fbbar` e `inatt`;
+  `rpcompat.c`: `vk_feedback_input_att`, input attachments nos render passes do jogo (`vk_rp_compat_ex`,
+  `vk_begin_rendering_ex`); `shaders.c`: `vk_reflect` reconhece `subpassInput`; `replay.h`/`replay.c`: barreira com
+  flags de dependência (`rpMemBarrierFlags`).
 
 ## Comandos
 
@@ -734,6 +848,7 @@ gcc -std=gnu11 -O1 -fsanitize=address,undefined -Wall -Wextra tools/test_vk_divi
 gcc -std=gnu11 -O1 -fsanitize=address,undefined -Wall -Wextra tools/test_texture_trace.c -o /tmp/tt && /tmp/tt
 gcc -std=gnu11 -O1 -fsanitize=address,undefined -Wall -Wextra tools/test_vk_zero_binding.c -o /tmp/zb && /tmp/zb
 gcc -std=gnu11 -O1 -fsanitize=address,undefined -Wall -Wextra tools/test_ubo_marks.c -o /tmp/um && /tmp/um
+gcc -O2 -Wall -Wextra -Iruntime/nvn -Iruntime/nvn/vulkan tools/test_glsl_input_att.c -o /tmp/gia && /tmp/gia
 gcc -O2 -Wall -Wextra -Iruntime/nvn tests/test_bc_eac.c runtime/nvn/bc_eac.c -lm -lpthread -o /tmp/eac && cd /tmp && ./eac
 gcc -O2 -Wall -Wextra -Iruntime/nvn tests/test_bc3_astc.c runtime/nvn/bc3_astc.c runtime/nvn/bc1_astc.c runtime/nvn/astc.c -lpthread -lm -o /tmp/b3 && /tmp/b3
 # no celular: NDK clang --target=aarch64-linux-android30 (como em tools/test_android_runtime.ps1), adb push e execução

@@ -90,9 +90,14 @@ extern VkG g_vk;
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
 void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
+void vk_begin_rendering_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                           VkSampleCountFlagBits samples, bool inputs);
 void vk_end_rendering(VkCommandBuffer cb);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
+VkRenderPass vk_rp_compat_ex(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
+                             bool inputs);  // (inputs: the game's passes - LARECOMP_FEEDBACK_INPUT_ATT)
+bool vk_feedback_input_att(void);  // (LARECOMP_FEEDBACK_INPUT_ATT=1, classic render passes only: rpcompat.c)
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)
 void vk_rp_collect(uint64_t done_seq);
 

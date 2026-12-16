@@ -22,6 +22,7 @@
 #include "../../hle.h"
 #include "../../kernel.h"
 #include "shaders.h"
+#include "glsl_input_att.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #if defined(__has_include)
@@ -74,11 +75,18 @@ static void break_note(uint32_t bit, const NvnTexture *t, uint32_t count, uint64
     if (count < brk_row[i].cmin) brk_row[i].cmin = count;
     if (count > brk_row[i].cmax) brk_row[i].cmax = count;
 }
+static uint64_t stat_inplace_bars;  // (LARECOMP_AB=<frames>:fbbar: in-pass barriers instead of those pass ends)
+static bool inplace_bar_due;       // (this draw's: emitted once its pass is open - draw)
+static uint64_t stat_inplace_atts;  // (LARECOMP_FEEDBACK_INPUT_ATT: draws that read a target their pass wrote as an input attachment, no pass end)
+static bool inplace_att_due;        // (this draw's barrier for them: emitted once its pass is open - draw)
 static void break_flush(void) {
-    if (brk_on <= 0 || !brk_rows) return;
+    if (brk_on <= 0 || (!brk_rows && !stat_inplace_bars && !stat_inplace_atts)) return;
     uint64_t total = brk_other;
     for (int i = 0; i < brk_rows; i++) total += brk_row[i].n;
-    LOG("[break] %llu pass ends for in-place reads (%d shader/target pairs):", (unsigned long long)total, brk_rows);
+    LOG("[break] %llu pass ends for in-place reads (%d shader/target pairs; %llu in-pass barriers instead; %llu read as input attachments):",
+        (unsigned long long)total, brk_rows, (unsigned long long)stat_inplace_bars, (unsigned long long)stat_inplace_atts);
+    stat_inplace_bars = 0;
+    stat_inplace_atts = 0;
     for (int k = 0; k < 8; k++) {
         int best = -1;
         for (int i = 0; i < brk_rows; i++) if (brk_row[i].n && (best < 0 || brk_row[i].n > brk_row[best].n)) best = i;
@@ -165,6 +173,8 @@ static const void *g_cur_rec;  // (exec_list: the record being run)
 static struct { const void *rec; uint32_t aspects; } lclear[16];
 static int nlclear;
 static uint32_t pass_written;  // (the attachments this pass's draws wrote so far: draw_writes)
+static uint32_t pass_att_used;  // (LARECOMP_FEEDBACK_INPUT_ATT: colour targets this pass's draws read as input attachments - memory
+                                // lacks the pass's writes to them, a sampled read of one ends the pass: resolve_feedback)
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
 
 // ---- Color targets a pass never draws into, left out of it (a tiler's: Mali; LARECOMP_DETACH=0 / 1: off / on any
@@ -1571,9 +1581,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}};
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024}};  // (LARECOMP_FEEDBACK_INPUT_ATT)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 6, .pPoolSizes = sizes};
+                                             .poolSizeCount = 7, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -2643,6 +2654,7 @@ static uint32_t tex_wh[2][64][2];
 
 // ================================================================== render passes
 static VkFormat pass_color[8], pass_depth, pass_stencil;
+static VkImageView pass_cview_vk[8];  // (the open pass's colour views as its framebuffer has them, NULL where none: input attachments - stage_set)
 static uint32_t pass_ncolor, pass_samples = 1, pass_w, pass_h;
 static bool pass_noatt;
 static int debug_pass_no;
@@ -3689,9 +3701,10 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+    for (uint32_t i = 0; i < 8; i++) pass_cview_vk[i] = i < pass_ncolor && pass_color[i] != VK_FORMAT_UNDEFINED ? ca[i].imageView : VK_NULL_HANDLE;
     if (!g_vk.dyn_render || !rpCmdBeginRendering(cb, &ri))
-        vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                           (VkSampleCountFlagBits)pass_samples);
+        vk_begin_rendering_ex(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                              (VkSampleCountFlagBits)pass_samples, true);
     if (g_debug_frame) {  // (LARECOMP_DEBUG_RT=<n>: the pass's color target n where it has one, else its first)
         static int rt_i = -1;
         if (rt_i < 0) rt_i = getenv("LARECOMP_DEBUG_RT") ? atoi(getenv("LARECOMP_DEBUG_RT")) & 7 : 0;
@@ -3728,6 +3741,7 @@ static void begin_pass(void) {
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     pass_written = 0;
+    pass_att_used = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -3944,7 +3958,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = pc_layout()};
     {   // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples);
+        VkRenderPass crp = vk_rp_compat_ex(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples, true);
         if (crp) pi.pNext = rinfo.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
@@ -4042,7 +4056,7 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
         int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
+        if (((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) ||
             (ubo && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
         else if (ubo &&
@@ -4091,6 +4105,8 @@ typedef struct {
     uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
     uint64_t meta_h1[2], meta_h2[2];  // (.smeta keys of its stages: vertex, fragment; BOTWRecomp b4e80e7)
     bool meta_key_ok[2];
+    uint8_t fetch_n, fetch_slot[4], fetch_att[4];  // (LARECOMP_FEEDBACK_INPUT_ATT: a variant that reads these fragment textures - slot
+                                                   // numbers - as input attachments of these colour targets; fetch_n 0: a normal program)
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
     uint32_t used_s;    // when a draw last used it (g_exec_s), and that submission (prog_evict)
     uint64_t used_seq;
@@ -4465,9 +4481,20 @@ static void translate_program(void *arg) {
         int slot = g ? atoi(g + 15) : -1;
         p->fs_gather = slot >= 0 && slot < p->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
     }
+    if (p->fetch_n) {  // (LARECOMP_FEEDBACK_INPUT_ATT: the variant - those textures read as input attachments; refused: the draws keep the pass end)
+        char why[200];
+        char *g = glsl_input_att(p->fi->msl, p->fetch_slot, p->fetch_att, p->fetch_n, why, sizeof why);
+        if (!g) {
+            LOG("[shader] fs %llx: not readable as input attachments: %s\n", (unsigned long long)p->code[1], why);
+            signal_build_done(&p->state, 2);
+            return;
+        }
+        free(p->fi->msl);
+        p->fi->msl = g;
+    }
 #ifdef __ANDROID__
     // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
-    if (meta_cache_on() && !(p->vkey.perf & MW_PERF_VSTRIM)) {  // (the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
+    if (meta_cache_on() && !(p->vkey.perf & MW_PERF_VSTRIM) && !p->fetch_n) {  // (variants write no .smeta; the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
         p->meta_key_ok[1] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &p->fkey,
@@ -4600,6 +4627,48 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
 #endif
     run_translate_ex(translate_program, p, urgent);
+    return p;
+}
+
+// (LARECOMP_FEEDBACK_INPUT_ATT) base's variant that reads its fragment textures slot[0..n) as input attachments of the colour
+// targets att[0..n): in prog_cache under a hash of its own, always translated (no .smeta: neither read nor written, the
+// normal program's caches stay as they are), never urgent - the draw that wants it keeps ending its pass until it is
+// ready (state 1). NULL: no room, or the hash met another program.
+static Prog *get_program_fetch(Prog *base, const uint8_t slot[4], const uint8_t att[4], int n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 2; i++) { uint64_t a = base->code[i]; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
+    h = hash_words(h, &base->vkey, sizeof base->vkey);
+    for (int i = 0; i < 8; i++) { h ^= base->fkey.rt_kind[i]; h *= 0x100000001B3ull; }
+#ifdef __ANDROID__
+    if (base->fkey.no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }
+#endif
+    h = (h ^ 0x1F3D5B79A4C6E8F1ull) * 0x100000001B3ull;  // (a variant's)
+    for (int i = 0; i < n; i++) h = (h ^ ((uint64_t)slot[i] | (uint64_t)att[i] << 8 | (uint64_t)(i + 1) << 16)) * 0x100000001B3ull;
+    if (!h) h = 1;
+    VkObjectEntry *entry = vk_object_slot(&prog_cache, h);
+    if (entry->object) {
+        Prog *hit = entry->object;
+        if (hit->fetch_n != n || memcmp(hit->fetch_slot, slot, (size_t)n) || memcmp(hit->fetch_att, att, (size_t)n) ||
+            hit->code[0] != base->code[0] || hit->code[1] != base->code[1])
+            return NULL;
+        return prog_used(hit);
+    }
+    Prog *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    entry->object = p;
+    prog_used(p);
+    for (int i = 0; i < 2; i++) p->code[i] = base->code[i], p->cmax[i] = base->cmax[i], p->const_bytes[i] = base->const_bytes[i];
+    p->vkey = base->vkey;
+    p->fkey = base->fkey;
+    p->fetch_n = (uint8_t)n;
+    memcpy(p->fetch_slot, slot, (size_t)n);
+    memcpy(p->fetch_att, att, (size_t)n);
+    char pairs[64] = "";
+    for (int i = 0, l = 0; i < n && l < (int)sizeof pairs; i++)
+        l += snprintf(pairs + l, sizeof pairs - (size_t)l, "%s%u->%u", i ? ", " : "", slot[i], att[i]);
+    LOG("[vk] fs %016llx (code %llx): a variant reading %d texture%s as input attachment%s (slot->colour: %s)\n",
+        (unsigned long long)g_cur_fs_hash, (unsigned long long)p->code[1], n, n > 1 ? "s" : "", n > 1 ? "s" : "", pairs);
+    run_translate_ex(translate_program, p, false);
     return p;
 }
 
@@ -5200,7 +5269,7 @@ static void build_pipeline(void *arg) {
                                        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
                                        .layout = k->prog->layout};
     {   // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples);
+        VkRenderPass crp = vk_rp_compat_ex(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples, true);
         if (crp) pi.pNext = ri.pNext, pi.renderPass = crp;
     }
 #ifdef __ANDROID__
@@ -5816,9 +5885,16 @@ static uint32_t draw_writes(const Prog *pr) {
 // V37, native BC, a player's shrine save): dark blocks on the floor in 6 of 6 screenshots, none in 6 with this option
 // (~6 more copies a frame; candidate for #170).
 static uint32_t fb_draw_count;  // (draw_: the draw's vertex or index count, for the rule above)
-static void resolve_feedback(Prog *pr, uint32_t draw_written) {
+static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw falls back to it when the new pass lacks a view)
+
+// *ppr: the draw's program - with LARECOMP_FEEDBACK_INPUT_ATT, swapped for its input attachment variant (get_program_fetch)
+static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
+    Prog *pr = *ppr;
     nfeedback = 0;
     ninplace = 0;
+    fetch_base = NULL;
+    inplace_att_due = false;
+    uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int snap_large = -1;
     if (snap_large < 0) {
         snap_large = getenv("LARECOMP_FEEDBACK_SNAP_LARGE") && atoi(getenv("LARECOMP_FEEDBACK_SNAP_LARGE"));
@@ -5840,6 +5916,57 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
     if (always < 0) always = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
     uint32_t written = draw_written | (in_pass && !st.rt_dirty ? pass_written : 0);
     ShaderInfo *infos[2] = {pr->vi, pr->fi};
+    // LARECOMP_FEEDBACK_INPUT_ATT: where the loop below would end the pass for a colour target this pass wrote (the in-place
+    // branch's break), a fragment shader that reads it at its own pixel gets its variant, reading the target as an input
+    // attachment after a barrier per region (draw), when that is ready: every texture that would break the pass must be one
+    // the variant takes (up to 4: fragment stage, plain 2D, one colour slot, still in the pass). Building or refused: the
+    // pass ends as before, and the variant keeps building.
+    if (!always && g_inplace_copy == 0 && in_pass && !st.rt_dirty && !pr->fetch_n && vk_feedback_input_att() &&
+        AB("copy") != 1 && AB("fbnobreak") != 1 && AB("inatt") != 0) {  // (LARECOMP_AB=<frames>:inatt: side 0 ends the pass as before)
+        uint8_t fa_slot[4], fa_att[4];
+        int fa_n = 0;
+        bool fa_ok = true;
+        for (int sg = 0; sg < 2 && fa_ok; sg++)
+            for (int i = 0; i < infos[sg]->ntex && fa_ok; i++) {
+                NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
+                if (!is_attachment_entry(e)) continue;
+                NvnTexture *t = e->tex;
+                uint32_t bit = 0;
+                if (t == st.rt.depth) bit |= 1u << 8;
+                for (int k = 0; k < st.rt.ncolor; k++) if (st.rt.color[k] == t) bit |= 1u << k;
+                if (!bit || !(pass_written & bit)) continue;  // (only read, or written by this draw alone: no pass end)
+                // (a snapshot read too - since its last write the pass went on without ending, as the variant leaves it:
+                // memory lacks this pass's writes, only the tile has them)
+                const ShaderTexture *tx = &infos[sg]->tex[i];
+                int k = __builtin_ctz(bit);
+                const char *why = (bit & (1u << 8)) ? "depth" : sg != 1 ? "vertex stage" : (bit & (bit - 1)) ? "several targets" :
+                                  fa_n == 4 ? "more than 4" : tx->type != TEXTYPE_2D || tx->shadow || tx->is_array || tx->is_image ? "not a plain 2D texture" :
+                                  ((pass_detached >> k) & 1) || !pass_cview_vk[k] ? "target not in the pass" :
+                                  (large && (draw_written & bit)) ? "SNAP_LARGE" : i >= 64 ? "slot" : NULL;
+                if (why) {
+                    fa_ok = false;
+                    static uint64_t told[16];
+                    static int ntold;
+                    bool seen = false;
+                    for (int q = 0; q < ntold; q++) seen |= told[q] == g_cur_fs_hash;
+                    if (!seen && ntold < 16) {
+                        told[ntold++] = g_cur_fs_hash;
+                        LOG("[vk] fs %016llx: no input attachment variant (slot %d of %s %d: %s) - the pass ends\n",
+                            (unsigned long long)g_cur_fs_hash, i, sg ? "fragment" : "vertex", k, why);
+                    }
+                    continue;
+                }
+                fa_slot[fa_n] = (uint8_t)i, fa_att[fa_n] = (uint8_t)k, fa_n++;
+            }
+        if (fa_ok && fa_n > 0) {
+            Prog *v = get_program_fetch(pr, fa_slot, fa_att, fa_n);
+            if (v && atomic_load_explicit(&v->state, memory_order_acquire) == 1) {
+                for (int k = 0; k < fa_n; k++) fa_mask |= 1ull << fa_slot[k];
+                fetch_base = pr;
+                *ppr = v;
+            }
+        }
+    }
     for (int sg = 0; sg < 2; sg++)
         for (int i = 0; i < infos[sg]->ntex; i++) {
             NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
@@ -5903,8 +6030,21 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                 if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
+                    if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
+                    else if (in_pass && !st.rt_dirty && (pass_written & bit) && (pass_att_used & bit) && si >= 0 && snap_ok[si] &&
+                             AB("fbnobreak") != 1)
+                        // (a read the snapshot would let through, after input attachment draws of this pass wrote the
+                        // target without ending it: memory doesn't have their writes - the pass ends)
+                        st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     if (si < 0 || !snap_ok[si]) {
-                        if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                        // (LARECOMP_AB=<frames>:fbbar, a measurement: a barrier per region inside the pass - its
+                        // self-dependency's - instead of ending it; the sampled read stays undefined, what the barrier
+                        // costs a tile GPU is the point: the price of reading the target as an input attachment)
+                        if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) {
+                            if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
+                            else if (AB("fbbar") == 1) inplace_bar_due = true;
+                            else st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                        }
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true, snap_any = true;
                         snap_fb_dirty[si] = false;
@@ -9635,7 +9775,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         if (b->set != set) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
-        if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
+        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) {
             int ti = (int)b->binding - 32;
             float sc[2]; uint32_t wh[2];
             if (ti < si->ntex && pre_ii && ti < 64) { ii[n] = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
@@ -9644,6 +9784,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             if (ti < 64) {
                 tex_sc[sg][ti][0] = sc[0]; tex_sc[sg][ti][1] = sc[1];
                 tex_wh[sg][ti][0] = wh[0]; tex_wh[sg][ti][1] = wh[1];
+            }
+            if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {  // (the variant's: the pass's own view of its colour target; the scale and size above are the texture's)
+                VkImageView iv = VK_NULL_HANDLE;
+                for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                ii[n] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
             }
             w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
@@ -10565,7 +10710,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
     const uint32_t draw_w = draw_writes(pr);
     fb_draw_count = (uint32_t)r->x[2];
-    resolve_feedback(pr, draw_w);
+    resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
     resolve_band(pr);
     scene_upscale(pr, r);
     snap_reason = "draw-depthwrite";
@@ -10641,6 +10786,29 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         begin_pass();
+        if (fetch_base) {  // (the input attachment variant: it reads the pass's views of its targets - a pass begun just now may lack one)
+            bool views = in_pass;
+            for (int k = 0; k < pr->fetch_n; k++) views = views && pass_cview_vk[pr->fetch_att[k] & 7];
+            if (!views) pr = fetch_base, inplace_att_due = false;  // (its target isn't in this pass: a plain read is what it needs)
+            fetch_base = NULL;
+        }
+        if (inplace_att_due) {  // (LARECOMP_FEEDBACK_INPUT_ATT: resolve_feedback) the pass's writes to its targets, visible to the input attachment reads, per region
+            inplace_att_due = false;
+            if (in_pass && pr->fetch_n) {
+                rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
+                for (int k = 0; k < pr->fetch_n; k++) pass_att_used |= 1u << (pr->fetch_att[k] & 7);
+                stat_inplace_atts++;
+            }
+        }
+        if (inplace_bar_due) {  // (LARECOMP_AB=<frames>:fbbar: resolve_feedback)
+            inplace_bar_due = false;
+            if (in_pass) {
+                rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
+                stat_inplace_bars++;
+            }
+        }
         // (after begin_pass: a barrier it emits empties the read list and the flag, and this draw's own reads belong to
         // the pass it opened. What it samples, and fragment stores - memory or image: the next pass's barrier can't be
         // elided over them)
@@ -10851,7 +11019,7 @@ static void draw_(CmdRec *r, bool indexed) {
             pp->k = k;
             entry->object = pp;
 #ifdef __ANDROID__
-            if (prewarm_enabled()) prewarm_record(&k);
+            if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);  // (a variant is no program the next run finds again)
 #endif
             schedule_pipeline_build(pp, keep);
         } else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
@@ -12473,7 +12641,10 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
 // sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), fbnobreak (a target its pass wrote, read in
 // place without ending the pass first - resolve_feedback: unsafe, what those pass breaks cost on a tile GPU), dcopy
-// (depth sampled after its pass wrote it: a copy instead of ending the pass, the rule off Mali - resolve_feedback). -1:
+// (depth sampled after its pass wrote it: a copy instead of ending the pass, the rule off Mali - resolve_feedback), fbbar
+// (a colour target its pass wrote, read after a barrier per region inside the pass instead of ending it - resolve_feedback:
+// what that barrier costs, the read itself still undefined), inatt (with LARECOMP_FEEDBACK_INPUT_ATT=1: side 1 reads those
+// targets as input attachments, side 0 ends the pass as without it - resolve_feedback). -1:
 // not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
