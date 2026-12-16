@@ -513,7 +513,8 @@ static void create_device(void) {
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
     QUERY_OPTIONAL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, border_have);
-    QUERY_OPTIONAL(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, divisor_have);
+    if (has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) || has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
+        divisor_have.pNext = optional.pNext, optional.pNext = &divisor_have;  // (KHR or EXT: one structure, the same sType)
     QUERY_OPTIONAL(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault_have);
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
@@ -554,14 +555,32 @@ static void create_device(void) {
     }
 #endif
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
-    g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    {   // Instance divisors above 1 (vk_divisor.h): the KHR extension when listed, else the EXT one, with the feature and
+        // the limits the driver reports. LARECOMP_VK_DIVISOR=0 / khr / ext (tests): none / that one only.
+        VkDivisorQuery dq = {.has_ext = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
+                             .env = getenv("LARECOMP_VK_DIVISOR")};
 #ifdef __ANDROID__
-    if (g_vk.divisor && !divisor_have.vertexAttributeInstanceRateDivisor) {
-        LOG("[vk-cap] instance divisor extension disabled: vertexAttributeInstanceRateDivisor unavailable\n");
-        g_vk.divisor = false;
+        dq.has_khr = has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+        dq.feature_known = true;
+        dq.feature = divisor_have.vertexAttributeInstanceRateDivisor;
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR pk = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT pe = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        if (dq.has_khr) pk.pNext = p2.pNext, p2.pNext = &pk;
+        if (dq.has_ext) pe.pNext = p2.pNext, p2.pNext = &pe;
+        if (p2.pNext) vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        dq.khr_max = pk.maxVertexAttribDivisor, dq.khr_nonzero_first = pk.supportsNonZeroFirstInstance;
+        dq.ext_max = pe.maxVertexAttribDivisor;
+#endif  // (elsewhere the EXT one when listed, as before)
+        g_vk.divisor_caps = vk_divisor_decide(&dq);
+        g_vk.divisor = g_vk.divisor_caps.path != VK_DIVISOR_NONE;
+        LOG("[vk-cap] instance divisor: %s - %s (KHR %s, EXT %s, feature %s, max %u, non-zero firstInstance %s)\n",
+            vk_divisor_path_name(g_vk.divisor_caps.path), g_vk.divisor_caps.reason, dq.has_khr ? "listed" : "no",
+            dq.has_ext ? "listed" : "no", !dq.feature_known ? "not queried" : dq.feature ? "yes" : "no",
+            g_vk.divisor_caps.max_divisor, g_vk.divisor_caps.nonzero_first ? "yes" : "no");
+        if (g_vk.divisor_caps.path == VK_DIVISOR_KHR) ext[n_ext++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        if (g_vk.divisor_caps.path == VK_DIVISOR_EXT) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
     }
-#endif
-    if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
 #ifdef __ANDROID__
     // BOTW draws points (one draw a frame) from a vertex shader that writes no PointSize: their size is undefined without
     // maintenance5, and 1 with it. Mali-G925 draws 1 pixel either way (measured). LARECOMP_NO_MAINTENANCE5=1: not asked for.
@@ -648,6 +667,16 @@ static void create_device(void) {
         has_ext(ep, ne, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) ? "yes" : "no",
         has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) ? "yes" : "no",
         has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ? "yes" : "no");
+    // (a target sampled while its pass writes it - exec.c resolve_feedback ends the pass or copies: which defined ways
+    // round that the driver offers, for the Mali reports; and ASTC's decode precision, textures.c)
+    LOG("[vk-cap] target feedback: feedback-loop layout %s, its dynamic state %s, rasterization-order access EXT %s ARM %s, "
+        "dynamic rendering local read %s, shader tile image %s; ASTC decode mode %s\n",
+        has_ext(ep, ne, "VK_EXT_attachment_feedback_loop_layout") ? "yes" : "no",
+        has_ext(ep, ne, "VK_EXT_attachment_feedback_loop_dynamic_state") ? "yes" : "no",
+        has_ext(ep, ne, "VK_EXT_rasterization_order_attachment_access") ? "yes" : "no",
+        has_ext(ep, ne, "VK_ARM_rasterization_order_attachment_access") ? "yes" : "no",
+        has_ext(ep, ne, "VK_KHR_dynamic_rendering_local_read") ? "yes" : "no",
+        has_ext(ep, ne, "VK_EXT_shader_tile_image") ? "yes" : "no", has_ext(ep, ne, "VK_EXT_astc_decode_mode") ? "yes" : "no");
 #ifdef TOTK_LSFG
     // (frame generation's shaders bind null descriptors: framegen.c, lsfg/ - before the placed maps' two, dropped by count)
     bool robust2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
@@ -796,7 +825,7 @@ static void create_device(void) {
                        "Driver: %s. Include this message, phone model and app version in your bug report.\n",
                        rejected_note(), g_vk.props.deviceName, missing, driver.driverName);
 #endif
-    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {  // (the KHR extension's too: the same sType)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_FALSE};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc = {
