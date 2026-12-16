@@ -22,6 +22,7 @@
 
 #include "../nvn.h"
 #include "../maxwell/shader.h"
+#include "vk_divisor.h"
 
 void vk_device_fault_report(void);
 #include "watchdog.h"
@@ -52,7 +53,8 @@ typedef struct {
     VkPipelineCache pcache;
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
-    bool custom_border, divisor, host_import, shader_int64;
+    bool custom_border, divisor, host_import, shader_int64;  // (divisor: divisor_caps.path != VK_DIVISOR_NONE)
+    VkDivisorCaps divisor_caps;  // instance divisors above 1: which extension, its limits (vk_divisor.h, device.c)
     unsigned subgroup_stages;  // (1 << STAGE_*) the stages whose shaders may use subgroup operations (device.c)
     bool null_desc, shader_float16;  // (TOTK_LSFG) VK_EXT_robustness2's null descriptors and 16-bit floats on (framegen.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)

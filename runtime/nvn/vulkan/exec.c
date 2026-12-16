@@ -53,6 +53,45 @@ static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wai
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
+// LARECOMP_BREAK_TRACE=1 (diagnostic): those pass ends by fragment shader and target read (depth, or colour target k),
+// the 8 most frequent logged with each [vk] line: what a shrine's ~200 pass ends a frame on Mali are made of.
+static struct { uint64_t fs; uint32_t what, n, cmin, cmax, w, h, fmt; } brk_row[48];
+static int brk_rows, brk_on = -1;
+static uint64_t brk_other;
+static void break_note(uint32_t bit, const NvnTexture *t, uint32_t count, uint64_t fs) {
+    if (brk_on < 0) brk_on = getenv("LARECOMP_BREAK_TRACE") != NULL;
+    if (!brk_on || !t) return;
+    uint32_t what = bit & (1u << 8) ? 8 : (uint32_t)__builtin_ctz(bit);
+    int i = 0;
+    while (i < brk_rows && !(brk_row[i].fs == fs && brk_row[i].what == what && brk_row[i].w == t->width && brk_row[i].h == t->height)) i++;
+    if (i == brk_rows) {
+        if (brk_rows == 48) { brk_other++; return; }
+        brk_rows++;
+        brk_row[i].fs = fs, brk_row[i].what = what, brk_row[i].n = 0, brk_row[i].cmin = count, brk_row[i].cmax = count;
+        brk_row[i].w = t->width, brk_row[i].h = t->height, brk_row[i].fmt = t->format;
+    }
+    brk_row[i].n++;
+    if (count < brk_row[i].cmin) brk_row[i].cmin = count;
+    if (count > brk_row[i].cmax) brk_row[i].cmax = count;
+}
+static void break_flush(void) {
+    if (brk_on <= 0 || !brk_rows) return;
+    uint64_t total = brk_other;
+    for (int i = 0; i < brk_rows; i++) total += brk_row[i].n;
+    LOG("[break] %llu pass ends for in-place reads (%d shader/target pairs):", (unsigned long long)total, brk_rows);
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int i = 0; i < brk_rows; i++) if (brk_row[i].n && (best < 0 || brk_row[i].n > brk_row[best].n)) best = i;
+        if (best < 0) break;
+        if (brk_row[best].what == 8) LOG(" | fs %016llx depth", (unsigned long long)brk_row[best].fs);
+        else LOG(" | fs %016llx colour %u", (unsigned long long)brk_row[best].fs, brk_row[best].what);
+        LOG(" %ux%u fmt %#x: %u (count %u-%u)", brk_row[best].w, brk_row[best].h, brk_row[best].fmt, brk_row[best].n,
+            brk_row[best].cmin, brk_row[best].cmax);
+        brk_row[best].n = 0;
+    }
+    LOG("\n");
+    brk_rows = 0, brk_other = 0;
+}
 static uint64_t stat_upload_bytes;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
@@ -144,6 +183,10 @@ static uint8_t pass_detached;  // color slots left out of the open pass
 static bool det_clear_next;    // (a clear begins the next pass: everything attached)
 static uint64_t stat_det_passes, stat_det_slots, stat_det_miss;
 static uint64_t g_cur_fs_hash;  // (below)
+// (vk_divisor.h) streams asking for an instance divisor above 1, counted before vk_divisor_map - layouts: pipeline keys /
+// dynamic vertex inputs built with one; draws: those drawn with one. Totals in renderer_stats.
+static uint64_t div_layouts, div_layouts_approx, div_draws, div_draws_approx, div_draws_first, div_draws_expanded, div_expand_gpu;
+static uint32_t key_div_mask, key_div_approx;  // (static vertex input) the current key's streams: divisor above 1 / approximated
 static int det_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -2388,7 +2431,20 @@ const char *renderer_stats(void) {
              atomic_exchange(&stat_compiles, 0), (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    break_flush();
     up_log();
+    {   // (vk_divisor.h) instance divisors above 1 since the start, when they change
+        static uint64_t l_layouts, l_draws;
+        if (div_layouts != l_layouts || div_draws != l_draws) {
+            l_layouts = div_layouts, l_draws = div_draws;
+            LOG("[vk] divisors (%s): %llu layouts asked above 1 (%llu approximated), %llu draws (%llu approximated, %llu from "
+                "a firstInstance the driver may not offset, %llu streams expanded)\n", vk_divisor_path_name(g_vk.divisor_caps.path),
+                (unsigned long long)div_layouts, (unsigned long long)div_layouts_approx, (unsigned long long)div_draws,
+                (unsigned long long)div_draws_approx, (unsigned long long)div_draws_first, (unsigned long long)div_draws_expanded);
+        }
+    }
+    extern void vk_texture_trace_tick(void);  // (LARECOMP_TEXTURE_TRACE: textures.c's tables, one window per [vk] line)
+    vk_texture_trace_tick();
     {   // (BOTWRecomp b4e80e7) programs built from the .smeta cache (no translation, no shaderc) and those translated, this interval / since the start
         uint64_t mh = atomic_exchange_explicit(&stat_meta_hits, 0, memory_order_relaxed);
         uint64_t mm = atomic_exchange_explicit(&stat_meta_misses, 0, memory_order_relaxed);
@@ -2519,6 +2575,21 @@ const char *renderer_stats(void) {
 // Baked state changes and pass restarts invalidate the last pipeline; dynamic state does not.
 static bool pipeline_dirty = true;
 static uint64_t vi_gen = 1;  // bumped when the vertex attributes / streams may differ (dynamic vertex input, dyn_vi.h)
+// (vk_divisor.h) a stream asking for an instance divisor above 1 (div_layouts, above): the first one and the first
+// approximated one logged with their context
+static void divisor_note(int s, uint32_t stride, uint32_t want, uint32_t got, const char *where) {
+    static bool logged, logged_approx;
+    div_layouts++;
+    if (got != want) div_layouts_approx++;
+    if (logged && (got == want || logged_approx)) return;
+    logged = true;
+    if (got != want) logged_approx = true;
+    const VkDivisorCaps *c = &g_vk.divisor_caps;
+    LOG("[vk] instance divisor %u: stream %d (stride %u, %s vertex input, fs %016llx, frame %llu) drawn with divisor %u - %s\n",
+        want, s, stride, where, (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count(), got,
+        got == want ? vk_divisor_path_name(c->path)
+        : c->path == VK_DIVISOR_NONE ? c->reason : "approximated: above maxVertexAttribDivisor");
+}
 
 static void st_defaults(void) {
     pipeline_dirty = true;
@@ -3122,6 +3193,43 @@ static void vk_end_pass_at(int line) {
 }
 
 static uint32_t level_extent(uint32_t v, uint32_t lv) { v >>= lv; return v ? v : 1; }
+#ifdef __ANDROID__
+// A BC texture kept as blocks on a GPU without BC (BC1 / BC3 -> ASTC 4x4, BC4 / BC5 -> EAC, textures.c bc_keep_format):
+// a compressed image, so never a blit destination or an attachment, and copied in whole 4x4 blocks
+static bool tex_blocks(const TexBackend *b) {
+    return b->bc_vf && b->format >= VK_FORMAT_EAC_R11_UNORM_BLOCK && b->format <= VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+}
+static int tex_blocks_kind(VkFormat f) {  // (EAC R11, EAC RG11, ASTC 4x4: copies only within one)
+    return f <= VK_FORMAT_EAC_R11_SNORM_BLOCK ? 1 : f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK ? 2 : 3;
+}
+// One axis of a block copy: both offsets on a block edge, the extent whole blocks (rounded up inside both images) or
+// reaching both images' edges
+static bool tex_blocks_axis(int s0, int d0, int *e, int sl, int dl) {
+    if ((s0 | d0) & 3) return false;
+    int r = (*e + 3) & ~3;
+    if (s0 + r <= sl && d0 + r <= dl) { *e = r; return true; }
+    return s0 + *e == sl && d0 + *e == dl;
+}
+// A copy into a texture kept as blocks: from another of the same kind, unscaled, in whole blocks; anything else is
+// left out (a blit would write into a compressed image)
+static void tex_blocks_copy(VkCommandBuffer cb, const TexBackend *s, const TexBackend *d, uint32_t slv, uint32_t sly,
+                            uint32_t dlv, uint32_t dly, int sx0, int sy0, int dx0, int dy0, int sw, int sh, int dw, int dh) {
+    int ew = sw, eh = sh;
+    if (tex_blocks(s) && sw == dw && sh == dh && tex_blocks_kind(s->format) == tex_blocks_kind(d->format) &&
+        tex_blocks_axis(sx0, dx0, &ew, (int)level_extent(s->width, slv), (int)level_extent(d->width, dlv)) &&
+        tex_blocks_axis(sy0, dy0, &eh, (int)level_extent(s->height, slv), (int)level_extent(d->height, dlv))) {
+        VkImageCopy c = {.srcSubresource = {s->aspect, slv, sly, 1}, .srcOffset = {sx0, sy0, 0},
+                         .dstSubresource = {d->aspect, dlv, dly, 1}, .dstOffset = {dx0, dy0, 0},
+                         .extent = {(uint32_t)ew, (uint32_t)eh, 1}};
+        vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        return;
+    }
+    static int nlog;
+    if (nlog++ < 8)
+        LOG("[copytex] copy into a BC texture kept as blocks left out: vk %d (%d,%d %dx%d) -> vk %d (%d,%d %dx%d)\n", s->format,
+            sx0, sy0, sw, sh, d->format, dx0, dy0, dw, dh);
+}
+#endif
 static int rt_kind(uint32_t f);
 
 // The frame the 3D scene's G-buffer was last drawn in (a pass of 3+ scene-sized targets with depth): widescreen.c
@@ -3395,6 +3503,14 @@ static void begin_pass(void) {
         if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], true, TEXTYPE_2D);
         TexBackend *b = t->backend;
         if (!v) continue;
+#ifdef __ANDROID__
+        if (!bc_shadow && tex_blocks(b)) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
+            static int nlog;
+            if (nlog++ < 4) LOG("[vk] target %ux%u (nvn %#x) kept as blocks (vk %d), no shadow: not drawn\n", t->width, t->height,
+                                t->format, b->format);
+            continue;
+        }
+#endif
         if (!vf) {
             bool view_fmt = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 4);
             if (view_fmt && vk_format(t->format) != b->format && rt_kind(st.rt.cview[i].format) != rt_kind(t->format)) {
@@ -4619,6 +4735,22 @@ static VkFormat vertex_format_supported(VkFormat f) {
 
 static VkFormat dyn_vi_fmt(uint32_t fmt) { return vertex_format_supported(vertex_format(fmt)); }  // (dyn_vi.h; from BOTWRecomp 8146cfa)
 
+// (ZERO_BINDING, PipeKey; vk_zero_binding.h) the highest binding the constant stream may take. LARECOMP_VK_ZERO_BINDING=16:
+// binding 16 on any driver, as before 15/12.
+#include "vk_zero_binding.h"
+static uint32_t zero_binding_max(void) {
+    static int zb = -1;
+    if (zb < 0) {
+        const char *e = getenv("LARECOMP_VK_ZERO_BINDING");
+        uint32_t lim = g_vk.props.limits.maxVertexInputBindings;
+        zb = (int)vk_zero_binding_max(lim, e && atoi(e) == 16);
+        LOG("[vk-cap] vertex input bindings %u: unbound attributes' constant stream at %s%s\n", lim,
+            zb == 16 ? "binding 16" : "the highest binding a draw leaves free", e ? " (LARECOMP_VK_ZERO_BINDING)" : "");
+    }
+    return (uint32_t)zb;
+}
+
+
 static VkBlendFactor blend_factor(uint8_t f) {
     switch (f) {
     case 1: return VK_BLEND_FACTOR_ZERO;
@@ -4732,6 +4864,12 @@ typedef struct {
 } PipeFx;
 
 // Everything a pipeline bakes in, captured by value so it can be built on a worker thread.
+// ZERO_BINDING: the constant stream unbound attributes read ((0, 0, 0, 1)). Binding 16 is past the last binding of a
+// driver that allows 16 (maxVertexInputBindings, Arm's): there the stream goes in the highest binding the draw's own
+// streams leave free (zero_binding_max), and the key records it as divisor[ZERO_BINDING] = binding + 1 (stream 16 unused
+// then). MaliSX2 0.7.0 (Arm r44p1) on the Note 12's Mali-G68 read another attribute of such a draw wrong with binding 16
+// - TOTK's Steward Construct parts' bone index (R8_UINT at byte 6), the hands drawn as huge blades across the view
+// (15/12; the data was right, a shader with the index from elsewhere drew them in place); Arm's r32p1 got it right.
 #define ZERO_BINDING 16
 typedef struct {
     Prog *prog;
@@ -4992,7 +5130,7 @@ static void build_pipeline(void *arg) {
             if (!(k->used_streams & (1u << s))) continue;
             bool inst = k->divisor[s] != 0;
             vb[nb++] = (VkVertexInputBindingDescription){s, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};
+            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};  // (KHR: the same structure)
         }
         dvi.vertexBindingDivisorCount = nd;
         dvi.pVertexBindingDivisors = vd;
@@ -5667,9 +5805,30 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
+// LARECOMP_FEEDBACK_SNAP_LARGE=1 (experimental, off by default; only where targets are read in place): a draw of 256 or
+// more vertices or indices that writes depth and samples a colour target it writes itself reads a copy made before it,
+// at most 8 such draws a frame, instead of the target in place. Its triangles then no longer read what the triangles
+// beside them are writing, which a pass that runs in system memory (Turnip's in-place passes) lets through.
+// SwitchUNative's TOTK (v1.0.1, 15/12/2026, Odin 3, Turnip): shrine floors (one draw blending itself into its three
+// 1600x896 targets) flickered with dark triangles, 0.36% of their pixels; 0.001% with such copies, +0.9 ms of GPU there.
+// The small decals at a shrine's entrance (157 of 12 indices) read their targets the same way; copying for them too cost
+// 480 full-screen copies a frame, hence the size and the limit. Seen on TOTKDroid on 15/12/2026 (POCO F7 Ultra, Turnip
+// V37, native BC, a player's shrine save): dark blocks on the floor in 6 of 6 screenshots, none in 6 with this option
+// (~6 more copies a frame; candidate for #170).
+static uint32_t fb_draw_count;  // (draw_: the draw's vertex or index count, for the rule above)
 static void resolve_feedback(Prog *pr, uint32_t draw_written) {
     nfeedback = 0;
     ninplace = 0;
+    static int snap_large = -1;
+    if (snap_large < 0) {
+        snap_large = getenv("LARECOMP_FEEDBACK_SNAP_LARGE") && atoi(getenv("LARECOMP_FEEDBACK_SNAP_LARGE"));
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (LARECOMP_FEEDBACK_SNAP_LARGE)\n");
+    }
+    static uint64_t large_frame;
+    static int large_draws;
+    if (snap_large && renderer_present_count() != large_frame) large_frame = renderer_present_count(), large_draws = 0;
+    bool large = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1] && large_draws < 8;
+    bool large_taken = false;
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
@@ -5686,6 +5845,7 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
             if (!is_attachment_entry(e)) continue;
             NvnTexture *t = e->tex;
+            bool fresh = false;  // (LARECOMP_FEEDBACK_SNAP_LARGE: a copy of its own, never an earlier snapshot)
             if (!always) {
                 uint32_t bit = 0;
                 if (t == st.rt.depth) bit |= 1u << 8;
@@ -5734,16 +5894,17 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                 if (dcopy < 0)
                     dcopy = getenv("LARECOMP_FEEDBACK_DEPTH_COPY") != NULL ||
                             (g_vk.props.vendorID != 0x13B5 && !getenv("LARECOMP_FEEDBACK_DEPTH_BREAK"));
-                if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1) {
-                    if (in_pass && !st.rt_dirty && (pass_written & bit)) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1 && AB("dcopy") != 1) {
+                    if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     stat_feedback_reads++;
                     continue;
                 }
-                if (!g_inplace_copy && bit && bit < 1u << 8 && AB("copy") != 1) {
+                if (!g_inplace_copy && large && bit && bit < 1u << 8 && (draw_written & bit)) fresh = true;
+                if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
                     if (si < 0 || !snap_ok[si]) {
-                        if (in_pass && !st.rt_dirty && (pass_written & bit)) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                        if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true, snap_any = true;
                         snap_fb_dirty[si] = false;
@@ -5765,7 +5926,8 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t && snaps[k].copy.image) existing = &snaps[k];
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
             static const VkComponentMapping id = {0};
-            if (!nosnap && si >= 0 && snap_ok[si] && existing) {
+            if (fresh && !large_taken) large_taken = true, large_draws++;
+            if (!nosnap && !fresh && si >= 0 && snap_ok[si] && existing) {
                 feedback_tex[nfeedback] = t;
                 feedback_snap[nfeedback] = &existing->copy;
                 feedback_view[nfeedback++] = vk_image_view(&existing->copy, VK_IMAGE_VIEW_TYPE_2D, src->format, 0, 1, 0, 1, id, sa);
@@ -5919,42 +6081,24 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 // (nvnCommandBufferUpdateUniformBuffer, about one per draw: a draw before the update must not see it, which only a
 // copy keeps): their 256-byte blocks are marked when the update is recorded (cmdbuf.c), before the render thread
 // translates that list, and stay copied.
+// (ubo_marks.h: the table, its stop at 3/4 and why)
+#include "ubo_marks.h"
 enum { UBO_INLINE_SLOTS = 1 << 16 };
-static _Atomic uint64_t ubo_inline[UBO_INLINE_SLOTS];  // block index + 1 (open addressing, never removed)
-// (cbwin) beside each block, the bytes of it the updates wrote: first | end << 16 (the union of every update's)
+static _Atomic uint64_t ubo_inline[UBO_INLINE_SLOTS];
 static _Atomic uint32_t ubo_inline_span[UBO_INLINE_SLOTS];
-static _Atomic uint32_t ubo_inline_gen;  // bumped when a block or its span grows (cbwin_rows' memo)
-static int ubo_inline_slot(uint64_t blk) {  // its slot, -1 when not marked, -2 when the table is full
-    for (uint32_t i = (uint32_t)(blk * 0x9E3779B97F4A7C15ull >> 48), n = 0; n < UBO_INLINE_SLOTS; i = (i + 1) & (UBO_INLINE_SLOTS - 1), n++) {
-        uint64_t v = atomic_load_explicit(&ubo_inline[i], memory_order_acquire);
-        if (!v) return -1;
-        if (v == blk + 1) return (int)i;
-    }
-    return -2;
-}
-static bool ubo_inline_has(uint64_t blk) {
-    return ubo_inline_slot(blk) != -1;  // (full: copy everything)
-}
+static UboMarks ubo_marks = {.blk = ubo_inline, .span = ubo_inline_span, .slots = UBO_INLINE_SLOTS, .shift = 48};
+#define ubo_inline_gen ubo_marks.gen
+static int ubo_inline_slot(uint64_t blk) { return ubo_marks_slot(&ubo_marks, blk); }
+static bool ubo_inline_has(uint64_t blk) { return ubo_marks_has(&ubo_marks, blk); }
 void vk_ubo_inline_mark(uint64_t addr, uint64_t size) {
-    for (uint64_t blk = addr >> 8; size && blk <= (addr + size - 1) >> 8; blk++) {
-        uint64_t lo = addr > blk << 8 ? addr - (blk << 8) : 0, hi = addr + size - (blk << 8);
-        if (hi > 256) hi = 256;
-        for (uint32_t i = (uint32_t)(blk * 0x9E3779B97F4A7C15ull >> 48), n = 0; n < UBO_INLINE_SLOTS; i = (i + 1) & (UBO_INLINE_SLOTS - 1), n++) {
-            uint64_t v = atomic_load_explicit(&ubo_inline[i], memory_order_acquire);
-            uint64_t z = 0;
-            if (v != blk + 1 && !(!v && atomic_compare_exchange_strong(&ubo_inline[i], &z, blk + 1)) && z != blk + 1) continue;
-            uint32_t s = atomic_load_explicit(&ubo_inline_span[i], memory_order_acquire), t;
-            do {
-                uint32_t a = s ? s & 0xFFFF : (uint32_t)lo, b = s ? s >> 16 : (uint32_t)hi;
-                if (lo < a) a = (uint32_t)lo;
-                if (hi > b) b = (uint32_t)hi;
-                t = a | b << 16;
-                if (t == s) break;
-            } while (!atomic_compare_exchange_weak(&ubo_inline_span[i], &s, t));
-            if (t != s) atomic_fetch_add(&ubo_inline_gen, 1);
-            break;
-        }
-    }
+    bool filled = ubo_marks_add(&ubo_marks, addr, size);
+    // (the table's use in the log: at 4096 blocks and each doubling, and when it stops taking new ones)
+    static _Atomic uint32_t logged = 2048;
+    uint32_t u = atomic_load_explicit(&ubo_marks.used, memory_order_relaxed), l = atomic_load_explicit(&logged, memory_order_relaxed);
+    if (u >= l * 2 && atomic_compare_exchange_strong(&logged, &l, l * 2))
+        LOG("[vk] uniform update marks: %u blocks of 256 bytes (of %u)\n", u, ubo_marks_cap(&ubo_marks));
+    if (filled)
+        LOG("[vk] uniform update marks: table full at %u blocks; from now on every constant buffer is copied per draw\n", u);
 }
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);  // (below gmem_buf)
 static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
@@ -6832,6 +6976,8 @@ static bool cbwin_wanted(void) {
 RT_ON_RESET(ubo_inline_reset) {
     memset((void *)ubo_inline, 0, sizeof ubo_inline);
     memset((void *)ubo_inline_span, 0, sizeof ubo_inline_span);
+    atomic_store(&ubo_marks.used, 0);
+    atomic_store(&ubo_marks.full, 0);
     atomic_fetch_add(&ubo_inline_gen, 1);
 }
 
@@ -10418,6 +10564,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
     const uint32_t draw_w = draw_writes(pr);
+    fb_draw_count = (uint32_t)r->x[2];
     resolve_feedback(pr, draw_w);
     resolve_band(pr);
     scene_upscale(pr, r);
@@ -10601,8 +10748,11 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     // Dynamic vertex input: the layout (attributes, strides, divisors, the zero stream) built once per change // (from BOTWRecomp 8146cfa)
     static VkDynVi cur_vi;
-    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask))
-        vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, g_vk.divisor, dyn_vi_fmt, &cur_vi, vi_gen);
+    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask)) {
+        vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, &g_vk.divisor_caps, dyn_vi_fmt, &cur_vi, vi_gen);
+        for (int s = 0; s < 16; s++)
+            if (cur_vi.want[s] > 1) divisor_note(s, cur_vi.stride[s], cur_vi.want[s], cur_vi.divisor[s], "dynamic");
+    }
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
@@ -10619,6 +10769,7 @@ static void draw_(CmdRec *r, bool indexed) {
         k.stencil = pass_stencil;
         k.samples = pass_samples;
         if (!g_vk.dyn_vi) {  // (dynamic vertex input: none of it in the key, cur_vi above) // (from BOTWRecomp 8146cfa)
+            key_div_mask = key_div_approx = 0;
             for (int i = 0; i < 32; i++) {
                 if (!(pr->vi->attr_mask & (1u << i))) continue;
                 k.attr_mask |= 1u << i;
@@ -10635,11 +10786,26 @@ static void draw_(CmdRec *r, bool indexed) {
                 k.attr_bind[i] = stream;
                 k.used_streams |= 1u << stream;
             }
+            if (k.used_streams >> ZERO_BINDING & 1) {  // (ZERO_BINDING: past the driver's last binding, vk_zero_binding.h)
+                uint32_t zb = vk_zero_slot(k.used_streams & ~(1u << ZERO_BINDING), zero_binding_max());
+                if (zb < ZERO_BINDING) {
+                    for (int i = 0; i < 32; i++)
+                        if ((k.attr_mask >> i & 1) && k.attr_bind[i] == ZERO_BINDING) k.attr_bind[i] = zb;
+                    k.used_streams = (k.used_streams & ~(1u << ZERO_BINDING)) | 1u << zb;
+                    k.divisor[ZERO_BINDING] = zb + 1;
+                }
+            }
             for (int s = 0; s < 16; s++) {
                 if (!(k.used_streams & (1u << s))) continue;
+                if (k.divisor[ZERO_BINDING] == (uint32_t)s + 1) continue;  // (the constant stream: stride and divisor 0)
                 k.stride[s] = s < st.nstream ? st.stream[s][0] : 0;
-                k.divisor[s] = s < st.nstream && k.stride[s] ? st.stream[s][1] : 0;
-                if (k.divisor[s] > 1 && !g_vk.divisor) k.divisor[s] = 1;
+                uint32_t want = s < st.nstream && k.stride[s] ? st.stream[s][1] : 0;
+                k.divisor[s] = vk_divisor_map(&g_vk.divisor_caps, want, NULL);  // (vk_divisor.h)
+                if (want > 1) {
+                    divisor_note(s, k.stride[s], want, k.divisor[s], "static");
+                    if (k.divisor[s] != want) key_div_approx |= 1u << s;
+                }
+                if (k.divisor[s] > 1) key_div_mask |= 1u << s;
             }
         }
         for (uint32_t i = 0; i < k.ncolor && i < 8; i++) {
@@ -11005,12 +11171,53 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t used_streams = g_vk.dyn_vi ? cur_vi.used_streams : pp->k.used_streams;  // (from BOTWRecomp 8146cfa)
     const uint32_t *vi_strides = g_vk.dyn_vi ? cur_vi.stride : pp->k.stride;
     const uint32_t *vi_divisors = g_vk.dyn_vi ? cur_vi.divisor : pp->k.divisor;
+    int zero_slot = !g_vk.dyn_vi && pp->k.divisor[ZERO_BINDING] ? (int)pp->k.divisor[ZERO_BINDING] - 1 : ZERO_BINDING;  // (PipeKey)
+    static int div_expand = -1;  // (M08, vk_divisor_expand: LARECOMP_VK_DIVISOR_EXPAND=1)
+    if (div_expand < 0) {
+        div_expand = getenv("LARECOMP_VK_DIVISOR_EXPAND") && atoi(getenv("LARECOMP_VK_DIVISOR_EXPAND"));
+        if (div_expand) LOG("[vk] instance divisors the driver lacks: streams expanded per draw (LARECOMP_VK_DIVISOR_EXPAND)\n");
+    }
     for (int s = 0; s < 17; s++) {
         if (!(used_streams & (1u << s))) continue;
-        VkSpan sp;
-        if (s == ZERO_BINDING) {
+        VkSpan sp = {0};
+        uint32_t want_div = 0;  // (M08) the divisor this stream asks for where its pipeline reads it with 1 (approximated)
+        if (div_expand && s < 16) {
+            if (g_vk.dyn_vi) want_div = cur_vi.approx_mask >> s & 1 ? cur_vi.want[s] : 0;
+            else if (s < (int)st.nstream && pp->k.stride[s] && pp->k.divisor[ZERO_BINDING] != (uint32_t)s + 1 &&
+                     st.stream[s][1] > 1 && pp->k.divisor[s] != st.stream[s][1])
+                want_div = st.stream[s][1];  // (the bound pipeline's own key: the last key built may be another's)
+        }
+        uint64_t exp_bytes = want_div > 1 && vi_strides[s] && st.vbuf[s].addr && st.vbuf[s].size && s != zero_slot
+                                 ? ((uint64_t)base_inst + inst) * vi_strides[s] : 0;
+        if (exp_bytes > (4u << 20)) exp_bytes = 0;  // (larger: the approximation, as before)
+#ifdef __ANDROID__
+        if (exp_bytes) {
+            // Expanded on the CPU, from what the CPU sees while the draw is recorded: not a stream the GPU wrote (shader
+            // stores, buffer copies still to land) or reads in place from the heap, where it may be newer by then
+            uint64_t a = st.vbuf[s].addr, n = vk_divisor_reach(vi_strides[s], want_div, base_inst, inst);
+            VkBuffer xb;
+            VkDeviceSize xo;
+            if (n > st.vbuf[s].size) n = st.vbuf[s].size;
+            if ((bcopy_npend && bcopy_pending(a, a + n)) || gres_vertex(a, n, &xb, &xo) ||
+                (!gcopy_mode && gmem_buf && a >= HEAP_BASE && a + n <= HEAP_BASE + gmem_size)) {
+                if (div_expand_gpu++ == 0)
+                    LOG("[vk] instance divisor %u: stream %d not expanded - the GPU's data (fs %016llx)\n", want_div, s,
+                        (unsigned long long)g_cur_fs_hash);
+                exp_bytes = 0;
+            }
+        }
+#endif
+        if (s == zero_slot) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
+        } else if (exp_bytes) {  // (M08: the stream every want_div-th instance, expanded)
+            sp = vk_transient(exp_bytes + 256, 16);  // (+256: attributes past the last element's stride read zeros, as "need")
+            vk_divisor_expand((const uint8_t *)(uintptr_t)st.vbuf[s].addr, st.vbuf[s].size, vi_strides[s], want_div, base_inst, inst,
+                              (uint8_t *)sp.ptr);
+            memset((uint8_t *)sp.ptr + exp_bytes, 0, 256);
+            if (div_draws_expanded++ == 0)
+                LOG("[vk] instance divisor %u: stream %d (stride %u) expanded for a draw of %u instances from %u (%llu bytes, fs %016llx)\n",
+                    want_div, s, vi_strides[s], inst, base_inst, (unsigned long long)exp_bytes, (unsigned long long)g_cur_fs_hash);
         } else {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
@@ -11020,7 +11227,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // directly, the heap past the stream (the next buffers' data) bent the quad into a hard-edged band.
             uint64_t reach = 0;
             if (vi_strides[s] && !use_index)
-                reach = vi_divisors[s] ? ((uint64_t)base_inst + inst + vi_divisors[s] - 1) / vi_divisors[s] * vi_strides[s]
+                reach = vi_divisors[s] ? vk_divisor_reach(vi_strides[s], vi_divisors[s], base_inst, inst)
                                      : ((uint64_t)first + count) * vi_strides[s];
             if (v.addr && v.size && reach > v.size && reach <= (1u << 20)) {
                 sp = vk_transient(reach, 16);
@@ -11066,7 +11273,7 @@ static void draw_(CmdRec *r, bool indexed) {
             }
             uint64_t stride = vi_strides[s], need;
             if (!stride) need = 256;
-            else if (vi_divisors[s]) need = ((uint64_t)base_inst + inst + vi_divisors[s] - 1) / vi_divisors[s] * stride + 256;
+            else if (vi_divisors[s]) need = vk_divisor_reach((uint32_t)stride, vi_divisors[s], base_inst, inst) + 256;
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
@@ -11139,6 +11346,19 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     // ---- draw
+    {   // (vk_divisor.h) draws reading a stream every n-th instance: as asked, approximated, or from a firstInstance the
+        // driver may not offset there (supportsNonZeroFirstInstance false). No indirect draws reach Vulkan: NVN's are not
+        // done (CMD_DRAW_*_INDIRECT, logged).
+        uint32_t dm = g_vk.dyn_vi ? cur_vi.div_mask : key_div_mask, am = g_vk.dyn_vi ? cur_vi.approx_mask : key_div_approx;
+        if (dm | am) {
+            div_draws++;
+            if (am) div_draws_approx++;
+            if (dm && !vk_divisor_first_ok(&g_vk.divisor_caps, 2, base_inst) && div_draws_first++ == 0)
+                LOG("[vk] instance divisor: a draw from firstInstance %u (fs %016llx, frame %llu) - the driver does not promise "
+                    "a non-zero one with a divisor above 1 (supportsNonZeroFirstInstance)\n", base_inst,
+                    (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
+        }
+    }
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
@@ -11460,6 +11680,21 @@ static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, const FormatIn
     *img = st.copy_image_stride ? st.copy_image_stride : *row * hb;
 }
 
+// GPU-side writes into a BC texture the GPU can't sample as BC (b->bc_vf: decoded on upload, or kept as EAC / ASTC
+// blocks with LARECOMP_BC_EAC / LARECOMP_BC3_ASTC). Those copies move the game's raw blocks, not the converted image.
+// M05 keeps BC textures with NVN's image flag (0x4) decoded until it is known whether the GPU writes them in the world,
+// so each texture written so is logged once (32 at most).
+static void bc_write_note(const NvnTexture *t, const TexBackend *b, const char *how) {
+    if (!t || !b || !b->bc_vf) return;
+    static const NvnTexture *seen[32];
+    static int n;
+    for (int i = 0; i < n; i++) if (seen[i] == t) return;
+    if (n == 32) return;
+    seen[n++] = t;
+    LOG("[bcwrite] %s into a BC texture %ux%ux%u (nvn %#x, flags %#x, image vk %d) at frame %llu\n", how, t->width, t->height,
+        t->depth, t->format, t->flags, (int)b->format, (unsigned long long)renderer_present_count());
+}
+
 static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     snap_reason = "buf2tex"; snapshots_invalidate(NULL);
     NvnTexture *t = (NvnTexture *)(uintptr_t)dst->tex;
@@ -11480,6 +11715,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
+    bc_write_note(t, b, "buffer copy");
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
@@ -11604,6 +11840,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
     TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
+    bc_write_note(dt, d, "texture copy");
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
@@ -11658,6 +11895,12 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         return;
     }
     if (s->samples != d->samples) return;
+#ifdef __ANDROID__
+    if (tex_blocks(d)) {  // (from one kept as blocks into a plain image: the blit below reads it)
+        tex_blocks_copy(cb, s, d, slv, sly, dlv, dly, sx0, sy0, dx0, dy0, sw, sh, dw, dh);
+        return;
+    }
+#endif
     if (sw == dw && sh == dh && s->format == d->format) {
         VkImageCopy c = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
                          .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
@@ -12228,7 +12471,10 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // read in place), sgsr (Snapdragon GSR 1 for the scene instead of the setting's upscaler), nobarrier (no barrier at
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
-// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip). -1: not under test.
+// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), fbnobreak (a target its pass wrote, read in
+// place without ending the pass first - resolve_feedback: unsafe, what those pass breaks cost on a tile GPU), dcopy
+// (depth sampled after its pass wrote it: a copy instead of ending the pass, the rule off Mali - resolve_feedback). -1:
+// not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
     static char w[32];
@@ -12420,7 +12666,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_DEPTH_CLAMP: pipeline_dirty |= st.depth_clamp != (r->x[0] != 0); st.depth_clamp = r->x[0] != 0; break;
-        case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
+        case CMD_SET_COPY_STRIDES: break;  // (no longer recorded: each copy carries its strides)
         case CMD_CLEAR_COLOR: {
             snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
@@ -12618,8 +12864,9 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_COPY_TEXTURE_TO_TEXTURE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); break; }
         case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); break; }
-        case CMD_COPY_BUFFER_TO_TEXTURE: copy_buffer_to_texture(r->x[0], x); break;
-        case CMD_COPY_TEXTURE_TO_BUFFER: copy_texture_to_buffer(x, r->x[3]); break;
+        // (the strides of the command buffer that recorded the copy: cmdbuf.c record_copy_strides)
+        case CMD_COPY_BUFFER_TO_TEXTURE: st.copy_row_stride = r->x[5]; st.copy_image_stride = r->x[6]; copy_buffer_to_texture(r->x[0], x); break;
+        case CMD_COPY_TEXTURE_TO_BUFFER: st.copy_row_stride = r->x[5]; st.copy_image_stride = r->x[6]; copy_texture_to_buffer(x, r->x[3]); break;
         case CMD_SIGNAL_EVENT: event_signal(r); break;
         case CMD_DRAW_ARRAYS_INDIRECT: case CMD_DRAW_ELEMENTS_INDIRECT: case CMD_DISPATCH_INDIRECT: {
             static int n[3];
