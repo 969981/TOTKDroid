@@ -22,6 +22,7 @@
 #include "../../hle.h"
 #include "../../kernel.h"
 #include "shaders.h"
+#include "glsl_input_att.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #if defined(__has_include)
@@ -53,6 +54,52 @@ static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wai
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
+// LARECOMP_BREAK_TRACE=1 (diagnostic): those pass ends by fragment shader and target read (depth, or colour target k),
+// the 8 most frequent logged with each [vk] line: what a shrine's ~200 pass ends a frame on Mali are made of.
+static struct { uint64_t fs; uint32_t what, n, cmin, cmax, w, h, fmt; } brk_row[48];
+static int brk_rows, brk_on = -1;
+static uint64_t brk_other;
+static void break_note(uint32_t bit, const NvnTexture *t, uint32_t count, uint64_t fs) {
+    if (brk_on < 0) brk_on = getenv("LARECOMP_BREAK_TRACE") != NULL;
+    if (!brk_on || !t) return;
+    uint32_t what = bit & (1u << 8) ? 8 : (uint32_t)__builtin_ctz(bit);
+    int i = 0;
+    while (i < brk_rows && !(brk_row[i].fs == fs && brk_row[i].what == what && brk_row[i].w == t->width && brk_row[i].h == t->height)) i++;
+    if (i == brk_rows) {
+        if (brk_rows == 48) { brk_other++; return; }
+        brk_rows++;
+        brk_row[i].fs = fs, brk_row[i].what = what, brk_row[i].n = 0, brk_row[i].cmin = count, brk_row[i].cmax = count;
+        brk_row[i].w = t->width, brk_row[i].h = t->height, brk_row[i].fmt = t->format;
+    }
+    brk_row[i].n++;
+    if (count < brk_row[i].cmin) brk_row[i].cmin = count;
+    if (count > brk_row[i].cmax) brk_row[i].cmax = count;
+}
+static uint64_t stat_inplace_bars;  // (LARECOMP_AB=<frames>:fbbar: in-pass barriers instead of those pass ends)
+static bool inplace_bar_due;       // (this draw's: emitted once its pass is open - draw)
+static uint64_t stat_inplace_atts;  // (LARECOMP_FEEDBACK_INPUT_ATT: draws that read a target their pass wrote as an input attachment, no pass end)
+static bool inplace_att_due;        // (this draw's barrier for them: emitted once its pass is open - draw)
+static void break_flush(void) {
+    if (brk_on <= 0 || (!brk_rows && !stat_inplace_bars && !stat_inplace_atts)) return;
+    uint64_t total = brk_other;
+    for (int i = 0; i < brk_rows; i++) total += brk_row[i].n;
+    LOG("[break] %llu pass ends for in-place reads (%d shader/target pairs; %llu in-pass barriers instead; %llu read as input attachments):",
+        (unsigned long long)total, brk_rows, (unsigned long long)stat_inplace_bars, (unsigned long long)stat_inplace_atts);
+    stat_inplace_bars = 0;
+    stat_inplace_atts = 0;
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int i = 0; i < brk_rows; i++) if (brk_row[i].n && (best < 0 || brk_row[i].n > brk_row[best].n)) best = i;
+        if (best < 0) break;
+        if (brk_row[best].what == 8) LOG(" | fs %016llx depth", (unsigned long long)brk_row[best].fs);
+        else LOG(" | fs %016llx colour %u", (unsigned long long)brk_row[best].fs, brk_row[best].what);
+        LOG(" %ux%u fmt %#x: %u (count %u-%u)", brk_row[best].w, brk_row[best].h, brk_row[best].fmt, brk_row[best].n,
+            brk_row[best].cmin, brk_row[best].cmax);
+        brk_row[best].n = 0;
+    }
+    LOG("\n");
+    brk_rows = 0, brk_other = 0;
+}
 static uint64_t stat_upload_bytes;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
@@ -126,6 +173,8 @@ static const void *g_cur_rec;  // (exec_list: the record being run)
 static struct { const void *rec; uint32_t aspects; } lclear[16];
 static int nlclear;
 static uint32_t pass_written;  // (the attachments this pass's draws wrote so far: draw_writes)
+static uint32_t pass_att_used;  // (LARECOMP_FEEDBACK_INPUT_ATT: colour targets this pass's draws read as input attachments - memory
+                                // lacks the pass's writes to them, a sampled read of one ends the pass: resolve_feedback)
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
 
 // ---- Color targets a pass never draws into, left out of it (a tiler's: Mali; LARECOMP_DETACH=0 / 1: off / on any
@@ -144,6 +193,10 @@ static uint8_t pass_detached;  // color slots left out of the open pass
 static bool det_clear_next;    // (a clear begins the next pass: everything attached)
 static uint64_t stat_det_passes, stat_det_slots, stat_det_miss;
 static uint64_t g_cur_fs_hash;  // (below)
+// (vk_divisor.h) streams asking for an instance divisor above 1, counted before vk_divisor_map - layouts: pipeline keys /
+// dynamic vertex inputs built with one; draws: those drawn with one. Totals in renderer_stats.
+static uint64_t div_layouts, div_layouts_approx, div_draws, div_draws_approx, div_draws_first, div_draws_expanded, div_expand_gpu;
+static uint32_t key_div_mask, key_div_approx;  // (static vertex input) the current key's streams: divisor above 1 / approximated
 static int det_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -1528,9 +1581,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}};
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024}};  // (LARECOMP_FEEDBACK_INPUT_ATT)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 6, .pPoolSizes = sizes};
+                                             .poolSizeCount = 7, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -2223,6 +2277,20 @@ static bool wait_built_budget(_Atomic int *state) {
 
 static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *steal_arg, uint64_t wd_arg) {
     if (atomic_load_explicit(state, memory_order_acquire)) return;
+    // Safety ceiling so a hung driver compiler (e.g. Mali-G925 #193) skips that draw instead of freezing forever.
+    // LARECOMP_BUILD_WAIT_MAX_MS=<ms> (default 10000; 0: wait without a limit).
+    static int64_t max_ns = -1;
+    if (max_ns < 0) {
+        const char *e = getenv("LARECOMP_BUILD_WAIT_MAX_MS");
+        long ms = e ? atol(e) : 10000;
+        max_ns = ms > 0 ? (int64_t)ms * 1000000ll : 0;
+    }
+    static _Atomic int *stuck[16];
+    static int nstuck;
+    if (max_ns > 0) {
+        for (int i = 0; i < nstuck; i++)
+            if (stuck[i] == state) return;  // (already timed out once while still building: caller skips until state != 0)
+    }
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, wd_arg);  // (freeze watchdog; covers the stolen builds too)
 #else
@@ -2250,6 +2318,12 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
                 free(j);
                 continue;
             }
+        }
+        if (max_ns > 0 && (int64_t)(plat_now_ns() - t0) >= max_ns) {
+            LOG("[vk] shader/pipeline build %llx still running after %lld ms: skipping draw instead of hanging (#193)\n",
+                (unsigned long long)wd_arg, (long long)((plat_now_ns() - t0) / 1000000ll));
+            stuck[nstuck < 16 ? nstuck++ : 15] = state;
+            break;
         }
         struct timespec until;  // (timed: a job another thread starts for it can be queued without a wake)
         clock_gettime(CLOCK_REALTIME, &until);
@@ -2388,7 +2462,20 @@ const char *renderer_stats(void) {
              atomic_exchange(&stat_compiles, 0), (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    break_flush();
     up_log();
+    {   // (vk_divisor.h) instance divisors above 1 since the start, when they change
+        static uint64_t l_layouts, l_draws;
+        if (div_layouts != l_layouts || div_draws != l_draws) {
+            l_layouts = div_layouts, l_draws = div_draws;
+            LOG("[vk] divisors (%s): %llu layouts asked above 1 (%llu approximated), %llu draws (%llu approximated, %llu from "
+                "a firstInstance the driver may not offset, %llu streams expanded)\n", vk_divisor_path_name(g_vk.divisor_caps.path),
+                (unsigned long long)div_layouts, (unsigned long long)div_layouts_approx, (unsigned long long)div_draws,
+                (unsigned long long)div_draws_approx, (unsigned long long)div_draws_first, (unsigned long long)div_draws_expanded);
+        }
+    }
+    extern void vk_texture_trace_tick(void);  // (LARECOMP_TEXTURE_TRACE: textures.c's tables, one window per [vk] line)
+    vk_texture_trace_tick();
     {   // (BOTWRecomp b4e80e7) programs built from the .smeta cache (no translation, no shaderc) and those translated, this interval / since the start
         uint64_t mh = atomic_exchange_explicit(&stat_meta_hits, 0, memory_order_relaxed);
         uint64_t mm = atomic_exchange_explicit(&stat_meta_misses, 0, memory_order_relaxed);
@@ -2519,6 +2606,21 @@ const char *renderer_stats(void) {
 // Baked state changes and pass restarts invalidate the last pipeline; dynamic state does not.
 static bool pipeline_dirty = true;
 static uint64_t vi_gen = 1;  // bumped when the vertex attributes / streams may differ (dynamic vertex input, dyn_vi.h)
+// (vk_divisor.h) a stream asking for an instance divisor above 1 (div_layouts, above): the first one and the first
+// approximated one logged with their context
+static void divisor_note(int s, uint32_t stride, uint32_t want, uint32_t got, const char *where) {
+    static bool logged, logged_approx;
+    div_layouts++;
+    if (got != want) div_layouts_approx++;
+    if (logged && (got == want || logged_approx)) return;
+    logged = true;
+    if (got != want) logged_approx = true;
+    const VkDivisorCaps *c = &g_vk.divisor_caps;
+    LOG("[vk] instance divisor %u: stream %d (stride %u, %s vertex input, fs %016llx, frame %llu) drawn with divisor %u - %s\n",
+        want, s, stride, where, (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count(), got,
+        got == want ? vk_divisor_path_name(c->path)
+        : c->path == VK_DIVISOR_NONE ? c->reason : "approximated: above maxVertexAttribDivisor");
+}
 
 static void st_defaults(void) {
     pipeline_dirty = true;
@@ -2572,6 +2674,7 @@ static uint32_t tex_wh[2][64][2];
 
 // ================================================================== render passes
 static VkFormat pass_color[8], pass_depth, pass_stencil;
+static VkImageView pass_cview_vk[8];  // (the open pass's colour views as its framebuffer has them, NULL where none: input attachments - stage_set)
 static uint32_t pass_ncolor, pass_samples = 1, pass_w, pass_h;
 static bool pass_noatt;
 static int debug_pass_no;
@@ -3122,6 +3225,43 @@ static void vk_end_pass_at(int line) {
 }
 
 static uint32_t level_extent(uint32_t v, uint32_t lv) { v >>= lv; return v ? v : 1; }
+#ifdef __ANDROID__
+// A BC texture kept as blocks on a GPU without BC (BC1 / BC3 -> ASTC 4x4, BC4 / BC5 -> EAC, textures.c bc_keep_format):
+// a compressed image, so never a blit destination or an attachment, and copied in whole 4x4 blocks
+static bool tex_blocks(const TexBackend *b) {
+    return b->bc_vf && b->format >= VK_FORMAT_EAC_R11_UNORM_BLOCK && b->format <= VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+}
+static int tex_blocks_kind(VkFormat f) {  // (EAC R11, EAC RG11, ASTC 4x4: copies only within one)
+    return f <= VK_FORMAT_EAC_R11_SNORM_BLOCK ? 1 : f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK ? 2 : 3;
+}
+// One axis of a block copy: both offsets on a block edge, the extent whole blocks (rounded up inside both images) or
+// reaching both images' edges
+static bool tex_blocks_axis(int s0, int d0, int *e, int sl, int dl) {
+    if ((s0 | d0) & 3) return false;
+    int r = (*e + 3) & ~3;
+    if (s0 + r <= sl && d0 + r <= dl) { *e = r; return true; }
+    return s0 + *e == sl && d0 + *e == dl;
+}
+// A copy into a texture kept as blocks: from another of the same kind, unscaled, in whole blocks; anything else is
+// left out (a blit would write into a compressed image)
+static void tex_blocks_copy(VkCommandBuffer cb, const TexBackend *s, const TexBackend *d, uint32_t slv, uint32_t sly,
+                            uint32_t dlv, uint32_t dly, int sx0, int sy0, int dx0, int dy0, int sw, int sh, int dw, int dh) {
+    int ew = sw, eh = sh;
+    if (tex_blocks(s) && sw == dw && sh == dh && tex_blocks_kind(s->format) == tex_blocks_kind(d->format) &&
+        tex_blocks_axis(sx0, dx0, &ew, (int)level_extent(s->width, slv), (int)level_extent(d->width, dlv)) &&
+        tex_blocks_axis(sy0, dy0, &eh, (int)level_extent(s->height, slv), (int)level_extent(d->height, dlv))) {
+        VkImageCopy c = {.srcSubresource = {s->aspect, slv, sly, 1}, .srcOffset = {sx0, sy0, 0},
+                         .dstSubresource = {d->aspect, dlv, dly, 1}, .dstOffset = {dx0, dy0, 0},
+                         .extent = {(uint32_t)ew, (uint32_t)eh, 1}};
+        vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        return;
+    }
+    static int nlog;
+    if (nlog++ < 8)
+        LOG("[copytex] copy into a BC texture kept as blocks left out: vk %d (%d,%d %dx%d) -> vk %d (%d,%d %dx%d)\n", s->format,
+            sx0, sy0, sw, sh, d->format, dx0, dy0, dw, dh);
+}
+#endif
 static int rt_kind(uint32_t f);
 
 // The frame the 3D scene's G-buffer was last drawn in (a pass of 3+ scene-sized targets with depth): widescreen.c
@@ -3395,6 +3535,14 @@ static void begin_pass(void) {
         if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], true, TEXTYPE_2D);
         TexBackend *b = t->backend;
         if (!v) continue;
+#ifdef __ANDROID__
+        if (!bc_shadow && tex_blocks(b)) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
+            static int nlog;
+            if (nlog++ < 4) LOG("[vk] target %ux%u (nvn %#x) kept as blocks (vk %d), no shadow: not drawn\n", t->width, t->height,
+                                t->format, b->format);
+            continue;
+        }
+#endif
         if (!vf) {
             bool view_fmt = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 4);
             if (view_fmt && vk_format(t->format) != b->format && rt_kind(st.rt.cview[i].format) != rt_kind(t->format)) {
@@ -3573,9 +3721,10 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+    for (uint32_t i = 0; i < 8; i++) pass_cview_vk[i] = i < pass_ncolor && pass_color[i] != VK_FORMAT_UNDEFINED ? ca[i].imageView : VK_NULL_HANDLE;
     if (!g_vk.dyn_render || !rpCmdBeginRendering(cb, &ri))
-        vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                           (VkSampleCountFlagBits)pass_samples);
+        vk_begin_rendering_ex(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                              (VkSampleCountFlagBits)pass_samples, true);
     if (g_debug_frame) {  // (LARECOMP_DEBUG_RT=<n>: the pass's color target n where it has one, else its first)
         static int rt_i = -1;
         if (rt_i < 0) rt_i = getenv("LARECOMP_DEBUG_RT") ? atoi(getenv("LARECOMP_DEBUG_RT")) & 7 : 0;
@@ -3612,6 +3761,7 @@ static void begin_pass(void) {
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     pass_written = 0;
+    pass_att_used = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -3828,7 +3978,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = pc_layout()};
     {   // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples);
+        VkRenderPass crp = vk_rp_compat_ex(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples, true);
         if (crp) pi.pNext = rinfo.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
@@ -3926,7 +4076,7 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
         int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
+        if (((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) ||
             (ubo && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
         else if (ubo &&
@@ -3975,6 +4125,8 @@ typedef struct {
     uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
     uint64_t meta_h1[2], meta_h2[2];  // (.smeta keys of its stages: vertex, fragment; BOTWRecomp b4e80e7)
     bool meta_key_ok[2];
+    uint8_t fetch_n, fetch_slot[4], fetch_att[4];  // (LARECOMP_FEEDBACK_INPUT_ATT: a variant that reads these fragment textures - slot
+                                                   // numbers - as input attachments of these colour targets; fetch_n 0: a normal program)
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
     uint32_t used_s;    // when a draw last used it (g_exec_s), and that submission (prog_evict)
     uint64_t used_seq;
@@ -4195,7 +4347,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     uint32_t f = 0, e = 0;
     if (!g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL) f |= MW_TF_NO_INT64;
     if (gcopy_mode || gwin_mode) f |= MW_TF_GMEM_MAP_ALL;
-    if (gmem_bda != 0) f |= MW_TF_GMEM_BDA;
+    if (gmem_bda != 0) f |= MW_TF_GMEM_BDA | MW_TF_GMEM_BDA_SAFE;
     if (gmem_bda != 0 && g_vk.host_import) f |= MW_TF_GMEM_BDA_COMPUTE;  // (Mali only: Turnip keeps the gfast_ copy)
     if (gmem_bda != 0 && hch_size) f |= MW_TF_GMEM_CHUNKS | (uint32_t)(__builtin_ctzll(hch_size) - 2) << 16;
     if (gcopy_mode && !getenv("LARECOMP_NO_GMISS")) f |= MW_TF_GMEM_MISS_LOG;
@@ -4349,9 +4501,20 @@ static void translate_program(void *arg) {
         int slot = g ? atoi(g + 15) : -1;
         p->fs_gather = slot >= 0 && slot < p->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
     }
+    if (p->fetch_n) {  // (LARECOMP_FEEDBACK_INPUT_ATT: the variant - those textures read as input attachments; refused: the draws keep the pass end)
+        char why[200];
+        char *g = glsl_input_att(p->fi->msl, p->fetch_slot, p->fetch_att, p->fetch_n, why, sizeof why);
+        if (!g) {
+            LOG("[shader] fs %llx: not readable as input attachments: %s\n", (unsigned long long)p->code[1], why);
+            signal_build_done(&p->state, 2);
+            return;
+        }
+        free(p->fi->msl);
+        p->fi->msl = g;
+    }
 #ifdef __ANDROID__
     // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
-    if (meta_cache_on() && !(p->vkey.perf & MW_PERF_VSTRIM)) {  // (the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
+    if (meta_cache_on() && !(p->vkey.perf & MW_PERF_VSTRIM) && !p->fetch_n) {  // (variants write no .smeta; the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
         p->meta_key_ok[1] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &p->fkey,
@@ -4487,6 +4650,48 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     return p;
 }
 
+// (LARECOMP_FEEDBACK_INPUT_ATT) base's variant that reads its fragment textures slot[0..n) as input attachments of the colour
+// targets att[0..n): in prog_cache under a hash of its own, always translated (no .smeta: neither read nor written, the
+// normal program's caches stay as they are), never urgent - the draw that wants it keeps ending its pass until it is
+// ready (state 1). NULL: no room, or the hash met another program.
+static Prog *get_program_fetch(Prog *base, const uint8_t slot[4], const uint8_t att[4], int n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 2; i++) { uint64_t a = base->code[i]; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
+    h = hash_words(h, &base->vkey, sizeof base->vkey);
+    for (int i = 0; i < 8; i++) { h ^= base->fkey.rt_kind[i]; h *= 0x100000001B3ull; }
+#ifdef __ANDROID__
+    if (base->fkey.no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }
+#endif
+    h = (h ^ 0x1F3D5B79A4C6E8F1ull) * 0x100000001B3ull;  // (a variant's)
+    for (int i = 0; i < n; i++) h = (h ^ ((uint64_t)slot[i] | (uint64_t)att[i] << 8 | (uint64_t)(i + 1) << 16)) * 0x100000001B3ull;
+    if (!h) h = 1;
+    VkObjectEntry *entry = vk_object_slot(&prog_cache, h);
+    if (entry->object) {
+        Prog *hit = entry->object;
+        if (hit->fetch_n != n || memcmp(hit->fetch_slot, slot, (size_t)n) || memcmp(hit->fetch_att, att, (size_t)n) ||
+            hit->code[0] != base->code[0] || hit->code[1] != base->code[1])
+            return NULL;
+        return prog_used(hit);
+    }
+    Prog *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    entry->object = p;
+    prog_used(p);
+    for (int i = 0; i < 2; i++) p->code[i] = base->code[i], p->cmax[i] = base->cmax[i], p->const_bytes[i] = base->const_bytes[i];
+    p->vkey = base->vkey;
+    p->fkey = base->fkey;
+    p->fetch_n = (uint8_t)n;
+    memcpy(p->fetch_slot, slot, (size_t)n);
+    memcpy(p->fetch_att, att, (size_t)n);
+    char pairs[64] = "";
+    for (int i = 0, l = 0; i < n && l < (int)sizeof pairs; i++)
+        l += snprintf(pairs + l, sizeof pairs - (size_t)l, "%s%u->%u", i ? ", " : "", slot[i], att[i]);
+    LOG("[vk] fs %016llx (code %llx): a variant reading %d texture%s as input attachment%s (slot->colour: %s)\n",
+        (unsigned long long)g_cur_fs_hash, (unsigned long long)p->code[1], n, n > 1 ? "s" : "", n > 1 ? "s" : "", pairs);
+    run_translate_ex(translate_program, p, false);
+    return p;
+}
+
 // ================================================================== vertex formats / fixed function tables
 static int attr_kind(uint32_t fmt) {
     switch (fmt) {
@@ -4619,6 +4824,22 @@ static VkFormat vertex_format_supported(VkFormat f) {
 
 static VkFormat dyn_vi_fmt(uint32_t fmt) { return vertex_format_supported(vertex_format(fmt)); }  // (dyn_vi.h; from BOTWRecomp 8146cfa)
 
+// (ZERO_BINDING, PipeKey; vk_zero_binding.h) the highest binding the constant stream may take. LARECOMP_VK_ZERO_BINDING=16:
+// binding 16 on any driver, as before 15/12.
+#include "vk_zero_binding.h"
+static uint32_t zero_binding_max(void) {
+    static int zb = -1;
+    if (zb < 0) {
+        const char *e = getenv("LARECOMP_VK_ZERO_BINDING");
+        uint32_t lim = g_vk.props.limits.maxVertexInputBindings;
+        zb = (int)vk_zero_binding_max(lim, e && atoi(e) == 16);
+        LOG("[vk-cap] vertex input bindings %u: unbound attributes' constant stream at %s%s\n", lim,
+            zb == 16 ? "binding 16" : "the highest binding a draw leaves free", e ? " (LARECOMP_VK_ZERO_BINDING)" : "");
+    }
+    return (uint32_t)zb;
+}
+
+
 static VkBlendFactor blend_factor(uint8_t f) {
     switch (f) {
     case 1: return VK_BLEND_FACTOR_ZERO;
@@ -4732,6 +4953,12 @@ typedef struct {
 } PipeFx;
 
 // Everything a pipeline bakes in, captured by value so it can be built on a worker thread.
+// ZERO_BINDING: the constant stream unbound attributes read ((0, 0, 0, 1)). Binding 16 is past the last binding of a
+// driver that allows 16 (maxVertexInputBindings, Arm's): there the stream goes in the highest binding the draw's own
+// streams leave free (zero_binding_max), and the key records it as divisor[ZERO_BINDING] = binding + 1 (stream 16 unused
+// then). MaliSX2 0.7.0 (Arm r44p1) on the Note 12's Mali-G68 read another attribute of such a draw wrong with binding 16
+// - TOTK's Steward Construct parts' bone index (R8_UINT at byte 6), the hands drawn as huge blades across the view
+// (15/12; the data was right, a shader with the index from elsewhere drew them in place); Arm's r32p1 got it right.
 #define ZERO_BINDING 16
 typedef struct {
     Prog *prog;
@@ -4992,7 +5219,7 @@ static void build_pipeline(void *arg) {
             if (!(k->used_streams & (1u << s))) continue;
             bool inst = k->divisor[s] != 0;
             vb[nb++] = (VkVertexInputBindingDescription){s, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};
+            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};  // (KHR: the same structure)
         }
         dvi.vertexBindingDivisorCount = nd;
         dvi.pVertexBindingDivisors = vd;
@@ -5062,7 +5289,7 @@ static void build_pipeline(void *arg) {
                                        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
                                        .layout = k->prog->layout};
     {   // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples);
+        VkRenderPass crp = vk_rp_compat_ex(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples, true);
         if (crp) pi.pNext = ri.pNext, pi.renderPass = crp;
     }
 #ifdef __ANDROID__
@@ -5667,9 +5894,43 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
-static void resolve_feedback(Prog *pr, uint32_t draw_written) {
+// LARECOMP_FEEDBACK_SNAP_LARGE=1 (experimental, off by default; only where targets are read in place): a draw of 256 or
+// more vertices or indices that writes depth and samples a colour target it writes itself reads a copy made before it,
+// at most 8 such draws a frame, instead of the target in place. Its triangles then no longer read what the triangles
+// beside them are writing, which a pass that runs in system memory (Turnip's in-place passes) lets through.
+// SwitchUNative's TOTK (v1.0.1, 15/12/2026, Odin 3, Turnip): shrine floors (one draw blending itself into its three
+// 1600x896 targets) flickered with dark triangles, 0.36% of their pixels; 0.001% with such copies, +0.9 ms of GPU there.
+// The small decals at a shrine's entrance (157 of 12 indices) read their targets the same way; copying for them too cost
+// 480 full-screen copies a frame, hence the size and the limit. Seen on TOTKDroid on 15/12/2026 (POCO F7 Ultra, Turnip
+// V37, native BC, a player's shrine save): dark blocks on the floor in 6 of 6 screenshots, none in 6 with this option
+// (~6 more copies a frame; candidate for #170).
+static uint32_t fb_draw_count;  // (draw_: the draw's vertex or index count, for the rule above)
+static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw falls back to it when the new pass lacks a view)
+
+// *ppr: the draw's program - with LARECOMP_FEEDBACK_INPUT_ATT, swapped for its input attachment variant (get_program_fetch)
+static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
+    Prog *pr = *ppr;
     nfeedback = 0;
     ninplace = 0;
+    fetch_base = NULL;
+    inplace_att_due = false;
+    uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
+    static int snap_large = -1;
+    if (snap_large < 0) {
+        const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
+#ifdef __ANDROID__
+        snap_large = e ? atoi(e) != 0 : g_vk.is_turnip;
+#else
+        snap_large = e && atoi(e) != 0;
+#endif
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
+                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
+    }
+    static uint64_t large_frame;
+    static int large_draws;
+    if (snap_large && renderer_present_count() != large_frame) large_frame = renderer_present_count(), large_draws = 0;
+    bool large = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1] && large_draws < 8;
+    bool large_taken = false;
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
@@ -5681,11 +5942,63 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
     if (always < 0) always = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
     uint32_t written = draw_written | (in_pass && !st.rt_dirty ? pass_written : 0);
     ShaderInfo *infos[2] = {pr->vi, pr->fi};
+    // LARECOMP_FEEDBACK_INPUT_ATT: where the loop below would end the pass for a colour target this pass wrote (the in-place
+    // branch's break), a fragment shader that reads it at its own pixel gets its variant, reading the target as an input
+    // attachment after a barrier per region (draw), when that is ready: every texture that would break the pass must be one
+    // the variant takes (up to 4: fragment stage, plain 2D, one colour slot, still in the pass). Building or refused: the
+    // pass ends as before, and the variant keeps building.
+    if (!always && g_inplace_copy == 0 && in_pass && !st.rt_dirty && !pr->fetch_n && vk_feedback_input_att() &&
+        AB("copy") != 1 && AB("fbnobreak") != 1 && AB("inatt") != 0) {  // (LARECOMP_AB=<frames>:inatt: side 0 ends the pass as before)
+        uint8_t fa_slot[4], fa_att[4];
+        int fa_n = 0;
+        bool fa_ok = true;
+        for (int sg = 0; sg < 2 && fa_ok; sg++)
+            for (int i = 0; i < infos[sg]->ntex && fa_ok; i++) {
+                NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
+                if (!is_attachment_entry(e)) continue;
+                NvnTexture *t = e->tex;
+                uint32_t bit = 0;
+                if (t == st.rt.depth) bit |= 1u << 8;
+                for (int k = 0; k < st.rt.ncolor; k++) if (st.rt.color[k] == t) bit |= 1u << k;
+                if (!bit || !(pass_written & bit)) continue;  // (only read, or written by this draw alone: no pass end)
+                // (a snapshot read too - since its last write the pass went on without ending, as the variant leaves it:
+                // memory lacks this pass's writes, only the tile has them)
+                const ShaderTexture *tx = &infos[sg]->tex[i];
+                int k = __builtin_ctz(bit);
+                const char *why = (bit & (1u << 8)) ? "depth" : sg != 1 ? "vertex stage" : (bit & (bit - 1)) ? "several targets" :
+                                  fa_n == 4 ? "more than 4" : tx->type != TEXTYPE_2D || tx->shadow || tx->is_array || tx->is_image ? "not a plain 2D texture" :
+                                  ((pass_detached >> k) & 1) || !pass_cview_vk[k] ? "target not in the pass" :
+                                  (large && (draw_written & bit)) ? "SNAP_LARGE" : i >= 64 ? "slot" : NULL;
+                if (why) {
+                    fa_ok = false;
+                    static uint64_t told[16];
+                    static int ntold;
+                    bool seen = false;
+                    for (int q = 0; q < ntold; q++) seen |= told[q] == g_cur_fs_hash;
+                    if (!seen && ntold < 16) {
+                        told[ntold++] = g_cur_fs_hash;
+                        LOG("[vk] fs %016llx: no input attachment variant (slot %d of %s %d: %s) - the pass ends\n",
+                            (unsigned long long)g_cur_fs_hash, i, sg ? "fragment" : "vertex", k, why);
+                    }
+                    continue;
+                }
+                fa_slot[fa_n] = (uint8_t)i, fa_att[fa_n] = (uint8_t)k, fa_n++;
+            }
+        if (fa_ok && fa_n > 0) {
+            Prog *v = get_program_fetch(pr, fa_slot, fa_att, fa_n);
+            if (v && atomic_load_explicit(&v->state, memory_order_acquire) == 1) {
+                for (int k = 0; k < fa_n; k++) fa_mask |= 1ull << fa_slot[k];
+                fetch_base = pr;
+                *ppr = v;
+            }
+        }
+    }
     for (int sg = 0; sg < 2; sg++)
         for (int i = 0; i < infos[sg]->ntex; i++) {
             NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
             if (!is_attachment_entry(e)) continue;
             NvnTexture *t = e->tex;
+            bool fresh = false;  // (LARECOMP_FEEDBACK_SNAP_LARGE: a copy of its own, never an earlier snapshot)
             if (!always) {
                 uint32_t bit = 0;
                 if (t == st.rt.depth) bit |= 1u << 8;
@@ -5734,16 +6047,30 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                 if (dcopy < 0)
                     dcopy = getenv("LARECOMP_FEEDBACK_DEPTH_COPY") != NULL ||
                             (g_vk.props.vendorID != 0x13B5 && !getenv("LARECOMP_FEEDBACK_DEPTH_BREAK"));
-                if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1) {
-                    if (in_pass && !st.rt_dirty && (pass_written & bit)) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1 && AB("dcopy") != 1) {
+                    if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     stat_feedback_reads++;
                     continue;
                 }
-                if (!g_inplace_copy && bit && bit < 1u << 8 && AB("copy") != 1) {
+                if (!g_inplace_copy && large && bit && bit < 1u << 8 && (draw_written & bit)) fresh = true;
+                if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
+                    if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
+                    else if (in_pass && !st.rt_dirty && (pass_written & bit) && (pass_att_used & bit) && si >= 0 && snap_ok[si] &&
+                             AB("fbnobreak") != 1)
+                        // (a read the snapshot would let through, after input attachment draws of this pass wrote the
+                        // target without ending it: memory doesn't have their writes - the pass ends)
+                        st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     if (si < 0 || !snap_ok[si]) {
-                        if (in_pass && !st.rt_dirty && (pass_written & bit)) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                        // (LARECOMP_AB=<frames>:fbbar, a measurement: a barrier per region inside the pass - its
+                        // self-dependency's - instead of ending it; the sampled read stays undefined, what the barrier
+                        // costs a tile GPU is the point: the price of reading the target as an input attachment)
+                        if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) {
+                            if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
+                            else if (AB("fbbar") == 1) inplace_bar_due = true;
+                            else st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                        }
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true, snap_any = true;
                         snap_fb_dirty[si] = false;
@@ -5765,7 +6092,8 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t && snaps[k].copy.image) existing = &snaps[k];
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
             static const VkComponentMapping id = {0};
-            if (!nosnap && si >= 0 && snap_ok[si] && existing) {
+            if (fresh && !large_taken) large_taken = true, large_draws++;
+            if (!nosnap && !fresh && si >= 0 && snap_ok[si] && existing) {
                 feedback_tex[nfeedback] = t;
                 feedback_snap[nfeedback] = &existing->copy;
                 feedback_view[nfeedback++] = vk_image_view(&existing->copy, VK_IMAGE_VIEW_TYPE_2D, src->format, 0, 1, 0, 1, id, sa);
@@ -5919,42 +6247,24 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 // (nvnCommandBufferUpdateUniformBuffer, about one per draw: a draw before the update must not see it, which only a
 // copy keeps): their 256-byte blocks are marked when the update is recorded (cmdbuf.c), before the render thread
 // translates that list, and stay copied.
+// (ubo_marks.h: the table, its stop at 3/4 and why)
+#include "ubo_marks.h"
 enum { UBO_INLINE_SLOTS = 1 << 16 };
-static _Atomic uint64_t ubo_inline[UBO_INLINE_SLOTS];  // block index + 1 (open addressing, never removed)
-// (cbwin) beside each block, the bytes of it the updates wrote: first | end << 16 (the union of every update's)
+static _Atomic uint64_t ubo_inline[UBO_INLINE_SLOTS];
 static _Atomic uint32_t ubo_inline_span[UBO_INLINE_SLOTS];
-static _Atomic uint32_t ubo_inline_gen;  // bumped when a block or its span grows (cbwin_rows' memo)
-static int ubo_inline_slot(uint64_t blk) {  // its slot, -1 when not marked, -2 when the table is full
-    for (uint32_t i = (uint32_t)(blk * 0x9E3779B97F4A7C15ull >> 48), n = 0; n < UBO_INLINE_SLOTS; i = (i + 1) & (UBO_INLINE_SLOTS - 1), n++) {
-        uint64_t v = atomic_load_explicit(&ubo_inline[i], memory_order_acquire);
-        if (!v) return -1;
-        if (v == blk + 1) return (int)i;
-    }
-    return -2;
-}
-static bool ubo_inline_has(uint64_t blk) {
-    return ubo_inline_slot(blk) != -1;  // (full: copy everything)
-}
+static UboMarks ubo_marks = {.blk = ubo_inline, .span = ubo_inline_span, .slots = UBO_INLINE_SLOTS, .shift = 48};
+#define ubo_inline_gen ubo_marks.gen
+static int ubo_inline_slot(uint64_t blk) { return ubo_marks_slot(&ubo_marks, blk); }
+static bool ubo_inline_has(uint64_t blk) { return ubo_marks_has(&ubo_marks, blk); }
 void vk_ubo_inline_mark(uint64_t addr, uint64_t size) {
-    for (uint64_t blk = addr >> 8; size && blk <= (addr + size - 1) >> 8; blk++) {
-        uint64_t lo = addr > blk << 8 ? addr - (blk << 8) : 0, hi = addr + size - (blk << 8);
-        if (hi > 256) hi = 256;
-        for (uint32_t i = (uint32_t)(blk * 0x9E3779B97F4A7C15ull >> 48), n = 0; n < UBO_INLINE_SLOTS; i = (i + 1) & (UBO_INLINE_SLOTS - 1), n++) {
-            uint64_t v = atomic_load_explicit(&ubo_inline[i], memory_order_acquire);
-            uint64_t z = 0;
-            if (v != blk + 1 && !(!v && atomic_compare_exchange_strong(&ubo_inline[i], &z, blk + 1)) && z != blk + 1) continue;
-            uint32_t s = atomic_load_explicit(&ubo_inline_span[i], memory_order_acquire), t;
-            do {
-                uint32_t a = s ? s & 0xFFFF : (uint32_t)lo, b = s ? s >> 16 : (uint32_t)hi;
-                if (lo < a) a = (uint32_t)lo;
-                if (hi > b) b = (uint32_t)hi;
-                t = a | b << 16;
-                if (t == s) break;
-            } while (!atomic_compare_exchange_weak(&ubo_inline_span[i], &s, t));
-            if (t != s) atomic_fetch_add(&ubo_inline_gen, 1);
-            break;
-        }
-    }
+    bool filled = ubo_marks_add(&ubo_marks, addr, size);
+    // (the table's use in the log: at 4096 blocks and each doubling, and when it stops taking new ones)
+    static _Atomic uint32_t logged = 2048;
+    uint32_t u = atomic_load_explicit(&ubo_marks.used, memory_order_relaxed), l = atomic_load_explicit(&logged, memory_order_relaxed);
+    if (u >= l * 2 && atomic_compare_exchange_strong(&logged, &l, l * 2))
+        LOG("[vk] uniform update marks: %u blocks of 256 bytes (of %u)\n", u, ubo_marks_cap(&ubo_marks));
+    if (filled)
+        LOG("[vk] uniform update marks: table full at %u blocks; from now on every constant buffer is copied per draw\n", u);
 }
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);  // (below gmem_buf)
 static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
@@ -6832,6 +7142,8 @@ static bool cbwin_wanted(void) {
 RT_ON_RESET(ubo_inline_reset) {
     memset((void *)ubo_inline, 0, sizeof ubo_inline);
     memset((void *)ubo_inline_span, 0, sizeof ubo_inline_span);
+    atomic_store(&ubo_marks.used, 0);
+    atomic_store(&ubo_marks.full, 0);
     atomic_fetch_add(&ubo_inline_gen, 1);
 }
 
@@ -7530,25 +7842,31 @@ static bool gaddr_write(uint64_t a) {
         }
         ptr = inf.pMappedData;
     }
-    if (hch_size) {  // (the heap in blocks: block k's address less k blocks, so a heap-relative index reaches it; translate.c)
+    uint64_t mapped = hch_size ? (uint64_t)hch_n * hch_size : gmem_size;
+    if (mapped > gmem_size) mapped = gmem_size;
+    uint32_t limit = mapped > 16 ? (uint32_t)(mapped - 16) : 0;  // (headroom for 16-byte LDG.128/STG.128)
+    if (hch_size) {  // (the heap in blocks: each block holds its true base address; translate.c gheap_ptr)
         for (int k = 0; k < HCH_MAX; k++) {
-            int j = k < hch_n ? k : hch_n - 1;  // (past the heap's end: the last block's, as one buffer would)
+            int j = k < hch_n ? k : hch_n - 1;
             VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = hch[j].buf};
             uint64_t b = vkGetBufferDeviceAddress(g_vk.dev, &di);
             if (!b) return false;
-            b -= (uint64_t)j * hch_size;
             ptr[k * 2] = (uint32_t)b;
             ptr[k * 2 + 1] = (uint32_t)(b >> 32);
         }
+        ptr[HCH_MAX * 2] = limit;
+        ptr[HCH_MAX * 2 + 1] = 0;
     } else {
         ptr[0] = (uint32_t)a;
         ptr[1] = (uint32_t)(a >> 32);
+        ptr[2] = limit;
+        ptr[3] = 0;
     }
     vmaFlushAllocation(g_vk.vma, gaddr_mem, 0, VK_WHOLE_SIZE);
     return true;
 }
 
-static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, hch_size ? 8 * HCH_MAX : 16}; }
+static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, hch_size ? 8 * HCH_MAX + 16 : 16}; }
 #else
 const char *vk_fatal_hint(VkResult r) { (void)r; return ""; }
 #endif
@@ -9449,11 +9767,167 @@ static float g_mirror_w;  // mirror mode's composite: its render target width (r
 
 static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
 
+#ifdef __ANDROID__
+typedef union { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; } StageVal;
+static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } ds_set_cache[4096];
+
+static inline bool ds_is_img(VkDescriptorType t) {
+    return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+__attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetLayout layout, const Prog *p,
+                                                                const DescriptorPlan *plan, const StageVal *val, int n,
+                                                                uint64_t seq, uint64_t h1, uint64_t h2, uint32_t slot) {
+    prof_set_miss++;
+    uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
+    VkDescriptorSet ds = vk_alloc_set(layout);
+    VkWriteDescriptorSet w[MAX_BIND];
+    int k = 0;
+    for (int i = 0; i < plan->nregular; i++, k++) {
+        const VkBindingInfo *b = &p->binds[plan->regular[i]];
+        w[k] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
+                                      .descriptorCount = 1, .descriptorType = b->type};
+        if (ds_is_img(b->type)) w[k].pImageInfo = &val[k].i;
+        else w[k].pBufferInfo = &val[k].b;
+    }
+    for (int i = 0; i < plan->ndeferred; i++, k++) {
+        const VkBindingInfo *b = &p->binds[plan->deferred[i]];
+        w[k] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
+                                      .descriptorCount = 1, .descriptorType = b->type, .pBufferInfo = &val[k].b};
+    }
+    if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
+    if (prof > 0) prof_dsw += plat_now_ns() - tw_;
+    ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
+    return ds;
+}
+
+// Fast stage_set (default on Android; LARECOMP_VK_FAST_SET=0 disables, LARECOMP_AB=<frames>:fastset alternates): uses
+// DescriptorPlan, hashes descriptors inline without filling the 6 KB VkWriteDescriptorSet[MAX_BIND] array on the ~88%
+// cache-hit path, and builds VkWriteDescriptorSet only in the noinline stage_set_miss helper.
+static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si,
+                                      const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
+                                      const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, uint32_t *ndyn) {
+    static int cache_off = -1;
+    if (cache_off < 0) cache_off = getenv("LARECOMP_NO_SET_CACHE") != NULL;
+    const DescriptorPlan *plan = &p->descriptor_plans[set];
+    StageVal val[MAX_BIND];
+    uint32_t dyn_bind[MAX_BIND], nd = 0;
+    int n = 0, sg = stage == 1 ? 1 : 0;
+    uint64_t h1 = (uint64_t)(uintptr_t)layout * 0x9E3779B97F4A7C15ull;
+    uint64_t h2 = (uint64_t)(uintptr_t)layout ^ 0xC2B2AE3D27D4EB4Full;
+#define DS_MIX(v) do { uint64_t v_ = (uint64_t)(v); h1 = (h1 ^ v_) * 0x100000001B3ull; h1 ^= h1 >> 29; \
+                       h2 = (h2 + v_) * 0xFF51AFD7ED558CCDull; h2 ^= h2 >> 33; } while (0)
+    for (int i = 0; i < plan->nregular; i++) {
+        const VkBindingInfo *b = &p->binds[plan->regular[i]];
+        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        if (ds_is_img(b->type)) {
+            int ti = (int)b->binding - 32;
+            float sc[2]; uint32_t wh[2];
+            if (ti < si->ntex && pre_ii && ti < 64) { val[n].i = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
+            else if (ti < si->ntex) { uint64_t tt_ = prof > 0 ? plat_now_ns() : 0; texture_info(stage, si, ti, &val[n].i, sc, wh); if (prof > 0) prof_set_tex += plat_now_ns() - tt_; }
+            else { val[n].i = (VkDescriptorImageInfo){vk_default_sampler(true), vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL}; sc[0] = sc[1] = 1; wh[0] = wh[1] = 0; }
+            if (ti < 64) {
+                tex_sc[sg][ti][0] = sc[0]; tex_sc[sg][ti][1] = sc[1];
+                tex_wh[sg][ti][0] = wh[0]; tex_wh[sg][ti][1] = wh[1];
+            }
+            if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                VkImageView iv = VK_NULL_HANDLE;
+                for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                val[n].i = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
+            }
+            DS_MIX((uintptr_t)val[n].i.sampler); DS_MIX((uintptr_t)val[n].i.imageView); DS_MIX(val[n].i.imageLayout);
+        } else if (is_ubo(b->type)) {
+            uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
+            val[n].b = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            if (prof > 0) prof_cbuf += plat_now_ns() - tc_;
+            if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                uint32_t k = nd++;
+                while (k > 0 && dyn_bind[k - 1] > b->binding) { dyn_bind[k] = dyn_bind[k - 1]; if (dyn) dyn[k] = dyn[k - 1]; k--; }
+                dyn_bind[k] = b->binding;
+                if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
+                val[n].b.offset = 0;
+            }
+            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        } else {
+            if (b->binding == GMISS_BUFFER_INDEX) val[n].b = gmiss_info();
+            else if (b->binding == GMEM_BUFFER_INDEX && si->gmem_bda) val[n].b = gaddr_info();
+            else val[n].b = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
+            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        }
+        n++;
+    }
+    uint64_t td_ = prof > 0 ? plat_now_ns() : 0;
+    for (int i = 0; i < plan->ndeferred; i++) {
+        const VkBindingInfo *b = &p->binds[plan->deferred[i]];
+        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        if (b->binding == CBPATCH_BUFFER_INDEX) {
+            val[n].b = ubo_span(copy_dedupe(sg ? DEDUPE_CBP_F : DEDUPE_CBP_V, &cbw_patch[sg], sizeof cbw_patch[sg], 256),
+                                sizeof cbw_patch[sg]);
+        } else if (b->binding == GMAP_BUFFER_INDEX) {
+            val[n].b = ubo_span(gmap_copy(), sizeof gmap_tab);
+        } else if (b->binding == 18) {
+            static struct { uint64_t seq; int nt; float r0[4], mw; float sc[64][2]; VkSpan span; } rl[2];
+            int nt = si->ntex < 64 ? si->ntex : 64;
+            float r0[4] = {1, 1, 0, 0};
+            if (rscale_row0) memcpy(r0, rscale_row0, 16);
+            uint64_t rseq = vk_pending_seq();
+            if (AB("rscache") != 0 && rl[sg].seq == rseq && rl[sg].nt == nt && rl[sg].mw == g_mirror_w &&
+                !memcmp(rl[sg].r0, r0, sizeof r0) && !memcmp(rl[sg].sc, tex_sc[sg], (size_t)nt * sizeof rl[sg].sc[0])) {
+                val[n].b = ubo_span(rl[sg].span, 66 * 16);
+            } else {
+                float rs[66][4];
+                memset(rs, 0, sizeof rs);
+                rs[0][0] = rs[0][1] = 1;
+                if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
+                rs[65][0] = g_mirror_w;
+                for (int t = 0; t < nt; t++) { rs[1 + t][0] = tex_sc[sg][t][0]; rs[1 + t][1] = tex_sc[sg][t][1]; }
+                VkSpan rspan = copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256);
+                rl[sg].seq = rseq, rl[sg].nt = nt, rl[sg].mw = g_mirror_w, rl[sg].span = rspan;
+                memcpy(rl[sg].r0, r0, sizeof r0);
+                memcpy(rl[sg].sc, tex_sc[sg], (size_t)nt * sizeof rl[sg].sc[0]);
+                val[n].b = ubo_span(rspan, sizeof rs);
+            }
+        } else {
+            float zero[8] = {0};
+            val[n].b = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, 32, 256), 32);
+        }
+        if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+            uint32_t k = nd++;
+            while (k > 0 && dyn_bind[k - 1] > b->binding) { dyn_bind[k] = dyn_bind[k - 1]; if (dyn) dyn[k] = dyn[k - 1]; k--; }
+            dyn_bind[k] = b->binding;
+            if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
+            val[n].b.offset = 0;
+        }
+        DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        n++;
+    }
+#undef DS_MIX
+    if (ndyn) *ndyn = nd;
+    if (prof > 0) prof_set_def += plat_now_ns() - td_;
+    uint64_t seq = vk_pending_seq();
+    uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
+    if (!cache_off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
+        prof_set_hits++;
+        return ds_set_cache[slot].ds;
+    }
+    return stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot);
+}
+#endif
+
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
 #ifdef __ANDROID__
+    static int fast_set = -1;
+    if (fast_set < 0) {
+        const char *e = getenv("LARECOMP_VK_FAST_SET");
+        fast_set = !e || atoi(e) != 0;
+        if (!fast_set) LOG("[vk] stage_set fast path off (LARECOMP_VK_FAST_SET=0)\n");
+        else if (e) LOG("[vk] stage_set fast path (plan + inline hash, deferred VkWriteDescriptorSet: LARECOMP_VK_FAST_SET)\n");
+    }
+    if (fast_set ? AB("fastset") != 0 : AB("fastset") == 1)
+        return stage_set_fast(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
     VkDescriptorSet ds = VK_NULL_HANDLE;  // (allocated at the end, unless this submission already wrote the same set)
 #else
     VkDescriptorSet ds = vk_alloc_set(layout);
@@ -9489,7 +9963,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         if (b->set != set) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
-        if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
+        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) {
             int ti = (int)b->binding - 32;
             float sc[2]; uint32_t wh[2];
             if (ti < si->ntex && pre_ii && ti < 64) { ii[n] = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
@@ -9498,6 +9972,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             if (ti < 64) {
                 tex_sc[sg][ti][0] = sc[0]; tex_sc[sg][ti][1] = sc[1];
                 tex_wh[sg][ti][0] = wh[0]; tex_wh[sg][ti][1] = wh[1];
+            }
+            if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {  // (the variant's: the pass's own view of its colour target; the scale and size above are the texture's)
+                VkImageView iv = VK_NULL_HANDLE;
+                for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                ii[n] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
             }
             w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
@@ -9621,13 +10100,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             else { DS_MIX((uintptr_t)w[i].pBufferInfo->buffer); DS_MIX(w[i].pBufferInfo->offset); DS_MIX(w[i].pBufferInfo->range); }
         }
 #undef DS_MIX
-        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[4096];
         uint64_t seq = vk_pending_seq();
         uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
         if (prof > 0) prof_set_hash += plat_now_ns() - th_;
-        if (!off && cache[slot].seq == seq && cache[slot].h1 == h1 && cache[slot].h2 == h2) {
+        if (!off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
             prof_set_hits++;
-            return cache[slot].ds;
+            return ds_set_cache[slot].ds;
         }
         prof_set_miss++;
         uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
@@ -9635,7 +10113,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         for (int i = 0; i < n; i++) w[i].dstSet = ds;
         if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
         if (prof > 0) prof_dsw += plat_now_ns() - tw_;
-        cache[slot].seq = seq, cache[slot].h1 = h1, cache[slot].h2 = h2, cache[slot].ds = ds;
+        ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
         return ds;
     }
 #else
@@ -10418,7 +10896,8 @@ static void draw_(CmdRec *r, bool indexed) {
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
     const uint32_t draw_w = draw_writes(pr);
-    resolve_feedback(pr, draw_w);
+    fb_draw_count = (uint32_t)r->x[2];
+    resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
     resolve_band(pr);
     scene_upscale(pr, r);
     snap_reason = "draw-depthwrite";
@@ -10494,6 +10973,29 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         begin_pass();
+        if (fetch_base) {  // (the input attachment variant: it reads the pass's views of its targets - a pass begun just now may lack one)
+            bool views = in_pass;
+            for (int k = 0; k < pr->fetch_n; k++) views = views && pass_cview_vk[pr->fetch_att[k] & 7];
+            if (!views) pr = fetch_base, inplace_att_due = false;  // (its target isn't in this pass: a plain read is what it needs)
+            fetch_base = NULL;
+        }
+        if (inplace_att_due) {  // (LARECOMP_FEEDBACK_INPUT_ATT: resolve_feedback) the pass's writes to its targets, visible to the input attachment reads, per region
+            inplace_att_due = false;
+            if (in_pass && pr->fetch_n) {
+                rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
+                for (int k = 0; k < pr->fetch_n; k++) pass_att_used |= 1u << (pr->fetch_att[k] & 7);
+                stat_inplace_atts++;
+            }
+        }
+        if (inplace_bar_due) {  // (LARECOMP_AB=<frames>:fbbar: resolve_feedback)
+            inplace_bar_due = false;
+            if (in_pass) {
+                rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
+                stat_inplace_bars++;
+            }
+        }
         // (after begin_pass: a barrier it emits empties the read list and the flag, and this draw's own reads belong to
         // the pass it opened. What it samples, and fragment stores - memory or image: the next pass's barrier can't be
         // elided over them)
@@ -10601,8 +11103,11 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     // Dynamic vertex input: the layout (attributes, strides, divisors, the zero stream) built once per change // (from BOTWRecomp 8146cfa)
     static VkDynVi cur_vi;
-    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask))
-        vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, g_vk.divisor, dyn_vi_fmt, &cur_vi, vi_gen);
+    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask)) {
+        vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, &g_vk.divisor_caps, dyn_vi_fmt, &cur_vi, vi_gen);
+        for (int s = 0; s < 16; s++)
+            if (cur_vi.want[s] > 1) divisor_note(s, cur_vi.stride[s], cur_vi.want[s], cur_vi.divisor[s], "dynamic");
+    }
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
@@ -10619,6 +11124,7 @@ static void draw_(CmdRec *r, bool indexed) {
         k.stencil = pass_stencil;
         k.samples = pass_samples;
         if (!g_vk.dyn_vi) {  // (dynamic vertex input: none of it in the key, cur_vi above) // (from BOTWRecomp 8146cfa)
+            key_div_mask = key_div_approx = 0;
             for (int i = 0; i < 32; i++) {
                 if (!(pr->vi->attr_mask & (1u << i))) continue;
                 k.attr_mask |= 1u << i;
@@ -10635,11 +11141,26 @@ static void draw_(CmdRec *r, bool indexed) {
                 k.attr_bind[i] = stream;
                 k.used_streams |= 1u << stream;
             }
+            if (k.used_streams >> ZERO_BINDING & 1) {  // (ZERO_BINDING: past the driver's last binding, vk_zero_binding.h)
+                uint32_t zb = vk_zero_slot(k.used_streams & ~(1u << ZERO_BINDING), zero_binding_max());
+                if (zb < ZERO_BINDING) {
+                    for (int i = 0; i < 32; i++)
+                        if ((k.attr_mask >> i & 1) && k.attr_bind[i] == ZERO_BINDING) k.attr_bind[i] = zb;
+                    k.used_streams = (k.used_streams & ~(1u << ZERO_BINDING)) | 1u << zb;
+                    k.divisor[ZERO_BINDING] = zb + 1;
+                }
+            }
             for (int s = 0; s < 16; s++) {
                 if (!(k.used_streams & (1u << s))) continue;
+                if (k.divisor[ZERO_BINDING] == (uint32_t)s + 1) continue;  // (the constant stream: stride and divisor 0)
                 k.stride[s] = s < st.nstream ? st.stream[s][0] : 0;
-                k.divisor[s] = s < st.nstream && k.stride[s] ? st.stream[s][1] : 0;
-                if (k.divisor[s] > 1 && !g_vk.divisor) k.divisor[s] = 1;
+                uint32_t want = s < st.nstream && k.stride[s] ? st.stream[s][1] : 0;
+                k.divisor[s] = vk_divisor_map(&g_vk.divisor_caps, want, NULL);  // (vk_divisor.h)
+                if (want > 1) {
+                    divisor_note(s, k.stride[s], want, k.divisor[s], "static");
+                    if (k.divisor[s] != want) key_div_approx |= 1u << s;
+                }
+                if (k.divisor[s] > 1) key_div_mask |= 1u << s;
             }
         }
         for (uint32_t i = 0; i < k.ncolor && i < 8; i++) {
@@ -10685,7 +11206,7 @@ static void draw_(CmdRec *r, bool indexed) {
             pp->k = k;
             entry->object = pp;
 #ifdef __ANDROID__
-            if (prewarm_enabled()) prewarm_record(&k);
+            if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);  // (a variant is no program the next run finds again)
 #endif
             schedule_pipeline_build(pp, keep);
         } else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
@@ -10775,6 +11296,13 @@ static void draw_(CmdRec *r, bool indexed) {
             if (k16 < 0) k16 = getenv("LARECOMP_D16_BIAS_SCALE") ? (float)atof(getenv("LARECOMP_D16_BIAS_SCALE")) : 0;
             if (k16 > 0 && on && st.rt.depth && st.rt.depth->backend &&
                 ((TexBackend *)st.rt.depth->backend)->format == VK_FORMAT_D16_UNORM) f[1] *= k16;
+            // Game D16 kept as D32 or X8_D24 (textures.c depth16; Maleoon #188): scale constant bias from D16 to wider
+            // format units so shadowed surfaces don't self-shadow dark (from BOTWRecomp 15d97e0c). LARECOMP_DEPTH16_BIAS=<k>.
+            static float kw = -1;
+            if (kw < 0) kw = getenv("LARECOMP_DEPTH16_BIAS") ? (float)atof(getenv("LARECOMP_DEPTH16_BIAS")) : 256.0f;
+            if (on && st.rt.depth && st.rt.depth->backend &&
+                ((TexBackend *)st.rt.depth->backend)->rs_group == RS_NONE &&
+                vk_depth16_wide(st.rt.depth->format, ((TexBackend *)st.rt.depth->backend)->format)) f[1] *= kw;
         }
         {   // LARECOMP_LOG_DEPTH_BIAS=1 (diagnosis): each depth format / bias the draws use, once
             static int log = -1, n;
@@ -11005,12 +11533,53 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t used_streams = g_vk.dyn_vi ? cur_vi.used_streams : pp->k.used_streams;  // (from BOTWRecomp 8146cfa)
     const uint32_t *vi_strides = g_vk.dyn_vi ? cur_vi.stride : pp->k.stride;
     const uint32_t *vi_divisors = g_vk.dyn_vi ? cur_vi.divisor : pp->k.divisor;
+    int zero_slot = !g_vk.dyn_vi && pp->k.divisor[ZERO_BINDING] ? (int)pp->k.divisor[ZERO_BINDING] - 1 : ZERO_BINDING;  // (PipeKey)
+    static int div_expand = -1;  // (M08, vk_divisor_expand: LARECOMP_VK_DIVISOR_EXPAND=1)
+    if (div_expand < 0) {
+        div_expand = getenv("LARECOMP_VK_DIVISOR_EXPAND") && atoi(getenv("LARECOMP_VK_DIVISOR_EXPAND"));
+        if (div_expand) LOG("[vk] instance divisors the driver lacks: streams expanded per draw (LARECOMP_VK_DIVISOR_EXPAND)\n");
+    }
     for (int s = 0; s < 17; s++) {
         if (!(used_streams & (1u << s))) continue;
-        VkSpan sp;
-        if (s == ZERO_BINDING) {
+        VkSpan sp = {0};
+        uint32_t want_div = 0;  // (M08) the divisor this stream asks for where its pipeline reads it with 1 (approximated)
+        if (div_expand && s < 16) {
+            if (g_vk.dyn_vi) want_div = cur_vi.approx_mask >> s & 1 ? cur_vi.want[s] : 0;
+            else if (s < (int)st.nstream && pp->k.stride[s] && pp->k.divisor[ZERO_BINDING] != (uint32_t)s + 1 &&
+                     st.stream[s][1] > 1 && pp->k.divisor[s] != st.stream[s][1])
+                want_div = st.stream[s][1];  // (the bound pipeline's own key: the last key built may be another's)
+        }
+        uint64_t exp_bytes = want_div > 1 && vi_strides[s] && st.vbuf[s].addr && st.vbuf[s].size && s != zero_slot
+                                 ? ((uint64_t)base_inst + inst) * vi_strides[s] : 0;
+        if (exp_bytes > (4u << 20)) exp_bytes = 0;  // (larger: the approximation, as before)
+#ifdef __ANDROID__
+        if (exp_bytes) {
+            // Expanded on the CPU, from what the CPU sees while the draw is recorded: not a stream the GPU wrote (shader
+            // stores, buffer copies still to land) or reads in place from the heap, where it may be newer by then
+            uint64_t a = st.vbuf[s].addr, n = vk_divisor_reach(vi_strides[s], want_div, base_inst, inst);
+            VkBuffer xb;
+            VkDeviceSize xo;
+            if (n > st.vbuf[s].size) n = st.vbuf[s].size;
+            if ((bcopy_npend && bcopy_pending(a, a + n)) || gres_vertex(a, n, &xb, &xo) ||
+                (!gcopy_mode && gmem_buf && a >= HEAP_BASE && a + n <= HEAP_BASE + gmem_size)) {
+                if (div_expand_gpu++ == 0)
+                    LOG("[vk] instance divisor %u: stream %d not expanded - the GPU's data (fs %016llx)\n", want_div, s,
+                        (unsigned long long)g_cur_fs_hash);
+                exp_bytes = 0;
+            }
+        }
+#endif
+        if (s == zero_slot) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
+        } else if (exp_bytes) {  // (M08: the stream every want_div-th instance, expanded)
+            sp = vk_transient(exp_bytes + 256, 16);  // (+256: attributes past the last element's stride read zeros, as "need")
+            vk_divisor_expand((const uint8_t *)(uintptr_t)st.vbuf[s].addr, st.vbuf[s].size, vi_strides[s], want_div, base_inst, inst,
+                              (uint8_t *)sp.ptr);
+            memset((uint8_t *)sp.ptr + exp_bytes, 0, 256);
+            if (div_draws_expanded++ == 0)
+                LOG("[vk] instance divisor %u: stream %d (stride %u) expanded for a draw of %u instances from %u (%llu bytes, fs %016llx)\n",
+                    want_div, s, vi_strides[s], inst, base_inst, (unsigned long long)exp_bytes, (unsigned long long)g_cur_fs_hash);
         } else {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
@@ -11020,7 +11589,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // directly, the heap past the stream (the next buffers' data) bent the quad into a hard-edged band.
             uint64_t reach = 0;
             if (vi_strides[s] && !use_index)
-                reach = vi_divisors[s] ? ((uint64_t)base_inst + inst + vi_divisors[s] - 1) / vi_divisors[s] * vi_strides[s]
+                reach = vi_divisors[s] ? vk_divisor_reach(vi_strides[s], vi_divisors[s], base_inst, inst)
                                      : ((uint64_t)first + count) * vi_strides[s];
             if (v.addr && v.size && reach > v.size && reach <= (1u << 20)) {
                 sp = vk_transient(reach, 16);
@@ -11066,7 +11635,7 @@ static void draw_(CmdRec *r, bool indexed) {
             }
             uint64_t stride = vi_strides[s], need;
             if (!stride) need = 256;
-            else if (vi_divisors[s]) need = ((uint64_t)base_inst + inst + vi_divisors[s] - 1) / vi_divisors[s] * stride + 256;
+            else if (vi_divisors[s]) need = vk_divisor_reach((uint32_t)stride, vi_divisors[s], base_inst, inst) + 256;
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
@@ -11139,6 +11708,19 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     // ---- draw
+    {   // (vk_divisor.h) draws reading a stream every n-th instance: as asked, approximated, or from a firstInstance the
+        // driver may not offset there (supportsNonZeroFirstInstance false). No indirect draws reach Vulkan: NVN's are not
+        // done (CMD_DRAW_*_INDIRECT, logged).
+        uint32_t dm = g_vk.dyn_vi ? cur_vi.div_mask : key_div_mask, am = g_vk.dyn_vi ? cur_vi.approx_mask : key_div_approx;
+        if (dm | am) {
+            div_draws++;
+            if (am) div_draws_approx++;
+            if (dm && !vk_divisor_first_ok(&g_vk.divisor_caps, 2, base_inst) && div_draws_first++ == 0)
+                LOG("[vk] instance divisor: a draw from firstInstance %u (fs %016llx, frame %llu) - the driver does not promise "
+                    "a non-zero one with a divisor above 1 (supportsNonZeroFirstInstance)\n", base_inst,
+                    (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
+        }
+    }
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
@@ -11460,6 +12042,21 @@ static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, const FormatIn
     *img = st.copy_image_stride ? st.copy_image_stride : *row * hb;
 }
 
+// GPU-side writes into a BC texture the GPU can't sample as BC (b->bc_vf: decoded on upload, or kept as EAC / ASTC
+// blocks with LARECOMP_BC_EAC / LARECOMP_BC3_ASTC). Those copies move the game's raw blocks, not the converted image.
+// M05 keeps BC textures with NVN's image flag (0x4) decoded until it is known whether the GPU writes them in the world,
+// so each texture written so is logged once (32 at most).
+static void bc_write_note(const NvnTexture *t, const TexBackend *b, const char *how) {
+    if (!t || !b || !b->bc_vf) return;
+    static const NvnTexture *seen[32];
+    static int n;
+    for (int i = 0; i < n; i++) if (seen[i] == t) return;
+    if (n == 32) return;
+    seen[n++] = t;
+    LOG("[bcwrite] %s into a BC texture %ux%ux%u (nvn %#x, flags %#x, image vk %d) at frame %llu\n", how, t->width, t->height,
+        t->depth, t->format, t->flags, (int)b->format, (unsigned long long)renderer_present_count());
+}
+
 static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     snap_reason = "buf2tex"; snapshots_invalidate(NULL);
     NvnTexture *t = (NvnTexture *)(uintptr_t)dst->tex;
@@ -11480,6 +12077,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
+    bc_write_note(t, b, "buffer copy");
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
@@ -11489,7 +12087,8 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
-    uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
+    bool depth16_expand = vk_depth16_wide(t->format, b->format);
+    uint32_t out_bpb = fi->bpb == 3 || depth16_expand ? 4 : fi->bpb;
     uint32_t nz = (uint32_t)rg[5];
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -11500,7 +12099,14 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
             const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
             uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
             if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
-            else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
+            else if (depth16_expand) {
+                for (uint32_t x = 0; x < wb; x++) {
+                    uint16_t value;
+                    memcpy(&value, sr + x * 2, sizeof value);
+                    uint32_t wide = vk_depth16_out(value, b->format);
+                    memcpy(dr + x * 4, &wide, sizeof wide);
+                }
+            } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
         }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
@@ -11554,8 +12160,10 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
+    bool depth16_pack = vk_depth16_wide(t->format, b->format);
     uint64_t total = img * nz;
-    VkSpan out = vk_readback(total);
+    uint64_t readback_size = depth16_pack ? total * 2 : total;
+    VkSpan out = vk_readback(readback_size);
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
@@ -11565,8 +12173,17 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     vkCmdCopyImageToBuffer(cb, srcimg, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
     wait_why = "texture -> buffer readback";
     renderer_flush();  // the CPU may read the result right after the fence
-    vk_readback_ready(total);
-    memcpy((void *)(uintptr_t)dst, out.ptr, total);
+    vk_readback_ready(readback_size);
+    if (depth16_pack) {
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < (uint32_t)rg[4]; y++)
+                for (uint32_t x = 0; x < (uint32_t)rg[3]; x++) {
+                    uint32_t wide;
+                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * img * 2 + (uint64_t)y * row * 2 + x * 4, sizeof wide);
+                    uint16_t value = vk_depth16_in(wide, b->format);
+                    memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + x * 2, &value, sizeof value);
+                }
+    } else memcpy((void *)(uintptr_t)dst, out.ptr, total);
     {   static int nlog, max = -1;
         if (max < 0) max = !getenv("LARECOMP_LOG_READBACK") ? 0 : atoi(getenv("LARECOMP_LOG_READBACK")) > 1 ? 1 << 30 : 20;
         if (nlog++ < max) {
@@ -11604,6 +12221,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
     TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
+    bc_write_note(dt, d, "texture copy");
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
@@ -11658,6 +12276,12 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         return;
     }
     if (s->samples != d->samples) return;
+#ifdef __ANDROID__
+    if (tex_blocks(d)) {  // (from one kept as blocks into a plain image: the blit below reads it)
+        tex_blocks_copy(cb, s, d, slv, sly, dlv, dly, sx0, sy0, dx0, dy0, sw, sh, dw, dh);
+        return;
+    }
+#endif
     if (sw == dw && sh == dh && s->format == d->format) {
         VkImageCopy c = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
                          .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
@@ -12228,7 +12852,13 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // read in place), sgsr (Snapdragon GSR 1 for the scene instead of the setting's upscaler), nobarrier (no barrier at
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
-// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip). -1: not under test.
+// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), fbnobreak (a target its pass wrote, read in
+// place without ending the pass first - resolve_feedback: unsafe, what those pass breaks cost on a tile GPU), dcopy
+// (depth sampled after its pass wrote it: a copy instead of ending the pass, the rule off Mali - resolve_feedback), fbbar
+// (a colour target its pass wrote, read after a barrier per region inside the pass instead of ending it - resolve_feedback:
+// what that barrier costs, the read itself still undefined), inatt (with LARECOMP_FEEDBACK_INPUT_ATT=1: side 1 reads those
+// targets as input attachments, side 0 ends the pass as without it - resolve_feedback). -1:
+// not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
     static char w[32];
@@ -12420,7 +13050,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_DEPTH_CLAMP: pipeline_dirty |= st.depth_clamp != (r->x[0] != 0); st.depth_clamp = r->x[0] != 0; break;
-        case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
+        case CMD_SET_COPY_STRIDES: break;  // (no longer recorded: each copy carries its strides)
         case CMD_CLEAR_COLOR: {
             snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
@@ -12618,8 +13248,9 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_COPY_TEXTURE_TO_TEXTURE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); break; }
         case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); break; }
-        case CMD_COPY_BUFFER_TO_TEXTURE: copy_buffer_to_texture(r->x[0], x); break;
-        case CMD_COPY_TEXTURE_TO_BUFFER: copy_texture_to_buffer(x, r->x[3]); break;
+        // (the strides of the command buffer that recorded the copy: cmdbuf.c record_copy_strides)
+        case CMD_COPY_BUFFER_TO_TEXTURE: st.copy_row_stride = r->x[5]; st.copy_image_stride = r->x[6]; copy_buffer_to_texture(r->x[0], x); break;
+        case CMD_COPY_TEXTURE_TO_BUFFER: st.copy_row_stride = r->x[5]; st.copy_image_stride = r->x[6]; copy_texture_to_buffer(x, r->x[3]); break;
         case CMD_SIGNAL_EVENT: event_signal(r); break;
         case CMD_DRAW_ARRAYS_INDIRECT: case CMD_DRAW_ELEMENTS_INDIRECT: case CMD_DISPATCH_INDIRECT: {
             static int n[3];

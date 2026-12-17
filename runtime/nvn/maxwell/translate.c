@@ -1388,8 +1388,12 @@ static void gmem_open(Ctx *c, int a, bool wide, int64_t off) {
             "uint ga = al - 0x%08xu; uint gh = ah - 0x%08xu - uint(al < 0x%08xu); bool ok = gh == 0u",
             lo, (uint32_t)off, hi, off < 0 ? 0xFFFFFFFFu : 0u,
             (uint32_t)maxwell_gmem_base, (uint32_t)(maxwell_gmem_base >> 32), (uint32_t)maxwell_gmem_base);
-        if (maxwell_gmem_size < 0x100000000ull) sp(&c->body, " && ga < 0x%08xu", (uint32_t)maxwell_gmem_size);
+        if (maxwell_gmem_bda) sp(&c->body, " && ga < gheap_.limit");
+        else if (maxwell_gmem_size < 0x100000000ull) sp(&c->body, " && ga < 0x%08xu", (uint32_t)maxwell_gmem_size);
         sp(&c->body, ";\n");
+    } else if (c->glsl && maxwell_gmem_bda) {
+        sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < ulong(gheap_.limit);\n", addr,
+           (unsigned long long)maxwell_gmem_base);
     } else {
         sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
            (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
@@ -1762,7 +1766,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         sprintf(t, "(%s%s + %s%s%s)", bits(w, 49, 1) ? "-" : "", R(a), bits(w, 48, 1) ? "-" : "", B(false),
                 bits(w, 43, 1) ? " + cc" : "");
         if (bits(w, 47, 1)) {
-            sp(&c->body, "    { uint s = %s%s; uint t2 = %s%s; uint res = s + t2%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
+            sp(&c->body, "    { uint s = %s%s; uint add_b = %s%s; uint res = s + add_b%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
                R(a), bits(w, 48, 1) ? "-" : "", B(false), bits(w, 43, 1) ? " + cc" : "");
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -1823,7 +1827,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 B(false));
         if (bits(w, 47, 1)) {  // .CC: carry out for a following IADD.X (64-bit address math)
             c->uses_cc = true;
-            sp(&c->body, "    { uint s = %s%s << %du; uint t2 = %s%s; uint res = s + t2; cc = (res < s) ? 1u : 0u;\n",
+            sp(&c->body, "    { uint s = %s%s << %du; uint add_b = %s%s; uint res = s + add_b; cc = (res < s) ? 1u : 0u;\n",
                bits(w, 49, 1) ? "-" : "", R(a), (int)bits(w, 39, 5), bits(w, 48, 1) ? "-" : "", B(false));
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -3304,10 +3308,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
         info->cbwin_mask = info->cbuf_dynamic & info->cbuf_mask & 0x1FFF8u;  // (the game's: 3..16)
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
-    if (info->uses_gmem && maxwell_gmem_bda && maxwell_gmem_chunk_shift && body.buf) {
-        // (the heap in blocks: maxwell_gmem_chunk_shift) every gmem_.w[i] the emitters wrote becomes gmem_w(i), the
-        // block's pointer picked by i - here, after the fact, so the one-block text stays as it was (and the shader
-        // caches made from it with it)
+    if (info->uses_gmem && maxwell_gmem_bda && body.buf) {
+        // (BDA: single-buffer or chunked) every gmem_.w[i] becomes gmem_w(i), which computes the 64-bit GPU address with
+        // unsigned uaddCarry (avoiding 32-bit signed OpAccessChain offset overflow past 2 GiB on Turnip Adreno 7xx)
         Str nb = {0};
         const char *p = body.buf, *q;
         while ((q = strstr(p, "gmem_.w["))) {
@@ -3385,18 +3388,21 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "#define cbrw%d(off) cbw%d(min((off) >> 4, %uu))[((off) >> 2) & 3u]\n", i, i, n - 1);
         }
     }
-    if (info->uses_gmem && maxwell_gmem_bda) {  // (the same gmem_.w[] accesses, through the heap's device address)
+    if (info->uses_gmem && maxwell_gmem_bda) {  // (scalar GWord + uaddCarry: safe past 2 GiB, bounded by gheap_.limit)
         info->gmem_bda = true;
-        sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GHeap { uint w[]; };\n",
+        sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GWord { uint v; };\n",
            c->uses_gmem_store ? "" : "readonly ");
-        if (maxwell_gmem_chunk_shift) {  // (the heap in blocks, each block's address less its start: maxwell_gmem_chunk_shift)
-            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a[16]; } gheap_;\n", set,
+        if (maxwell_gmem_chunk_shift) {  // (the heap in blocks: each block holds its true base address; maxwell_gmem_chunk_shift)
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a[16]; uint limit; uint pad_; } gheap_;\n", set,
                GMEM_BUFFER_INDEX);
-            sp(&s, "#define gmem_w(i) GHeap(gheap_.a[min((i) >> %du, 15u)]).w[i]\n", maxwell_gmem_chunk_shift);
+            sp(&s, "uvec2 gheap_ptr(uint wi) { uvec2 b = gheap_.a[min(wi >> %du, 15u)]; uint c; uint lo = uaddCarry(b.x, (wi & %uu) << 2, c); return uvec2(lo, b.y + c); }\n",
+               maxwell_gmem_chunk_shift, (1u << maxwell_gmem_chunk_shift) - 1u);
+            sp(&s, "#define gmem_w(i) GWord(gheap_ptr(i)).v\n");
         } else {
-            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; } gheap_;\n", set,
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; uint limit; uint pad_; } gheap_;\n", set,
                GMEM_BUFFER_INDEX);
-            sp(&s, "#define gmem_ GHeap(gheap_.a)\n");
+            sp(&s, "uvec2 gheap_ptr(uint wi) { uint c; uint lo = uaddCarry(gheap_.a.x, wi << 2, c); return uvec2(lo, gheap_.a.y + c); }\n");
+            sp(&s, "#define gmem_w(i) GWord(gheap_ptr(i)).v\n");
         }
     } else if (info->uses_gmem)
         sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
