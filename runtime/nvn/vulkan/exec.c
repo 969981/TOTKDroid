@@ -2277,6 +2277,20 @@ static bool wait_built_budget(_Atomic int *state) {
 
 static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *steal_arg, uint64_t wd_arg) {
     if (atomic_load_explicit(state, memory_order_acquire)) return;
+    // Safety ceiling so a hung driver compiler (e.g. Mali-G925 #193) skips that draw instead of freezing forever.
+    // LARECOMP_BUILD_WAIT_MAX_MS=<ms> (default 10000; 0: wait without a limit).
+    static int64_t max_ns = -1;
+    if (max_ns < 0) {
+        const char *e = getenv("LARECOMP_BUILD_WAIT_MAX_MS");
+        long ms = e ? atol(e) : 10000;
+        max_ns = ms > 0 ? (int64_t)ms * 1000000ll : 0;
+    }
+    static _Atomic int *stuck[16];
+    static int nstuck;
+    if (max_ns > 0) {
+        for (int i = 0; i < nstuck; i++)
+            if (stuck[i] == state) return;  // (already timed out once while still building: caller skips until state != 0)
+    }
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, wd_arg);  // (freeze watchdog; covers the stolen builds too)
 #else
@@ -2304,6 +2318,12 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
                 free(j);
                 continue;
             }
+        }
+        if (max_ns > 0 && (int64_t)(plat_now_ns() - t0) >= max_ns) {
+            LOG("[vk] shader/pipeline build %llx still running after %lld ms: skipping draw instead of hanging (#193)\n",
+                (unsigned long long)wd_arg, (long long)((plat_now_ns() - t0) / 1000000ll));
+            stuck[nstuck < 16 ? nstuck++ : 15] = state;
+            break;
         }
         struct timespec until;  // (timed: a job another thread starts for it can be queued without a wake)
         clock_gettime(CLOCK_REALTIME, &until);
@@ -4327,7 +4347,7 @@ static void trans_cfg_get(MwTransCfg *c) {
     uint32_t f = 0, e = 0;
     if (!g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL) f |= MW_TF_NO_INT64;
     if (gcopy_mode || gwin_mode) f |= MW_TF_GMEM_MAP_ALL;
-    if (gmem_bda != 0) f |= MW_TF_GMEM_BDA;
+    if (gmem_bda != 0) f |= MW_TF_GMEM_BDA | MW_TF_GMEM_BDA_SAFE;
     if (gmem_bda != 0 && g_vk.host_import) f |= MW_TF_GMEM_BDA_COMPUTE;  // (Mali only: Turnip keeps the gfast_ copy)
     if (gmem_bda != 0 && hch_size) f |= MW_TF_GMEM_CHUNKS | (uint32_t)(__builtin_ctzll(hch_size) - 2) << 16;
     if (gcopy_mode && !getenv("LARECOMP_NO_GMISS")) f |= MW_TF_GMEM_MISS_LOG;
@@ -7822,25 +7842,31 @@ static bool gaddr_write(uint64_t a) {
         }
         ptr = inf.pMappedData;
     }
-    if (hch_size) {  // (the heap in blocks: block k's address less k blocks, so a heap-relative index reaches it; translate.c)
+    uint64_t mapped = hch_size ? (uint64_t)hch_n * hch_size : gmem_size;
+    if (mapped > gmem_size) mapped = gmem_size;
+    uint32_t limit = mapped > 16 ? (uint32_t)(mapped - 16) : 0;  // (headroom for 16-byte LDG.128/STG.128)
+    if (hch_size) {  // (the heap in blocks: each block holds its true base address; translate.c gheap_ptr)
         for (int k = 0; k < HCH_MAX; k++) {
-            int j = k < hch_n ? k : hch_n - 1;  // (past the heap's end: the last block's, as one buffer would)
+            int j = k < hch_n ? k : hch_n - 1;
             VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = hch[j].buf};
             uint64_t b = vkGetBufferDeviceAddress(g_vk.dev, &di);
             if (!b) return false;
-            b -= (uint64_t)j * hch_size;
             ptr[k * 2] = (uint32_t)b;
             ptr[k * 2 + 1] = (uint32_t)(b >> 32);
         }
+        ptr[HCH_MAX * 2] = limit;
+        ptr[HCH_MAX * 2 + 1] = 0;
     } else {
         ptr[0] = (uint32_t)a;
         ptr[1] = (uint32_t)(a >> 32);
+        ptr[2] = limit;
+        ptr[3] = 0;
     }
     vmaFlushAllocation(g_vk.vma, gaddr_mem, 0, VK_WHOLE_SIZE);
     return true;
 }
 
-static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, hch_size ? 8 * HCH_MAX : 16}; }
+static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, hch_size ? 8 * HCH_MAX + 16 : 16}; }
 #else
 const char *vk_fatal_hint(VkResult r) { (void)r; return ""; }
 #endif
@@ -11270,6 +11296,13 @@ static void draw_(CmdRec *r, bool indexed) {
             if (k16 < 0) k16 = getenv("LARECOMP_D16_BIAS_SCALE") ? (float)atof(getenv("LARECOMP_D16_BIAS_SCALE")) : 0;
             if (k16 > 0 && on && st.rt.depth && st.rt.depth->backend &&
                 ((TexBackend *)st.rt.depth->backend)->format == VK_FORMAT_D16_UNORM) f[1] *= k16;
+            // Game D16 kept as D32 or X8_D24 (textures.c depth16; Maleoon #188): scale constant bias from D16 to wider
+            // format units so shadowed surfaces don't self-shadow dark (from BOTWRecomp 15d97e0c). LARECOMP_DEPTH16_BIAS=<k>.
+            static float kw = -1;
+            if (kw < 0) kw = getenv("LARECOMP_DEPTH16_BIAS") ? (float)atof(getenv("LARECOMP_DEPTH16_BIAS")) : 256.0f;
+            if (on && st.rt.depth && st.rt.depth->backend &&
+                ((TexBackend *)st.rt.depth->backend)->rs_group == RS_NONE &&
+                vk_depth16_wide(st.rt.depth->format, ((TexBackend *)st.rt.depth->backend)->format)) f[1] *= kw;
         }
         {   // LARECOMP_LOG_DEPTH_BIAS=1 (diagnosis): each depth format / bias the draws use, once
             static int log = -1, n;
@@ -12054,7 +12087,8 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
-    uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
+    bool depth16_expand = vk_depth16_wide(t->format, b->format);
+    uint32_t out_bpb = fi->bpb == 3 || depth16_expand ? 4 : fi->bpb;
     uint32_t nz = (uint32_t)rg[5];
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -12065,7 +12099,14 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
             const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
             uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
             if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
-            else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
+            else if (depth16_expand) {
+                for (uint32_t x = 0; x < wb; x++) {
+                    uint16_t value;
+                    memcpy(&value, sr + x * 2, sizeof value);
+                    uint32_t wide = vk_depth16_out(value, b->format);
+                    memcpy(dr + x * 4, &wide, sizeof wide);
+                }
+            } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
         }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
@@ -12119,8 +12160,10 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
+    bool depth16_pack = vk_depth16_wide(t->format, b->format);
     uint64_t total = img * nz;
-    VkSpan out = vk_readback(total);
+    uint64_t readback_size = depth16_pack ? total * 2 : total;
+    VkSpan out = vk_readback(readback_size);
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
@@ -12130,8 +12173,17 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     vkCmdCopyImageToBuffer(cb, srcimg, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
     wait_why = "texture -> buffer readback";
     renderer_flush();  // the CPU may read the result right after the fence
-    vk_readback_ready(total);
-    memcpy((void *)(uintptr_t)dst, out.ptr, total);
+    vk_readback_ready(readback_size);
+    if (depth16_pack) {
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < (uint32_t)rg[4]; y++)
+                for (uint32_t x = 0; x < (uint32_t)rg[3]; x++) {
+                    uint32_t wide;
+                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * img * 2 + (uint64_t)y * row * 2 + x * 4, sizeof wide);
+                    uint16_t value = vk_depth16_in(wide, b->format);
+                    memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + x * 2, &value, sizeof value);
+                }
+    } else memcpy((void *)(uintptr_t)dst, out.ptr, total);
     {   static int nlog, max = -1;
         if (max < 0) max = !getenv("LARECOMP_LOG_READBACK") ? 0 : atoi(getenv("LARECOMP_LOG_READBACK")) > 1 ? 1 << 30 : 20;
         if (nlog++ < max) {

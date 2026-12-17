@@ -96,6 +96,41 @@ static VkFormat depth24_stencil8(void) {
     return f;
 }
 
+// Maleoon 920 advertises D16 but crashes when its image view is used (#188, ported from BOTWRecomp 15d97e0c).
+// Automatic: D16 where supported; on Maleoon (0x19e5) X8_D24_UNORM (D32_SFLOAT only if D24 is unavailable).
+// LARECOMP_DEPTH16=d16|d24|d32 overrides.
+static bool depth_format_ok(VkFormat f) {
+    VkFormatProperties p;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
+    VkFormatFeatureFlags want = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    return (p.optimalTilingFeatures & want) == want;
+}
+
+static VkFormat depth16(void) {
+    static VkFormat f;
+    if (!f) {
+        bool d16_ok = depth_format_ok(VK_FORMAT_D16_UNORM);
+        int pick = -1;
+        const char *e = getenv("LARECOMP_DEPTH16"), *why = "automatic";
+        if (e && *e) pick = !strcmp(e, "d16") ? 0 : !strcmp(e, "d32") ? 1 : !strcmp(e, "d24") ? 2 : -1, why = "LARECOMP_DEPTH16";
+        if (pick < 0 && d16_ok && g_vk.props.vendorID != 0x19e5) pick = 0, why = "automatic";
+        else if (pick < 0) {
+            pick = depth_format_ok(VK_FORMAT_X8_D24_UNORM_PACK32) ? 2 : 1;
+            why = d16_ok ? "automatic: Maleoon driver rejects D16 views (#188)" : "automatic: D16 features unavailable";
+        }
+        f = pick == 0 ? VK_FORMAT_D16_UNORM : pick == 2 ? VK_FORMAT_X8_D24_UNORM_PACK32 : VK_FORMAT_D32_SFLOAT;
+        if (!depth_format_ok(f)) {
+            VkFormat alt[3] = {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32};
+            for (int i = 0; i < 3; i++) if (alt[i] != f && depth_format_ok(alt[i])) { f = alt[i]; break; }
+            why = "chosen format unsupported for every use here";
+        }
+        LOG("[vk] depth16: %s (%s)\n", f == VK_FORMAT_D16_UNORM ? "D16_UNORM" : f == VK_FORMAT_D32_SFLOAT ? "D32_SFLOAT instead of D16"
+                                       : "X8_D24_UNORM instead of D16", why);
+    }
+    return f;
+}
+
 static VkFmt fmt_of(uint32_t f) {
     switch (f) {
     case 0x01: return (VkFmt){VK_FORMAT_R8_UNORM};
@@ -136,7 +171,7 @@ static VkFmt fmt_of(uint32_t f) {
     case 0x2F: return (VkFmt){VK_FORMAT_R32G32B32A32_UINT};
     case 0x30: return (VkFmt){VK_FORMAT_R32G32B32A32_SINT};
     case 0x31: return (VkFmt){VK_FORMAT_S8_UINT};
-    case 0x32: return (VkFmt){VK_FORMAT_D16_UNORM};  // (screen-sized ones: D32 float, create_image)
+    case 0x32: return (VkFmt){depth16()};  // (screen-sized ones: D32 float, create_image)
     case 0x33: return (VkFmt){VK_FORMAT_D32_SFLOAT};  // DEPTH24 (as on Metal: no 24-bit depth there)
     case 0x34: return (VkFmt){VK_FORMAT_D32_SFLOAT};
     case 0x35: return (VkFmt){depth24_stencil8()};
@@ -713,7 +748,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         static int f32 = -1;
         if (f32 < 0) f32 = !getenv("LARECOMP_VK_D16_AS_D32") ? 1 : atoi(getenv("LARECOMP_VK_D16_AS_D32"));
         float a = (float)t->width / (float)(t->height ? t->height : 1);  // (its 1600x896 / 800x448; the maps: 400x400, 424x424)
-        if (f32 > 1 || (f32 && (b->rs_group != RS_NONE || (a > 1.74f && a < 1.81f)))) vf = VK_FORMAT_D32_SFLOAT;
+        if ((f32 > 1 || (f32 && (b->rs_group != RS_NONE || (a > 1.74f && a < 1.81f)))) && depth_format_ok(VK_FORMAT_D32_SFLOAT))
+            vf = VK_FORMAT_D32_SFLOAT;
     }
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
@@ -1981,9 +2017,10 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             uint32_t row = l.wb * fi->bpb;
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
-            uint32_t out_row = expand ? l.wb * 4 : row;
+            bool depth16_expand = vk_depth16_wide(t->format, b->format);
+            uint32_t out_row = expand || depth16_expand ? l.wb * 4 : row;
             VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
-            uint8_t *lin = expand ? texture_scratch(sz) : s.ptr;
+            uint8_t *lin = expand || depth16_expand ? texture_scratch(sz) : s.ptr;
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (linear) {
                 for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * LIN_STRIDE(row), row);
@@ -2034,6 +2071,14 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 uint8_t *o = s.ptr;
                 uint64_t n = (uint64_t)l.wb * l.hb * l.d;
                 for (uint64_t i = 0; i < n; i++) { o[i * 4] = lin[i * 3]; o[i * 4 + 1] = lin[i * 3 + 1]; o[i * 4 + 2] = lin[i * 3 + 2]; o[i * 4 + 3] = 255; }
+            } else if (depth16_expand) {  // NVN D16 -> D32 or X8_D24 (depth16)
+                uint32_t *out = s.ptr;
+                uint64_t n = (uint64_t)l.wb * l.hb * l.d;
+                for (uint64_t i = 0; i < n; i++) {
+                    uint16_t value;
+                    memcpy(&value, lin + i * 2, sizeof value);
+                    out[i] = vk_depth16_out(value, b->format);
+                }
             }
             uint32_t w = l.w, hh = l.h, d = l.d;
             // the copy stays inside the image's level: a texture allocated at the internal resolution (16:9, render
