@@ -650,7 +650,10 @@ No POCO (Turnip V37, 50%, 150 s, 6 capturas por execução a partir da semente d
   `fbcopy` 3,0 → 9,0 por quadro — custo dentro do ruído.
 - É o que o comentário da opção descrevia no SwitchUNative e ainda não tinha sido visto no TOTKDroid. É candidato
   ao #170.
-- A opção continua desligada por padrão. Ligar no Turnip é decisão à parte.
+- **Ligada por padrão no Turnip (16/12, `diag21`):** via `g_vk.is_turnip` (`VK_DRIVER_ID_MESA_TURNIP`). Conferida no
+  POCO Turnip V37 sem nenhuma variável (`snapl_def`, santuário, 120 s): log `Turnip default`, captura `end.png` limpa
+  (0 blocos escuros). `LARECOMP_FEEDBACK_SNAP_LARGE=0` volta ao comportamento anterior; em outros drivers segue
+  desligada por padrão.
 - No Note não aparecem, porque a Mali termina o pass antes dessas leituras (a seção acima).
 
 ### `VK_EXT_astc_decode_mode` (descartado, 16/12)
@@ -737,7 +740,7 @@ Retestado no Note (r32p1, `LARECOMP_FEEDBACK_INPUT_ATT=1;LARECOMP_AB=60:inatt;LA
 - **G03 a frio (POCO, `diag17`, `LARECOMP_NSO_COLD=1`, 2+2 alternadas de 25 s):** mapeado (`main` 93,8 / 61,3 ms,
   `sdk` 14,6 / 11,8 ms, pico delta +93,5 / +82,7 MB) contra `whole` (`main` 92,4 / 81,3 ms, `sdk` 15,2 / 13,8 ms, pico
   delta +104,9 / +107,7 MB) — sem regressão de leitura a frio, com economia de ~11–25 MB no pico.
-- **G07 — `stage_set_fast` (`LARECOMP_VK_FAST_SET=1`, experimental, desligada por padrão, `diag19`):** em
+- **G07 — `stage_set_fast` (`LARECOMP_VK_FAST_SET`, ligado por padrão no Android; `=0` desliga, `diag19`):** em
   `runtime/nvn/vulkan/exec.c`, usa `DescriptorPlan` para calcular o hash do descriptor set inline sem montar o array de
   6 KB `VkWriteDescriptorSet[96]` no caminho de cache-hit (~88%), deixando a montagem dos writes num helper `noinline`
   (`stage_set_miss`).
@@ -751,6 +754,23 @@ Retestado no Note (r32p1, `LARECOMP_FEEDBACK_INPUT_ATT=1;LARECOMP_AB=60:inatt;LA
     (`frame_01300.png`, Santuário Rasitakiwak).
 - **RomFS overlay `fd` race (`runtime/services/fs.c`):** `romfs_read` passou a abrir `ov[i].fd` com leitura atômica +
   CAS (`__atomic_compare_exchange_n`), fechando o `fd` sobressalente em caso de corrida.
+- **G07-B — `draw_` / `texture_info` fast path (descartado, 16/12, `diag21`):** testado no POCO (Turnip V37, mundo
+  60 fps, `fastdraw60`, A/B `LARECOMP_AB=150:fastdraw` sobre `LARECOMP_VK_FAST_SET=1`, 200 s) com `Prog->fs_hash`, memo
+  estendido em `texture_info` + sampler inline e cache de `vkey`/`fkey` por `vi_gen`/`rt_gen`:
+  - 33 pares `[pace]`: render **15,82 → 15,73 ms (−0,09 ms, −0,6%, 19/33 pares)**;
+  - trecho abaixo de 59 fps (20 pares): render **17,33 → 17,20 ms (−0,13 ms, −0,7%, 13/20 pares)**, **54,82 → 55,11 fps
+    (+0,29 fps, 12/20)**.
+  - Dentro do ruído: descartado e revertido.
+- **G08 — Perfil visual leve no Note (r32p1, `diag21`, mundo `seed-100pct-1102`, 160 s cada, 16/12):**
+  todos os hooks nativos confirmados no log (`[totk]`):
+  - `g08_base` (padrão): **5,97 fps**, 3.261 draws/q, 196,9 passes/q;
+  - `g08_c2` (`LARECOMP_SHADOW_CASCADES=2`): **5,72 fps (−4,2%)**, 3.764 draws/q (+503 draws/q), 195,3 passes/q;
+  - `g08_s256` (`LARECOMP_SHADOW_RES=256`): **5,73 fps (−4,0%)**, 3.268 draws/q, 197,0 passes/q;
+  - `g08_nofxaa` (`LARECOMP_GAME_FXAA=0`): **5,95 fps (−0,3%)**, 3.262 draws/q, 194,6 passes/q;
+  - `g08_combo` (`CASCADES=2;RES=256;FXAA=0`): **6,24 fps (+4,5%)**, 3.783 draws/q, 193,3 passes/q (bordas de sombra
+    visivelmente serrilhadas em `frame_01400.png`).
+  - Nenhuma variante superou a variação entre execuções do Note (~7%); na Mali-G68 o gargalo continua nos passes de
+    G-buffer 1600×896, não nas sombras ou no FXAA. Nenhum perfil novo adicionado ao menu ou aos padrões.
 
 ### Protocolo do M04 (Note, save de 100%)
 
@@ -851,7 +871,7 @@ e precisa ser conferida em outro driver da ARM antes de virar trabalho.
 |---|---|---|
 | `LARECOMP_TEXTURE_TRACE=1` | desligado | linhas antigas + tabelas novas de residência, CPU e shadows; desligado, não faz nada |
 | `LARECOMP_VK_DIVISOR` (experimental, testes) | sem valor: KHR quando listada, senão EXT | `0`: nenhuma (como um driver sem suporte); `ext`: só a EXT, o comportamento de antes; `khr`: só a KHR |
-| `LARECOMP_FEEDBACK_SNAP_LARGE=1` (experimental) | desligado | draws grandes que gravam profundidade e leem o próprio alvo de cor leem uma cópia (até 8 por quadro) |
+| `LARECOMP_FEEDBACK_SNAP_LARGE=1` (#170) | ligado no Turnip; desligado nos demais (`=0` desliga) | draws grandes que gravam profundidade e leem o próprio alvo de cor leem uma cópia (até 8 por quadro); elimina blocos escuros no chão dos santuários no Turnip (−0,2% a 60 fps) |
 | `LARECOMP_VK_ZERO_BINDING=16` | sem valor: binding 16 se o driver tem mais de 16, senão o maior binding livre | `16`: binding 16 sempre, o comportamento de antes de 15/12 |
 | `LARECOMP_BC_EAC=1` (experimental, M05) | desligado | BC4/BC5 como EAC R11/RG11 em vez de R8/RG8 |
 | `LARECOMP_BC3_ASTC=1` (experimental, M05) | desligado | BC3 como ASTC 4×4 em vez de RGBA8 |
@@ -859,7 +879,7 @@ e precisa ser conferida em outro driver da ARM antes de virar trabalho.
 | `LARECOMP_VK_DIVISOR_EXPAND=1` (experimental, M08) | desligado | streams com divisor acima de 1 sem extensão: expandidos por draw |
 | `LARECOMP_BREAK_TRACE=1` (diagnóstico) | desligado | linha `[break]` a cada 2 s: os fins de pass por leitura no lugar, por shader de fragmento e alvo |
 | `LARECOMP_FEEDBACK_INPUT_ATT=1` (experimental, M09) | desligado | render passes clássicos (Mali): um alvo de cor que o pass escreveu é lido como input attachment, sem terminar o pass |
-| `LARECOMP_VK_FAST_SET=1` (experimental, G07) | desligado | caminho rápido em `stage_set`: hash inline via `DescriptorPlan`, adiando a montagem de `VkWriteDescriptorSet` só para cache-miss |
+| `LARECOMP_VK_FAST_SET=0` (G07) | ligado no Android (`=0` desliga) | caminho rápido em `stage_set`: hash inline via `DescriptorPlan`, adiando a montagem de `VkWriteDescriptorSet` só para cache-miss (−0,29 ms / +0,94 fps a 60 fps no POCO) |
 | `LARECOMP_AB=<quadros>:fbnobreak` / `:dcopy` / `:fbbar` / `:inatt` / `:fastset` (testes) | — | alterna no meio da execução: ler no lugar sem terminar o pass (inseguro) / copiar a profundidade em vez de terminar o pass / barreira por região em vez de terminar o pass (leitura ainda indefinida; mede a barreira) / com `LARECOMP_FEEDBACK_INPUT_ATT=1`, o lado 0 termina o pass como sem a opção / alterna `stage_set_fast` |
 | cache `files/cache/bc_eac_unorm.bin`, `bc_eac_snorm.bin` | gravados na primeira execução com `LARECOMP_BC_EAC=1` | paletas EAC prontas (versão e checksum; um arquivo ruim é recalculado) |
 
@@ -868,7 +888,9 @@ Mudanças de comportamento padrão:
 - o stream constante deixa o binding 16 nos drivers com 16 bindings (`LARECOMP_VK_ZERO_BINDING=16` volta ao caminho
   anterior);
 - a tabela de updates de uniform para em 3/4 (sem interruptor: cheia, ela já copiava tudo);
-- o stride de cópia passa a ser de cada command buffer (sem interruptor: é a regra do NVN).
+- o stride de cópia passa a ser de cada command buffer (sem interruptor: é a regra do NVN);
+- `LARECOMP_FEEDBACK_SNAP_LARGE` passa a vir ligado no Turnip (`LARECOMP_FEEDBACK_SNAP_LARGE=0` volta ao anterior);
+- `stage_set_fast` passa a vir ligado no Android (`LARECOMP_VK_FAST_SET=0` volta ao anterior).
 
 ## Arquivos
 

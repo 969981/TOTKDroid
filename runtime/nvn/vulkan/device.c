@@ -1017,8 +1017,9 @@ static void create_device(void) {
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     uint64_t fpcr = vk_fp_host("vkCreateDevice");  // (the driver's threads made here inherit the FPCR: vk_fpenv.h)
 #ifdef __ANDROID__
+    g_vk.is_turnip = driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
     extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: the KGSL clock floor)
-    vk_gpu_floor_before(driver.driverID == VK_DRIVER_ID_MESA_TURNIP);
+    vk_gpu_floor_before(g_vk.is_turnip);
 #endif
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     vk_fp_put(fpcr);
