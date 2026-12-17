@@ -7519,10 +7519,11 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
 // and said so, and CPU copies run (as they did with RADV and the setting off, #393). Nor with Samsung's own driver on the
-// Xclipse 530 (#61: the same SIGBUS through its map moved).
+// Xclipse 530 (#61: the same SIGBUS through its map moved). Nor with PanVK (Mesa): exported opaque/dma-buf mappings are
+// not CPU/GPU coherent on PanVK-FristOneRR-v4.0.1 (memfd_probe reports GPU does not see CPU bytes -> black screen).
 bool vk_heap_file_asked(void) {
     const char *e = getenv("LARECOMP_VK_MEMFD");
-    extern bool vk_driver_is_radv(void), vk_driver_is_xclipse530(void);
+    extern bool vk_driver_is_radv(void), vk_driver_is_xclipse530(void), vk_driver_is_panvk(void);
     if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_radv()) {
         static int told;
         if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with RADV (the game crashed at "
@@ -7533,6 +7534,12 @@ bool vk_heap_file_asked(void) {
         static int told;
         if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with the Xclipse 530's driver (the "
                          "game crashed at its first atomic access to it) - shader global memory through CPU copies\n");
+        return false;
+    }
+    if (!e && g_settings.heap_file && g_vk.mem_fd && vk_driver_is_panvk()) {
+        static int told;
+        if (!told++) LOG("[vk] game memory through a shared file: on in the settings, but not with PanVK (exported memory is "
+                         "not coherent between CPU and GPU) - shader global memory through CPU copies\n");
         return false;
     }
     return g_vk.mem_fd && (e ? atoi(e) != 0 : g_settings.heap_file);

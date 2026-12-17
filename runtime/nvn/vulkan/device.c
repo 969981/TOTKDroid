@@ -530,12 +530,16 @@ static void create_device(void) {
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
     // extensions were missing, as on Mali's): LARECOMP_NO_DYNAMIC_RENDERING=1, LARECOMP_NO_SYNC2=1, LARECOMP_NO_EDS=1
     // (extended dynamic state 2 too), LARECOMP_NO_EDS2=1
-    // Classic render passes by default on Mali (rpcompat.c): r54p3's vkCmdBeginRendering hashes the pass's subpass
-    // description (SHA1) on every begin - ~8% of the render thread in TOTK's towns. Measured on the Pixel 9 Pro,
-    // 2026-11-27: Lookout Landing render thread -1.8..-2.8 ms, frames
-    // over 50 ms -62..-68%; correct in 5 scenes. LARECOMP_NO_DYNAMIC_RENDERING=0 / 1: dynamic / classic on any GPU.
+    // Classic render passes by default on Arm's proprietary Mali driver (rpcompat.c): r54p3's vkCmdBeginRendering hashes
+    // the pass's subpass description (SHA1) on every begin - ~8% of the render thread in TOTK's towns. Measured on the
+    // Pixel 9 Pro, 2026-11-27: Lookout Landing render thread -1.8..-2.8 ms, frames over 50 ms -62..-68%; correct in 5
+    // scenes. PanVK (Mesa) keeps dynamic rendering (+5.5% in World on Mali-G68, 9.15 -> 9.65 fps, clean picture).
+    // LARECOMP_NO_DYNAMIC_RENDERING=0 / 1: dynamic / classic on any GPU.
+    bool vk_driver_is_panvk(void);
+    const bool panvk = (g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) &&
+                       vk_driver_is_panvk();
     const char *dr_e = getenv("LARECOMP_NO_DYNAMIC_RENDERING");
-    bool no_dr = dr_e ? atoi(dr_e) != 0 : g_vk.props.vendorID == 0x13B5;
+    bool no_dr = dr_e ? atoi(dr_e) != 0 : (g_vk.props.vendorID == 0x13B5 && !panvk);
     bool no_s2 = env_on("LARECOMP_NO_SYNC2"), no_eds = env_on("LARECOMP_NO_EDS");
     bool no_eds2 = no_eds || env_on("LARECOMP_NO_EDS2");
     bool cg[OPT_N];
@@ -593,21 +597,23 @@ static void create_device(void) {
     // Mali-G2-Ultra (Xring O3, driver r56p0): with the import and the global-memory arena (exec.c gres_init) the game's
     // text went missing from every menu; with both off it is all there (BOTWRecompAndroid issue #44). The arena off
     // there unless LARECOMP_VK_NO_GRES says otherwise.
-    // Every Mali whose driver offers the import (r54p1 and later) the same: the text missing and grey blocks on a
-    // Mali-G1-Ultra r54p1 (BOTWRecompAndroid #121) with the arena on; the drivers without it (r49p1 and older) keep it.
+    // Every Mali whose Arm proprietary driver offers the import (r54p1 and later) the same: the text missing and grey
+    // blocks on a Mali-G1-Ultra r54p1 (BOTWRecompAndroid #121) with the arena on; the drivers without it (r49p1 and
+    // older) keep it. Not PanVK (Mesa): PanVK FristOneRR v4.0.1 advertises host_import (vendor 0x13B5), loses the
+    // device at frame 15 if host_import is used, and needs the arena on (1.21 -> 9.15-9.65 fps in World on Mali-G68).
     // Keyed on the extension being offered, before the decision below: a Mali that leaves the import out (under 7 GB,
     // or Game memory on the GPU off) keeps the arena off too.
-    if (strstr(g_vk.props.deviceName, "Mali-G2-Ultra") || (g_vk.props.vendorID == 0x13B5 && g_vk.host_import))
+    if (strstr(g_vk.props.deviceName, "Mali-G2-Ultra") || (g_vk.props.vendorID == 0x13B5 && !panvk && g_vk.host_import))
         setenv("LARECOMP_VK_NO_GRES", "1", 0);
     // Phones: the import pins all of the guest heap. Samsung's Xclipse driver took it and then failed the first
-    // submission (VK_ERROR_UNKNOWN, Galaxy S26, in LASRecomp-Android-Plus). On ARM Mali (r54p1+) with >= 7 GB RAM,
-    // host import gives zero-copy guest heap access without uncached CPU mappings; LARECOMP_VK_HOST_IMPORT=0/1
-    // overrides it.
+    // submission (VK_ERROR_UNKNOWN, Galaxy S26, in LASRecomp-Android-Plus). On ARM Mali (r54p1+, not PanVK) with
+    // >= 7 GB RAM, host import gives zero-copy guest heap access without uncached CPU mappings;
+    // LARECOMP_VK_HOST_IMPORT=0/1 overrides it.
     if (g_vk.host_import) {
         const char *hi = getenv("LARECOMP_VK_HOST_IMPORT");
         bool want = false;
         if (hi && *hi) want = env_on("LARECOMP_VK_HOST_IMPORT");
-        else if (g_vk.props.vendorID == 0x13B5 && !strstr(g_vk.props.deviceName, "Mali-G2-Ultra") && g_settings.gpu_heap != 0) {
+        else if (g_vk.props.vendorID == 0x13B5 && !panvk && !strstr(g_vk.props.deviceName, "Mali-G2-Ultra") && g_settings.gpu_heap != 0) {
             long total_kb = 0;
             FILE *mf = fopen("/proc/meminfo", "r");
             if (mf) {
@@ -2267,7 +2273,7 @@ bool vk_adreno_7xx_8xx(const char *name);
 // CPU copies (~850 MB/s); on, 27.6-30 fps at 720p, GPU 33 -> 16 ms, picture the same. LAS's wrong text and colors on a
 // 750 were another game's (the 8xx-only Automatic came from LASRecompAndroid). Below ~7 GB of RAM it stays off anyway
 // (exec.c vk_heap_place).
-bool vk_heap_auto(void) { return vk_adreno_7xx_8xx(g_vk.props.deviceName) || (g_vk.props.vendorID == 0x13B5 && g_vk.host_import); }
+bool vk_heap_auto(void) { return vk_adreno_7xx_8xx(g_vk.props.deviceName) || (g_vk.props.vendorID == 0x13B5 && !vk_driver_is_panvk() && g_vk.host_import); }
 // A Turnip path's setting (-1 Automatic, 1 on, 0 off) for this GPU
 bool vk_turnip_path_on(int setting) { return setting < 0 ? vk_heap_auto() : setting != 0; }
 
