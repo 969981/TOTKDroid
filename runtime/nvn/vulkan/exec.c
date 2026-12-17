@@ -5897,8 +5897,14 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int snap_large = -1;
     if (snap_large < 0) {
-        snap_large = getenv("LARECOMP_FEEDBACK_SNAP_LARGE") && atoi(getenv("LARECOMP_FEEDBACK_SNAP_LARGE"));
-        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (LARECOMP_FEEDBACK_SNAP_LARGE)\n");
+        const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
+#ifdef __ANDROID__
+        snap_large = e ? atoi(e) != 0 : g_vk.is_turnip;
+#else
+        snap_large = e && atoi(e) != 0;
+#endif
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
+                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
     }
     static uint64_t large_frame;
     static int large_draws;
@@ -9769,9 +9775,9 @@ __attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetL
     return ds;
 }
 
-// Fast stage_set (experimental, LARECOMP_VK_FAST_SET=1 / LARECOMP_AB=<frames>:fastset): uses DescriptorPlan, hashes
-// descriptors inline without filling the 6 KB VkWriteDescriptorSet[MAX_BIND] array on the ~88% cache-hit path, and
-// builds VkWriteDescriptorSet only in the noinline stage_set_miss helper.
+// Fast stage_set (default on Android; LARECOMP_VK_FAST_SET=0 disables, LARECOMP_AB=<frames>:fastset alternates): uses
+// DescriptorPlan, hashes descriptors inline without filling the 6 KB VkWriteDescriptorSet[MAX_BIND] array on the ~88%
+// cache-hit path, and builds VkWriteDescriptorSet only in the noinline stage_set_miss helper.
 static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si,
                                       const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
                                       const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, uint32_t *ndyn) {
@@ -9890,8 +9896,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     static int fast_set = -1;
     if (fast_set < 0) {
         const char *e = getenv("LARECOMP_VK_FAST_SET");
-        fast_set = e && atoi(e) != 0;
-        if (fast_set) LOG("[vk] stage_set fast path (plan + inline hash, deferred VkWriteDescriptorSet: LARECOMP_VK_FAST_SET)\n");
+        fast_set = !e || atoi(e) != 0;
+        if (!fast_set) LOG("[vk] stage_set fast path off (LARECOMP_VK_FAST_SET=0)\n");
+        else if (e) LOG("[vk] stage_set fast path (plan + inline hash, deferred VkWriteDescriptorSet: LARECOMP_VK_FAST_SET)\n");
     }
     if (fast_set ? AB("fastset") != 0 : AB("fastset") == 1)
         return stage_set_fast(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
