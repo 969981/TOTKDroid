@@ -744,7 +744,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             static bool told;
             if (!told) { told = true; LOG("[vk] no BC textures on this GPU: decoded on the CPU at upload\n"); }
             b->bc_vf = vf;
-            VkFormat kf = type != VK_IMAGE_TYPE_3D && samples == 1 && !(t->flags & 4) ? bc_keep_format(vf) : VK_FORMAT_UNDEFINED;
+            static int keep_f4 = -1;
+            if (keep_f4 < 0) {
+                keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
+                if (keep_f4) LOG("[vk] BC textures with image flag 0x4 kept compressed too (LARECOMP_BC_KEEP_FLAG4)\n");
+            }
+            VkFormat kf = type != VK_IMAGE_TYPE_3D && samples == 1 && (keep_f4 || !(t->flags & 4)) ? bc_keep_format(vf) : VK_FORMAT_UNDEFINED;
             if (!kf && bc_keep_format(vf)) {  // (LARECOMP_BC_EAC / LARECOMP_BC3_ASTC on, this one left decoded: why)
                 static int nlog;
                 if (nlog++ < 32)
@@ -1047,8 +1052,10 @@ static bool tex_cache_eligible(const NvnTexture *t, uint64_t total) {
     if (!t || !t->addr || t->target == 10 || t->samples > 1) return false;
     if (t->flags & (8 | 0x50)) return false;
 #ifdef __ANDROID__
-    // (a BC texture with the image flag is decoded, the others may be kept as blocks - bc_keep_format: never one image)
-    if ((t->flags & 4) && is_bc(vk_format(t->format))) return false;
+    // (a BC texture with the image flag is decoded unless LARECOMP_BC_KEEP_FLAG4=1; never alias decoded and compressed)
+    static int cache_keep_f4 = -1;
+    if (cache_keep_f4 < 0) cache_keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
+    if ((t->flags & 4) && !cache_keep_f4 && is_bc(vk_format(t->format))) return false;
 #endif
     if (renderer_format_is_depth(t->format)) return false;
     if (!t->layout.fmt || t->layout.fmt->bw <= 1 || !t->layout.fmt->bpb) return false;

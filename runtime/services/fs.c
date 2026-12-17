@@ -555,8 +555,17 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 r = in < ov[i].size ? (ssize_t)(n < ov[i].size - in ? n : ov[i].size - in) : 0;
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
-                if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                r = in < ov[i].size ? pread_guest(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
+                int ofd = __atomic_load_n(&ov[i].fd, __ATOMIC_ACQUIRE);
+                if (ofd < 0) {
+                    int nfd = open(ov[i].path, O_RDONLY);
+                    if (nfd >= 0) {
+                        int expected = -1;
+                        if (__atomic_compare_exchange_n(&ov[i].fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                            ofd = nfd;
+                        else { close(nfd); ofd = expected; }
+                    }
+                }
+                r = ofd >= 0 && in < ov[i].size ? pread_guest(ofd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
