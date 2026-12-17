@@ -645,11 +645,22 @@ No POCO (Turnip V37, 50%, 150 s, 6 capturas por execução a partir da semente d
 | b3: NO_BC + `LARECOMP_FEEDBACK_COPY=1` | 0 (outro ângulo) | 28000, 3,8 fps |
 
 - Os blocos aparecem no caminho normal do Turnip e não vêm do M05.
-- `LARECOMP_FEEDBACK_SNAP_LARGE` (diag6) os tira com ~6 cópias a mais por quadro, sem queda dos 30 fps.
+- `LARECOMP_FEEDBACK_SNAP_LARGE` (diag6) os tira com ~6 cópias a mais por quadro. Medido a **60 fps forçado** no POCO
+  (Turnip V37, `snapl60`, A/B na mesma execução `LARECOMP_AB=150:snapl`, 180 s, santuário): **49,39 → 49,30 fps (−0,2%)**,
+  `fbcopy` 3,0 → 9,0 por quadro — custo dentro do ruído.
 - É o que o comentário da opção descrevia no SwitchUNative e ainda não tinha sido visto no TOTKDroid. É candidato
   ao #170.
 - A opção continua desligada por padrão. Ligar no Turnip é decisão à parte.
 - No Note não aparecem, porque a Mali termina o pass antes dessas leituras (a seção acima).
+
+### `VK_EXT_astc_decode_mode` (descartado, 16/12)
+
+Testado no Note (r32p1, que anuncia a extensão) decodificando todos os 14 formatos ASTC UNORM para `VK_FORMAT_R8G8B8A8_UNORM`
+em 2+2 execuções alternadas de 180 s na Ilha do Céu (`seed-sky-1102`, câmera parada):
+- base: **9,06** e **8,83 fps** (média **8,95 fps**);
+- `R8G8B8A8_UNORM`: **9,18** e **8,65 fps** (média **8,92 fps**, **−0,3%**, dentro do ruído).
+
+Sem ganho mensurável: descartado (código não mantido).
 
 ### Aquecimento das paletas EAC (M05)
 
@@ -686,6 +697,60 @@ A imagem é igual (recortes 1:1 do quadro 1700; a diferença média de 4–5 vem
 `[bcwrite]`: nenhuma cópia da GPU para dentro de textura BC em 19 execuções (mundo, Ilha do Céu, santuário, save de
 100%, nos dois celulares). A única escrita da GPU em textura BC continua a mesma de antes: as 6 resoluções de shadow do
 carregamento (BC4, 351 camadas, ~400 ms), com e sem M05.
+
+**M05 com flag `0x4` liberada (`LARECOMP_BC_KEEP_FLAG4=1`, experimental, desligada por padrão, 16/12):**
+Na Ilha do Céu (`seed-sky-1102`, r32p1, `diag18`, 180 s cada, com `LARECOMP_BC_EAC=1;LARECOMP_BC3_ASTC=1;LARECOMP_TEXTURE_TRACE=1`):
+
+| | `m05_f4_off` (flag 0x4 decodificada) | `m05_f4_on` (`LARECOMP_BC_KEEP_FLAG4=1`) |
+|---|---|---|
+| pico de texturas (`[texture-trace]`) | 1314,2 MiB | **1102,9 MiB (−211,3 MiB)** |
+| `gpu mem` máximo | 2400 MB | **2144 MB (−256 MB)** |
+| `bc-expand` no trace | 41,36 MiB live (96,87 MiB pico) BC4 + 18,49 MiB BC3 | **0** |
+| texturas BC deixadas decodificadas | 32 | **6** (só os 6 volumes 3D) |
+| `[bcwrite]` | 0 | 0 |
+
+Imagem conferida em `frame_01300`–`01500` (Jardim do Tempo, minimapa, céu e terreno): limpa, sem artefatos. Opção mantida
+experimental e desligada por padrão.
+
+### M09 — Shaders recusados no `glsl_input_att` (16/12)
+
+Dumpeados os fragment shaders recusados no santuário (`dump_refused`, r32p1, `diag19`) e conferidos todos os logs M09
+anteriores (mundo 100%, Ilha do Céu, Profundezas, santuário e 20 min):
+- **Causa de >95% das recusas (40+ de 41 ocorrências):** `runtime/nvn/maxwell/translate.c` (linhas 1765 e 1826,
+  `IADD.CC` e `ISCADD.CC`) emite `{ uint s = ...; uint t2 = ...; uint res = s + t2; cc = ...; }`. A variável local `t2`
+  sombra o sampler `uniform sampler2D t2;` e faz `glsl_input_att.h` recusar qualquer shader cujo slot 2 leia um alvo
+  de cor (`t2 is used other than as texture(t2, ...)`), como `fs_496ba070d616885c`, `fs_e80f5e77ca0ed38e` e
+  `fs_df569fce8b4e3f2f` (todos fazem leitura de mesmo pixel no G-buffer, idêntica aos shaders aceitos).
+- A única recusa legítima em todas as cenas medidas foi `fs 241d69a00` (`tsize0(` usado 8 vezes fora do helper).
+
+**Correção (`uint t2` → `uint add_b` em `runtime/nvn/maxwell/translate.c`, `diag20`, 16/12):**
+Retestado no Note (r32p1, `LARECOMP_FEEDBACK_INPUT_ATT=1;LARECOMP_AB=60:inatt;LARECOMP_BREAK_TRACE=1`, 200 s cada):
+- **Recusas GLSL (`not readable as input attachments`):** **0** no mundo e **0** na Ilha do Céu (28 variantes no mundo,
+  40 na Ilha).
+- **Mundo (`seed-100pct-1102`, 4 pares alternados `b24..b31`):** `breaks/quadro` **10,00 → 0,00** (antes do fix: 9,6 → 3,3);
+  fps **6,07 → 6,40 (+5,5%, 3/4 pares)**. Imagem limpa (`frame_01400.png`).
+- **Ilha do Céu (`seed-sky-1102`, 5 pares alternados `b24..b33`):** `breaks/quadro` **10,39 → 0,00** em regime permanente
+  (antes do fix: 9,3 → 2,9); fps **7,14 → 7,23 (+1,4%, 2/5 pares)**. Imagem limpa (`frame_01400.png`).
+
+### Otimizações gerais pós-passagem (16/12)
+
+- **G03 a frio (POCO, `diag17`, `LARECOMP_NSO_COLD=1`, 2+2 alternadas de 25 s):** mapeado (`main` 93,8 / 61,3 ms,
+  `sdk` 14,6 / 11,8 ms, pico delta +93,5 / +82,7 MB) contra `whole` (`main` 92,4 / 81,3 ms, `sdk` 15,2 / 13,8 ms, pico
+  delta +104,9 / +107,7 MB) — sem regressão de leitura a frio, com economia de ~11–25 MB no pico.
+- **G07 — `stage_set_fast` (`LARECOMP_VK_FAST_SET=1`, experimental, desligada por padrão, `diag19`):** em
+  `runtime/nvn/vulkan/exec.c`, usa `DescriptorPlan` para calcular o hash do descriptor set inline sem montar o array de
+  6 KB `VkWriteDescriptorSet[96]` no caminho de cache-hit (~88%), deixando a montagem dos writes num helper `noinline`
+  (`stage_set_miss`).
+  - **POCO (Turnip V37, mundo `seed-100pct-1102`, 60 fps forçado, `fastset60`, A/B `LARECOMP_AB=150:fastset`, 200 s):**
+    - janelas `[vk]`: **56,46 → 57,60 fps (+2,0%)**;
+    - 29 pares alternados `[pace]`: render **15,48 → 15,26 ms (−0,22 ms, −1,4%)**, lado 1 mais rápido em **22/29 pares**;
+      período 17,61 → 17,43 ms (**56,80 → 57,39 fps**);
+    - trecho abaixo do teto de 60 fps (blocos 24–57, 17 pares): render **17,18 → 16,89 ms (−0,29 ms, −1,7%)**, mais rápido
+      em **14/17 pares**, **54,74 → 55,68 fps (+0,94 fps)**.
+  - **Note (r32p1, `dump_refused`, 150 s):** `LARECOMP_VK_FAST_SET=1` + `LARECOMP_FEEDBACK_INPUT_ATT=1`, imagem limpa
+    (`frame_01300.png`, Santuário Rasitakiwak).
+- **RomFS overlay `fd` race (`runtime/services/fs.c`):** `romfs_read` passou a abrir `ov[i].fd` com leitura atômica +
+  CAS (`__atomic_compare_exchange_n`), fechando o `fd` sobressalente em caso de corrida.
 
 ### Protocolo do M04 (Note, save de 100%)
 
@@ -790,10 +855,12 @@ e precisa ser conferida em outro driver da ARM antes de virar trabalho.
 | `LARECOMP_VK_ZERO_BINDING=16` | sem valor: binding 16 se o driver tem mais de 16, senão o maior binding livre | `16`: binding 16 sempre, o comportamento de antes de 15/12 |
 | `LARECOMP_BC_EAC=1` (experimental, M05) | desligado | BC4/BC5 como EAC R11/RG11 em vez de R8/RG8 |
 | `LARECOMP_BC3_ASTC=1` (experimental, M05) | desligado | BC3 como ASTC 4×4 em vez de RGBA8 |
+| `LARECOMP_BC_KEEP_FLAG4=1` (experimental, M05) | desligado | com `BC_EAC`/`BC3_ASTC`, mantém comprimidas também as texturas BC 2D com flag `0x4` do NVN (−211 MiB no pico na Ilha do Céu) |
 | `LARECOMP_VK_DIVISOR_EXPAND=1` (experimental, M08) | desligado | streams com divisor acima de 1 sem extensão: expandidos por draw |
 | `LARECOMP_BREAK_TRACE=1` (diagnóstico) | desligado | linha `[break]` a cada 2 s: os fins de pass por leitura no lugar, por shader de fragmento e alvo |
 | `LARECOMP_FEEDBACK_INPUT_ATT=1` (experimental, M09) | desligado | render passes clássicos (Mali): um alvo de cor que o pass escreveu é lido como input attachment, sem terminar o pass |
-| `LARECOMP_AB=<quadros>:fbnobreak` / `:dcopy` / `:fbbar` / `:inatt` (testes) | — | alterna no meio da execução: ler no lugar sem terminar o pass (inseguro) / copiar a profundidade em vez de terminar o pass / barreira por região em vez de terminar o pass (leitura ainda indefinida; mede a barreira) / com `LARECOMP_FEEDBACK_INPUT_ATT=1`, o lado 0 termina o pass como sem a opção |
+| `LARECOMP_VK_FAST_SET=1` (experimental, G07) | desligado | caminho rápido em `stage_set`: hash inline via `DescriptorPlan`, adiando a montagem de `VkWriteDescriptorSet` só para cache-miss |
+| `LARECOMP_AB=<quadros>:fbnobreak` / `:dcopy` / `:fbbar` / `:inatt` / `:fastset` (testes) | — | alterna no meio da execução: ler no lugar sem terminar o pass (inseguro) / copiar a profundidade em vez de terminar o pass / barreira por região em vez de terminar o pass (leitura ainda indefinida; mede a barreira) / com `LARECOMP_FEEDBACK_INPUT_ATT=1`, o lado 0 termina o pass como sem a opção / alterna `stage_set_fast` |
 | cache `files/cache/bc_eac_unorm.bin`, `bc_eac_snorm.bin` | gravados na primeira execução com `LARECOMP_BC_EAC=1` | paletas EAC prontas (versão e checksum; um arquivo ruim é recalculado) |
 
 Mudanças de comportamento padrão:
@@ -833,10 +900,12 @@ Mudanças de comportamento padrão:
 - `runtime/nvn/vulkan/glsl_input_att.h` (novo): a reescrita do GLSL para input attachments; `tools/test_glsl_input_att.c`
   (novo) a testa.
 - `exec.c`: variantes de programa (`get_program_fetch`), escolha em `resolve_feedback`, descritores
-  `INPUT_ATTACHMENT` em `stage_set`, barreira por região antes do draw, interruptores `fbbar` e `inatt`;
-  `rpcompat.c`: `vk_feedback_input_att`, input attachments nos render passes do jogo (`vk_rp_compat_ex`,
-  `vk_begin_rendering_ex`); `shaders.c`: `vk_reflect` reconhece `subpassInput`; `replay.h`/`replay.c`: barreira com
-  flags de dependência (`rpMemBarrierFlags`).
+  `INPUT_ATTACHMENT` em `stage_set`, barreira por região antes do draw, interruptores `fbbar`, `inatt` e `fastset`
+  (`stage_set_fast` / `LARECOMP_VK_FAST_SET=1`); `rpcompat.c`: `vk_feedback_input_att`, input attachments nos render
+  passes do jogo (`vk_rp_compat_ex`, `vk_begin_rendering_ex`); `shaders.c`: `vk_reflect` reconhece `subpassInput`;
+  `replay.h`/`replay.c`: barreira com flags de dependência (`rpMemBarrierFlags`); `runtime/nvn/maxwell/translate.c`:
+  variável local `uint t2` renomeada para `uint add_b` em `IADD.CC`/`ISCADD.CC`; `runtime/services/fs.c`: abertura
+  atômica (CAS) de `ov[i].fd` em `romfs_read`.
 
 ## Comandos
 
