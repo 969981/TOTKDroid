@@ -1923,6 +1923,7 @@ static pthread_mutex_t build_done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t build_done_cond = PTHREAD_COND_INITIALIZER;
 static _Atomic bool jobs_abort;     // (jobs_drain: queued jobs end at once with state 2, nothing new starts work)
 static __thread bool g_inline_steal;  // (this thread is running a stolen job: its follow-up jobs run inline)
+static __thread bool g_render_build;  // (this thread waits for the build it runs: schedule_pipeline_build, a stolen job)
 static _Atomic uint64_t stat_stolen_jobs;
 
 static bool urgent_builds_on(void) {
@@ -1936,16 +1937,130 @@ static bool urgent_builds_on(void) {
     return v != 0;
 }
 
+// The build-wait ceiling (wait_built_job): a draw that waits for its shader or pipeline longer than this is skipped
+// instead of freezing the game on a hung driver compiler (Mali-G925 r49p1, #193). LARECOMP_BUILD_WAIT_MAX_MS=<ms>
+// (default 10000; 0: wait without a limit).
+static int64_t build_wait_max_ns(void) {
+    static _Atomic int64_t max_ns = -1;
+    int64_t v = atomic_load_explicit(&max_ns, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_BUILD_WAIT_MAX_MS");
+        long ms = e ? atol(e) : 10000;
+        v = ms > 0 ? (int64_t)ms * 1000000ll : 0;
+        atomic_store_explicit(&max_ns, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+// Whether the render thread may run a build inside the driver itself: a waited-on pipeline built right there
+// (schedule_pipeline_build) and a queued job it takes over (wait_built_job). The ceiling above is only checked
+// between waits, so a compile that hangs inside the driver on the render thread froze the game for good: Mali-G925
+// r49p1 in 0.5.6 (#193), the watchdog still finding the render thread in its build wait at 10.5 s. Not on Arm's own
+// driver (vendor 0x13B5, not PanVK): those builds run on a helper thread started for them (build_helper_start), at
+// once as before - not behind the workers' queue, which on the Note 12 (Mali-G68, r32p1) took the waits from 0.16 to
+// 2.5 s in 3.5 min of walking; on helpers 0.17-0.33 s against 0.20-0.50 s on the render thread, 2+2 runs of 300 s,
+// 18/12/2026) - and the draw waits for it under the ceiling; a hung one keeps its helper, the game goes on without
+// that draw. LARECOMP_INLINE_BUILDS=1 / 0: on the render thread / on a helper, on any GPU. With the
+// ceiling off (LARECOMP_BUILD_WAIT_MAX_MS=0) they run on the render thread as before.
+static bool inline_builds_ok(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_INLINE_BUILDS");
+        v = e ? atoi(e) != 0 : !build_wait_max_ns() || g_vk.props.vendorID != 0x13B5 || vk_driver_is_panvk();
+        LOG("[vk] waited-on builds: %s\n", v ? "on the render thread when it waits for them"
+                                              : "on a helper thread, the render thread waits under the ceiling (#193)");
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static void build_done_wake(void);
+static __thread bool g_helper_build;  // (a helper thread: build_helper_start)
+static _Atomic int g_helpers_active;  // (jobs_all_idle counts them: a helper still building keeps a reset waiting)
+typedef struct { void (*fn)(void *); void *arg; } HelperJob;
+static void *build_helper(void *a) {
+    HelperJob h = *(HelperJob *)a;
+    free(a);
+    vk_fp_thread("vk-build-wait");  // (made from the render thread: its FPCR - vk_fpenv.h)
+    g_inline_steal = true;  // (the jobs it starts run here too, as they did on the render thread)
+    g_helper_build = true;
+    h.fn(h.arg);
+    atomic_fetch_sub(&g_helpers_active, 1);
+    build_done_wake();
+    return NULL;
+}
+// A build a draw waits for, on a thread of its own (inline_builds_ok says no); false: none started, run it as before
+static bool build_helper_start(void (*fn)(void *), void *arg) {
+    HelperJob *h = malloc(sizeof *h);
+    if (!h) return false;
+    h->fn = fn, h->arg = arg;
+    atomic_fetch_add(&g_helpers_active, 1);
+    pthread_t t;
+    if (pthread_create(&t, NULL, build_helper, h)) {
+        atomic_fetch_sub(&g_helpers_active, 1);
+        free(h);
+        return false;
+    }
+    pthread_detach(t);
+    return true;
+}
+
 static void build_done_wake(void) {
     pthread_mutex_lock(&build_done_lock);
     pthread_cond_broadcast(&build_done_cond);
     pthread_mutex_unlock(&build_done_lock);
 }
 
+// Shaders whose build ran past the ceiling (wait_built_job), by fragment or compute code address. The ceiling used to
+// remember only the build that ran over: each new pipeline of the same shader - another blend state, another target
+// format - waited its own 10 s (Mali-G925 r49p1, #193: one shader three times in 2 min, 30 s and more in a row at a
+// cutscene). Now no draw waits for such a shader again: its pipelines build in the background and their draws are skipped
+// until they are ready. At most two of them build at a time, on helper threads (schedule_pipeline_build): a compiler that
+// hangs on all of them holds two threads, not one for each nor the workers, and a pipeline it can build still gets there. LARECOMP_BUILD_WAIT_PER_SHADER=0: each pipeline waits, as before.
+typedef struct {
+    uint64_t code, fp;             // the address and what was there (the game loads other shaders over unloaded ones)
+    _Atomic int *running, *probe;  // the builds going on: the one that ran over, then any two (build_done_lock)
+} StuckShader;
+static StuckShader stuck_shaders[16];
+static int nstuck_shaders;  // (added to by the render thread only; build_done_lock)
+static uint64_t hmix(uint64_t h, const void *p, size_t n);  // (below)
+static uint64_t stuck_fp(uint64_t code) {  // (the bytes the fragment shader's hash covers)
+    return hmix(1469598103934665603ull, (const uint8_t *)(uintptr_t)code + 0x30, 0x200);
+}
+static bool stuck_per_shader(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_BUILD_WAIT_PER_SHADER") || atoi(getenv("LARECOMP_BUILD_WAIT_PER_SHADER"));
+    return on != 0;
+}
+static StuckShader *stuck_shader(uint64_t code) {  // (render thread)
+    for (int i = 0; i < nstuck_shaders; i++)
+        if (stuck_shaders[i].code == code && stuck_shaders[i].fp == stuck_fp(code)) return &stuck_shaders[i];
+    return NULL;
+}
+static void stuck_add(uint64_t code, _Atomic int *state) {
+    StuckShader s = {.code = code, .fp = stuck_fp(code), .running = state};
+    pthread_mutex_lock(&build_done_lock);
+    if (!atomic_load_explicit(state, memory_order_acquire)) {  // (done just now: nothing to remember)
+        int i = nstuck_shaders;
+        if (i < 16) nstuck_shaders++;
+        else for (i = 0; i < 15 && stuck_shaders[i].running; i++) {}  // (full: one whose build has ended, else the last)
+        stuck_shaders[i] = s;
+    }
+    pthread_mutex_unlock(&build_done_lock);
+}
+
 // (a build's last act: the state store, then the wake - the waiters re-check the state under build_done_lock)
 static void signal_build_done(_Atomic int *state, int val) {
     atomic_store_explicit(state, val, memory_order_release);
-    build_done_wake();
+    pthread_mutex_lock(&build_done_lock);
+    for (int i = 0; i < nstuck_shaders; i++) {
+        if (stuck_shaders[i].running == state) stuck_shaders[i].running = NULL;
+        if (stuck_shaders[i].probe == state) stuck_shaders[i].probe = NULL;
+    }
+    pthread_cond_broadcast(&build_done_cond);
+    pthread_mutex_unlock(&build_done_lock);
 }
 
 // Admission gate: how many compiles run at once (from Swap2-Native's vka_psogate.h / vka_pso.c gate_slots). A compile
@@ -2149,7 +2264,7 @@ static void *translator(void *a) {
 static bool jobs_all_idle(void) {
     pthread_mutex_lock(&jobs_lock);
     pthread_mutex_lock(&tjobs_lock);
-    bool idle = !jobs_head && g_gate_active == 0 && !tjobs_head && tjobs_active == 0;
+    bool idle = !jobs_head && g_gate_active == 0 && !tjobs_head && tjobs_active == 0 && atomic_load(&g_helpers_active) == 0;
     pthread_mutex_unlock(&tjobs_lock);
     pthread_mutex_unlock(&jobs_lock);
     return idle;
@@ -2277,19 +2392,16 @@ static bool wait_built_budget(_Atomic int *state) {
 
 static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *steal_arg, uint64_t wd_arg) {
     if (atomic_load_explicit(state, memory_order_acquire)) return;
-    // Safety ceiling so a hung driver compiler (e.g. Mali-G925 #193) skips that draw instead of freezing forever.
-    // LARECOMP_BUILD_WAIT_MAX_MS=<ms> (default 10000; 0: wait without a limit).
-    static int64_t max_ns = -1;
-    if (max_ns < 0) {
-        const char *e = getenv("LARECOMP_BUILD_WAIT_MAX_MS");
-        long ms = e ? atol(e) : 10000;
-        max_ns = ms > 0 ? (int64_t)ms * 1000000ll : 0;
-    }
+    // Safety ceiling so a hung driver compiler (e.g. Mali-G925 #193) skips that draw instead of freezing forever
+    // (build_wait_max_ns; never inside the driver here where inline_builds_ok says no)
+    const int64_t max_ns = build_wait_max_ns();
+    const bool inl = inline_builds_ok();
     static _Atomic int *stuck[16];
     static int nstuck;
     if (max_ns > 0) {
         for (int i = 0; i < nstuck; i++)
             if (stuck[i] == state) return;  // (already timed out once while still building: caller skips until state != 0)
+        if (wd_arg && stuck_per_shader() && stuck_shader(wd_arg)) return;  // (another build of that shader did)
     }
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, wd_arg);  // (freeze watchdog; covers the stolen builds too)
@@ -2303,18 +2415,27 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
     pthread_mutex_lock(&jobs_lock);
     pthread_cond_broadcast(&jobs_cond);
     pthread_mutex_unlock(&jobs_lock);
+    bool helped = false;  // (a helper runs the job taken over, and what it starts: nothing more to take here)
     while (!atomic_load_explicit(state, memory_order_acquire)) {
-        if (urg && steal_arg) {
+        if (urg && steal_arg && !helped) {
             Job *j = mw_job_steal(&jobs_lock, &jobs_head, &jobs_tail, steal_arg);
             if (!j && urgent_flag) j = mw_job_steal(&tjobs_lock, &tjobs_head, &tjobs_tail, steal_arg);
+            if (j && !inl && build_helper_start(j->fn, j->arg)) {  // (#193: never inside the driver here)
+                atomic_fetch_add_explicit(&stat_stolen_jobs, 1, memory_order_relaxed);
+                free(j);
+                helped = true;
+                continue;
+            }
             if (j) {
                 atomic_fetch_add_explicit(&stat_stolen_jobs, 1, memory_order_relaxed);
-                bool prev = g_inline_steal;
+                bool prev = g_inline_steal, prev_rb = g_render_build;
                 g_inline_steal = true;
+                g_render_build = true;
                 uint64_t fp = vk_fp_host("a stolen build");  // (FPCR 0 around it: vk_fpenv.h)
                 j->fn(j->arg);
                 vk_fp_put(fp);
                 g_inline_steal = prev;
+                g_render_build = prev_rb;
                 free(j);
                 continue;
             }
@@ -2322,7 +2443,8 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
         if (max_ns > 0 && (int64_t)(plat_now_ns() - t0) >= max_ns) {
             LOG("[vk] shader/pipeline build %llx still running after %lld ms: skipping draw instead of hanging (#193)\n",
                 (unsigned long long)wd_arg, (long long)((plat_now_ns() - t0) / 1000000ll));
-            stuck[nstuck < 16 ? nstuck++ : 15] = state;
+            if (wd_arg && stuck_per_shader()) stuck_add(wd_arg, state);
+            else stuck[nstuck < 16 ? nstuck++ : 15] = state;
             break;
         }
         struct timespec until;  // (timed: a job another thread starts for it can be queued without a wake)
@@ -4984,6 +5106,7 @@ typedef struct {
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
     uint32_t bump_frame; // (build_bump) the frame its queued build last moved to the queue head
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
+    bool waited;         // (schedule_pipeline_build) a draw waits for this build (LARECOMP_TEST_BUILD_HANG counts those)
 #ifdef __ANDROID__
     bool prewarmed;      // built ahead by pipeline_prewarm.inc, no draw has used it yet
 #endif
@@ -5199,9 +5322,41 @@ static bool fs_elide(const PipeKey *k) {
     return true;
 }
 
+// LARECOMP_TEST_BUILD_HANG=<n>[:<ms>] (test, #193): the n-th build of a pipeline a draw waits for sleeps <ms> (default
+// 30000) before it starts, as a driver compile that hangs would - on the render thread the game stops for that long
+// (LARECOMP_INLINE_BUILDS=1), on a helper thread the draw is skipped at the ceiling and the game goes on. With a fragment
+// shader's address for <n> (0x24d329b00) every pipeline of that shader does: the ceiling's wait is once per shader.
+static void test_build_hang(Pipe *pp) {
+    static _Atomic long n = -1, ms;
+    static _Atomic long seen;
+    static _Atomic uint64_t fs;
+    long want = atomic_load_explicit(&n, memory_order_relaxed);
+    if (want < 0) {
+        const char *e = getenv("LARECOMP_TEST_BUILD_HANG");
+        long w = e ? atol(e) : 0;
+        if (e && !strncmp(e, "0x", 2)) atomic_store_explicit(&fs, strtoull(e, NULL, 16), memory_order_relaxed), w = 1;
+        const char *c = e ? strchr(e, ':') : NULL;
+        atomic_store_explicit(&ms, c && atol(c + 1) > 0 ? atol(c + 1) : 30000, memory_order_relaxed);
+        atomic_store_explicit(&n, want = w > 0 ? w : 0, memory_order_release);
+    }
+    if (!want) return;
+    uint64_t f = atomic_load_explicit(&fs, memory_order_relaxed);
+    if (f) {
+        if (!pp->k.prog || pp->k.prog->code[1] != f) return;
+        want = atomic_fetch_add_explicit(&seen, 1, memory_order_relaxed) + 1;
+    } else if (!pp->waited || atomic_fetch_add_explicit(&seen, 1, memory_order_relaxed) + 1 != want) return;
+    long t = atomic_load_explicit(&ms, memory_order_relaxed);
+    LOG("[vk] LARECOMP_TEST_BUILD_HANG: pipeline build %ld (fs %llx) sleeps %ld ms on %s\n", want,
+        (unsigned long long)(pp->k.prog ? pp->k.prog->code[1] : 0), t,
+        g_render_build ? "the render thread" : g_helper_build ? "a helper thread" : "a worker");
+    struct timespec ts = {t / 1000, (t % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+}
+
 static void build_pipeline(void *arg) {
     Pipe *pp = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return; }  // (jobs_drain)
+    test_build_hang(pp);
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
@@ -5408,12 +5563,29 @@ static void prog_bump(Prog *p) {
 }
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
+    pp->waited = keep;
+    StuckShader *s = pp->k.prog ? stuck_shader(pp->k.prog->code[1]) : NULL;
+    if (s) {  // (a build of its ran past the ceiling: never waited for again, two at a time, off the workers)
+        pthread_mutex_lock(&build_done_lock);
+        _Atomic int **slot = !s->running ? &s->running : !s->probe ? &s->probe : NULL;
+        if (slot) *slot = &pp->state;
+        pthread_mutex_unlock(&build_done_lock);
+        if (!slot) pp->evicted = true;  // (not started: asked for again at its next draw)
+        else if (!build_helper_start(build_pipeline, pp)) run_job(build_pipeline, pp);
+        return;
+    }
     if (keep && !sync_shaders() && urgent_builds_on()) {
+        if (!inline_builds_ok()) {  // (#193: on a helper thread, waited for under the ceiling - wait_built_job)
+            if (!build_helper_start(build_pipeline, pp)) run_job_ex(build_pipeline, pp, true);
+            return;
+        }
 #ifdef __ANDROID__
         WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
 #endif
         uint64_t t0 = plat_now_ns();
+        g_render_build = true;
         build_pipeline(pp);
+        g_render_build = false;
         stat_build_wait_ns += plat_now_ns() - t0;
 #ifdef __ANDROID__
         vk_wd_leave(wm);
@@ -9585,6 +9757,9 @@ static int compute_reset(void);  // (below compute_program)
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
     jobs_drain();
+    pthread_mutex_lock(&build_done_lock);
+    nstuck_shaders = 0;  // (by guest address too)
+    pthread_mutex_unlock(&build_done_lock);
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
     prewarm_reset();
@@ -11233,13 +11408,13 @@ static void draw_(CmdRec *r, bool indexed) {
             abort();
         }
         last_pipeline = pp;
-        pipeline_dirty = false;
+        pipeline_dirty = pp->evicted;  // (held back by schedule_pipeline_build: looked up again)
     }
 #ifdef __ANDROID__
     if (pp->prewarmed) prewarm_first_draw(pp);
 #endif
     if (keep) wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
-    else if (!atomic_load(&pp->state) && AB("pipewait") != 0) wait_built_budget(&pp->state);
+    else if (!atomic_load(&pp->state) && AB("pipewait") != 0 && !(pp->k.prog && stuck_shader(pp->k.prog->code[1]))) wait_built_budget(&pp->state);
     if (atomic_load(&pp->state) != 1) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
