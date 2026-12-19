@@ -158,6 +158,13 @@ extern bool maxwell_native_half;
 // the cbuf (index + 1, 0: none), .y its first row there, .z how many. The runtime binds such a buffer in place and
 // copies only the rows the game rewrites between draws (vulkan/exec.c cbwin_bind).
 extern bool maxwell_cb_window;
+
+// (GLSL, Mali r49p1) a shader that keeps its state machine emitted with an if / else chain instead of
+// `switch (pc)` and (maxwell_state_split) its very long straight-line cases split into synthetic states: Arm's
+// compiler never returned from a few 100 KB state-machine shaders of TOTK's heat scenes (issue #193)
+extern bool maxwell_state_ifchain;
+extern bool maxwell_state_split;
+extern bool maxwell_iadd32_plain;  // (PR #215 review: r49 gate for the plain IADD32I, was every GPU)
 // (GLSL) an indexed read of cbuf 1 - a jump table's, `idx << 2`, whose row is `>> 4` - with a zero the shader compiler
 // can't see added to its offset. Arm erratum 3787671 (Mali r42p0-r47p0): `(x << c0) >> c1` with literal c1 > c0 is wrong.
 extern bool maxwell_cb1_opaque;
