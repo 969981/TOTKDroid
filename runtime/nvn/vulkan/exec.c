@@ -1288,7 +1288,8 @@ static char gp_label[GP_MAX][112];
 static uint32_t gp_draws[GP_MAX];
 // The last GPU operations, dumped when the device is lost or a wait times out: from the first submission the GPU hasn't
 // finished, DL_DUMP of them (with LARECOMP_SYNC_SUBMIT=1 the dump ends with the command list that faulted). On by default
-// on Mali (#90 #119 #123). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU
+// on Mali (#90 #119 #123). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU; 2: each pass and copy its own
+// submission, with its draws listed (slow)
 #define DL_N 4096
 #define DL_DUMP 400
 static char dl_ring[DL_N][128];
@@ -7687,6 +7688,41 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
     return false;
 }
 
+// A game start with the setting on that never got going turns it off (#217: the game closed at every start with it). The
+// file is there from the heap's placement until the game has presented HEAP_FILE_FRAMES frames; found when the app starts
+// (device.c, after the settings load), the last start died in between.
+#define HEAP_FILE_MARK "cache/heap_file_start"
+#define HEAP_FILE_FRAMES 300
+static _Atomic bool heap_file_marked;
+static uint64_t heap_file_from;  // (vk_wd_frames_done at the placement)
+uint64_t vk_wd_frames_done(void);
+static void heap_file_mark(void) {
+    mkdir("cache", 0755);
+    FILE *f = fopen(HEAP_FILE_MARK, "wb");
+    if (!f) return;
+    fclose(f);
+    heap_file_from = vk_wd_frames_done();
+    atomic_store(&heap_file_marked, true);
+}
+void vk_heap_file_frame(void) {  // (every present: device.c)
+    if (!atomic_load_explicit(&heap_file_marked, memory_order_relaxed)) return;
+    if (vk_wd_frames_done() - heap_file_from < HEAP_FILE_FRAMES) return;
+    atomic_store(&heap_file_marked, false);
+    remove(HEAP_FILE_MARK);
+}
+void vk_heap_file_clean_exit(void) {  // (closed from the menu or by the game: device.c quick_exit_handler)
+    if (atomic_exchange(&heap_file_marked, false)) remove(HEAP_FILE_MARK);
+}
+void vk_heap_file_check_last_start(void) {
+    if (remove(HEAP_FILE_MARK) != 0 || !g_settings.heap_file) return;
+    // (closed by the player - Android's reasons 10, user requested, and 13, other: swiped away - says nothing about it)
+    const char *last = getenv("LARECOMP_LAST_EXIT");
+    if (last && (strstr(last, "(reason 10,") || strstr(last, "(reason 13,"))) return;
+    g_settings.heap_file = false;
+    settings_save();
+    LOG("[vk] game memory through a shared file: turned off - the last start with it ended before the game got going\n");
+}
+
 // The heap through an exported file asked for (the setting, or LARECOMP_VK_MEMFD) and possible here (vk_heap_place)
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
@@ -7739,6 +7775,7 @@ bool vk_heap_place(uint64_t size) {
     // the heap (g_vk.bda, below) that come with it, as on a Mali.
     extern bool vk_heap_file_asked(void);
     bool memfd = vk_heap_file_asked(), no_placed = getenv("LARECOMP_VK_NO_PLACED") != NULL;
+    if (memfd && !getenv("LARECOMP_VK_MEMFD")) heap_file_mark();  // (the setting's, not a test's)
     if (g_settings.heap_file && !g_vk.mem_fd)
         LOG("[vk] shared-file memory unavailable: driver has no VK_KHR_external_memory_fd; using CPU copies\n");
     if (!memfd && (!g_vk.map_placed || no_placed)) {
@@ -8055,9 +8092,16 @@ static VkDescriptorBufferInfo gmem_info(void) {
     if (off < 0) off = getenv("LARECOMP_VK_NO_GMEM") != NULL || !g_vk.host_import;
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
     if (want > HEAP_MAX) want = HEAP_MAX;
-    if (!off && want > gmem_size && !gmem_import(want)) {
-        LOG("[vk] guest heap import failed (%llu MB): shader global memory reads return zero\n", (unsigned long long)(want >> 20));
-        off = 1;
+    if (!off && want > gmem_size) {
+        if (!gmem_import(want)) {
+            LOG("[vk] guest heap import failed (%llu MB): shader global memory reads return zero\n", (unsigned long long)(want >> 20));
+            off = 1;
+        }
+#ifdef __ANDROID__
+        // (the import vk_heap_place didn't get to: the shared file was asked for and refused. Without write tracking the
+        // vertex cache stays off - 1.3-3.3 GB of uploads every 2 s on a Mali-G1, #88. Does nothing once it is on)
+        else if (!getenv("LARECOMP_HOST_IMPORT_NO_WT")) plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX);
+#endif
     }
 #ifdef __ANDROID__
     if (gmem_buf) {  // (a storage buffer's range is limited: 2 GB on Adreno; the heap may be larger)
@@ -11902,6 +11946,12 @@ static void draw_(CmdRec *r, bool indexed) {
                     "a non-zero one with a divisor above 1 (supportsNonZeroFirstInstance)\n", base_inst,
                     (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
         }
+    }
+    if (dl_on == 2) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
+        NvnTexture *t0 = pr->fi && pr->fi->ntex ? shader_texture_object(1, &pr->fi->tex[0]) : NULL;
+        dl_note("  draw fs %016llx vs %llx %s%u x%u, %d tex, first %ux%u f%#x", (unsigned long long)g_cur_fs_hash,
+                (unsigned long long)pr->code[0], use_index ? "i" : "v", use_index ? icount : count, inst,
+                pr->fi ? pr->fi->ntex : 0, t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0);
     }
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
