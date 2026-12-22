@@ -18,15 +18,18 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 
 /**
  * S2NSR (upscaling) and S2NFG (frame generation) on the Snapdragon NPU: the app's side. Offered only when the APK has QNN's runtime (BuildConfig.TOTK_QNN,
  * build.gradle.kts totkQnn) and the phone's SoC has a Hexagon NPU the APK has a skeleton for. The host (runtime/nvn/vulkan/npu_client.c) learns it from the
- * environment: LARECOMP_NPU_SOCK, LARECOMP_NPU_DIR and, when the player put trained weights in &lt;external files&gt;/npu/ (s2nsr.ndsw, s2nfg.nfgw),
- * LARECOMP_S2NSR_WEIGHTS / LARECOMP_S2NFG_WEIGHTS; no weights ship with the app.
+ * environment: LARECOMP_NPU_SOCK, LARECOMP_NPU_DIR and, where there are trained weights, LARECOMP_S2NSR_WEIGHTS / LARECOMP_S2NFG_WEIGHTS: the player's own
+ * file, &lt;external files&gt;/npu/s2nsr.ndsw or s2nfg.nfgw, which wins, else the APK's assets/npu/ (build.gradle.kts totkNpuWeights).
  * Nothing more happens until the host first connects (start, from npu_client.c): with S2NSR and S2NFG off there is no :npu process and nothing is unpacked.
- * The runtime is unpacked from assets/qnn/ (&lt;name&gt;.so.qnn: deflated in the APK) into the cache folder, once per installed APK, on a thread of its own,
+ * The runtime (assets/qnn/, &lt;name&gt;.so.qnn: deflated in the APK) and the APK's weights are unpacked into the cache folder, once per installed APK, on a thread of its own,
  * and only then is the helper's service bound (S2nsrService, the :npu process: QNN is never loaded in the game's process).
  */
 final class S2nsr {
@@ -71,10 +74,9 @@ final class S2nsr {
             Os.setenv("LARECOMP_NPU_SOCK", socket(c), true);
             Os.setenv("LARECOMP_NPU_DIR", dir.getAbsolutePath(), true);
             File ext = c.getExternalFilesDir(null);
-            if (ext != null) {
-                weights("LARECOMP_S2NSR_WEIGHTS", new File(ext, "npu/s2nsr.ndsw"));
-                weights("LARECOMP_S2NFG_WEIGHTS", new File(ext, "npu/s2nfg.nfgw"));
-            }
+            List<String> bundled = bundledWeights(c);
+            weights("LARECOMP_S2NSR_WEIGHTS", "s2nsr.ndsw", ext, dir, bundled);
+            weights("LARECOMP_S2NFG_WEIGHTS", "s2nfg.nfgw", ext, dir, bundled);
             hexagon = hex;
         } catch (Exception e) {
             Log.e(TAG, "NPU: not set up: " + e);
@@ -102,27 +104,39 @@ final class S2nsr {
         }, "npu-unpack").start();
     }
 
-    private static void weights(String name, File file) throws android.system.ErrnoException {
-        if (file.isFile()) Os.setenv(name, file.getAbsolutePath(), true);
+    /** The weights the APK carries (assets/npu/), none in a build without totkNpuWeights */
+    private static List<String> bundledWeights(Context c) throws IOException {
+        String[] names = c.getAssets().list("npu");
+        return names == null ? Collections.emptyList() : Arrays.asList(names);
     }
 
-    /** assets/qnn/ (the phone's Hexagon only) into dir, unless the stamp says this install's files are there already */
+    /** The player's own file, else where unpack puts the APK's: it is there before the helper, which reads it, can be reached */
+    private static void weights(String name, String file, File ext, File dir, List<String> bundled) throws android.system.ErrnoException {
+        File own = ext != null ? new File(ext, "npu/" + file) : null;
+        if (own != null && own.isFile()) Os.setenv(name, own.getAbsolutePath(), true);
+        else if (bundled.contains(file)) Os.setenv(name, new File(dir, file).getAbsolutePath(), true);
+    }
+
+    /** assets/qnn/ (the phone's Hexagon only) and assets/npu/ into dir, unless the stamp says this install's files are there already */
     private static boolean unpack(Context c, File dir, String hex) {
         File stamp = new File(dir, "stamp.txt");
         String[] names = {"libQnnHtp.so", "libQnnHtpPrepare.so", "libQnnHtpV" + hex + "Stub.so", "libQnnHtpV" + hex + "Skel.so"};
         try {
+            List<String> weights = bundledWeights(c);
             // (the update time too: a rebuilt APK may keep its versionCode)
             String want = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime + " v" + hex + "\n";
             boolean ok = stamp.isFile() && want.equals(new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.UTF_8));
             for (String n : names) ok &= new File(dir, n).isFile();
+            for (String n : weights) ok &= new File(dir, n).isFile();
             if (ok) return true;
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
             stamp.delete();
             for (String n : names) copy(c, "qnn/" + n + ".qnn", new File(dir, n));
+            for (String n : weights) copy(c, "npu/" + n, new File(dir, n));
             Files.write(stamp.toPath(), want.getBytes(StandardCharsets.UTF_8));
             return true;
         } catch (Exception e) {
-            Log.e(TAG, "NPU: QNN's runtime was not unpacked into " + dir + ": " + e);
+            Log.e(TAG, "NPU: QNN's runtime and the weights were not unpacked into " + dir + ": " + e);
             return false;
         }
     }
