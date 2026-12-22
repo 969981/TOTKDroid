@@ -486,6 +486,7 @@ static void *extract_thread(void *) {
             goto done;
         }
         rt_remove_game_files_for_setup(dest.c_str());  // (an earlier or interrupted setup's; its compiled objects stay)
+        romfs_index_drop();  // (an in-place folder's index: the next start scans it again - PR #221 review)
         mkdir(dest.c_str(), 0755);
         unsigned long long rbytes = romfs_dir_bytes(romfs.c_str());
         g_total = 2 * rbytes;
@@ -765,6 +766,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_totkrecompandroid_TOTKRecompAndroi
     pthread_mutex_unlock(&g_lock);
     if (n) env->ReleaseStringUTFChars(name, n);
     rt_remove_game_files_for_setup(dest.c_str());  // (an earlier or interrupted setup's; its compiled objects stay)
+    romfs_index_drop();  // (picking the in-place folder again drops the index: the next start scans it again)
     if (own) mkdir(vr, 0755);
     mkdir(dest.c_str(), 0755);
     g_done = 0, g_total = 0, g_phase_base = 0, g_build_frac = -1, g_copy_skipped = false;
