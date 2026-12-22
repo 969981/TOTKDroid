@@ -11,7 +11,8 @@ enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
-       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */ };
+       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */,
+       UPSCALE_S2NSR = 4 /* Android: Swap2 Neural Super Resolution, on a Snapdragon's NPU */ };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
@@ -20,6 +21,7 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 // Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
 // values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
 enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
+enum { FG_LSFG = 0, FG_S2NFG = 1 };  // Settings.fg_engine: who makes the frames (vulkan/lsfg; vulkan/s2nfg.c)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -50,6 +52,7 @@ typedef struct {
     // game frame (2-4), the motion estimation's resolution (0 the game's own, or 25-100 %)
     bool lsfg;
     int lsfg_mult, lsfg_flow;
+    int fg_engine;       // FG_*: lsfg turns either on; S2NFG always shows 2 frames for one of the game's (vulkan/s2nfg.c)
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int rumble;           // the game's vibration, % strength (0 off) on the controller, or the phone without one (hle/input.c)
     int shadow_res;       // the game's shadow map size: 0 its own, 288, 256 (native.c fix_shadow_size)
