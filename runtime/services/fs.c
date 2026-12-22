@@ -707,12 +707,15 @@ static Service *open_romfs_storage(void) {
         if (!romfs_virt) {
             uint64_t t0 = plat_now_ns();
             char why[256];
-            romfs_virt = romfs_virtual_open(g_romfs_link, why, sizeof why);
+            bool cache_hit = false;
+            romfs_virt = romfs_virtual_open(g_romfs_link, &cache_hit, why, sizeof why);
             if (!romfs_virt)
                 FATAL("The game files folder can't be read: %s. If it was moved or deleted, set up the game files again "
                       "(Settings > Files > Set up game files).\n", why);
+            uint64_t ms = (plat_now_ns() - t0) / 1000000;
+            if (cache_hit) LOG("[fs] romfs index cache: hit\n");
             LOG("[fs] game data from %s in place: %.1f GB, its index made in %llu ms\n", g_romfs_link,
-                romfs_virtual_size(romfs_virt) / 1e9, (unsigned long long)((plat_now_ns() - t0) / 1000000));
+                romfs_virtual_size(romfs_virt) / 1e9, (unsigned long long)ms);
         }
         pthread_mutex_lock(&rom_ui_lock);
         romfs_fd = VIRT_FD;

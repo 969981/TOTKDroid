@@ -27,6 +27,7 @@
 #define DATA_START 0x200u
 
 typedef struct Dir Dir;
+typedef struct { uint64_t dev, ino, size; int64_t mtime; } IdxStat;  // a directory's own stat (mtime: ns; the index cache)
 typedef struct {
     char *name, *path;  // path: on disk (romfs_build), or relative to the image's root (romfs_build_entries)
     uint64_t size, data_off;
@@ -41,35 +42,59 @@ struct Dir {
     File **files;
     int ndirs, nfiles;
     uint32_t off;  // entry offset in the directory table
+    IdxStat st;    // its own stat, taken in scan() before its entries are read (idx_write_dir)
 };
 
 static int by_name_dir(const void *a, const void *b) { return strcmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name); }
 static int by_name_file(const void *a, const void *b) { return strcmp((*(File *const *)a)->name, (*(File *const *)b)->name); }
 
-static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
-    if (depth > 32) return NULL;
+// A directory's mtime in nanoseconds where the OS has them (a file added during the scan, or right after it, may
+// fall in the same second): Windows' stat keeps seconds
+static int64_t stat_mtime_ns(const struct stat *st) {
+#if defined(_WIN32)
+    return (int64_t)st->st_mtime * 1000000000ll;
+#elif defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000ll + st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000000000ll + st->st_mtim.tv_nsec;
+#endif
+}
+
+// err (may be NULL): a directory, an entry's stat or readdir failed somewhere under this folder - the tree holds
+// what could be read, and isn't the folder's index
+static Dir *scan(const char *path, const char *name, Dir *parent, int depth, bool *err) {
+    if (depth > 32) { if (err) *err = true; return NULL; }
+    struct stat st;
+    bool st_ok = stat(path, &st) == 0;  // (before the entries are read: a file added since changes the folder's mtime)
     DIR *d = opendir(path);
-    if (!d) return NULL;
+    if (!d) { if (err) *err = true; return NULL; }
     Dir *dir = calloc(1, sizeof *dir);
     dir->name = strdup(name), dir->path = strdup(path), dir->parent = parent;
+    if (st_ok) dir->st = (IdxStat){(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, stat_mtime_ns(&st)};
+    else if (err) *err = true;
     int cd = 0, cf = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno && err) *err = true;
+            break;
+        }
         if (e->d_name[0] == '.') continue;  // (".", "..", and hidden files such as .DS_Store aren't the game's)
         size_t n = strlen(path) + strlen(e->d_name) + 2;
         char *p = malloc(n);
         snprintf(p, n, "%s/%s", path, e->d_name);
-        struct stat st;
-        if (stat(p, &st) != 0) { free(p); continue; }
-        if (S_ISDIR(st.st_mode)) {
-            Dir *c = scan(p, e->d_name, dir, depth + 1);
+        struct stat ent;
+        if (stat(p, &ent) != 0) { free(p); if (err) *err = true; continue; }
+        if (S_ISDIR(ent.st_mode)) {
+            Dir *c = scan(p, e->d_name, dir, depth + 1, err);
             free(p);
-            if (!c) continue;
+            if (!c) continue;  // (scan set err)
             if (dir->ndirs == cd) dir->dirs = realloc(dir->dirs, sizeof *dir->dirs * (cd = cd ? cd * 2 : 8));
             dir->dirs[dir->ndirs++] = c;
-        } else if (S_ISREG(st.st_mode)) {
+        } else if (S_ISREG(ent.st_mode)) {
             File *f = calloc(1, sizeof *f);
-            f->name = strdup(e->d_name), f->path = p, f->size = (uint64_t)st.st_size, f->parent = dir;
+            f->name = strdup(e->d_name), f->path = p, f->size = (uint64_t)ent.st_size, f->parent = dir;
             if (dir->nfiles == cf) dir->files = realloc(dir->files, sizeof *dir->files * (cf = cf ? cf * 2 : 16));
             dir->files[dir->nfiles++] = f;
         } else {
@@ -95,20 +120,21 @@ static void free_tree(Dir *d) {
 // reads it back in a fraction of a second while the folder still looks the same. PR #215 review: every directory's
 // own stat (dev, inode, size, mtime) is recorded and checked, not only the root and a few sampled files (files
 // added, removed or resized in a subfolder passed the sample and left a stale index); the extraction of the game
-// files drops the file. Measured on Redmi K Pad (r49p1, 304,243 files, 16.6 GB in place): cold scan 52-60 s,
-// cache hit 469 ms (its index made in 4.2 s; startup to title 13 s vs 62 s) - on by default, =0 turns it off.
-#define ROMFS_IDX_MAGIC "TKRIDX02"
+// files drops the file. PR #221 review: each directory's stat is taken in scan() before its entries are read (a
+// file added during the scan changes the folder's mtime after the recorded one); a file rewritten with another
+// size is noticed the first time it's opened (virtual_fd drops the index); a scan that hit an error isn't saved;
+// the setup of the game files drops the index too. Measured on Redmi K Pad (r49p1, 304,243 files, 16.6 GB in
+// place): cold scan 52-60 s, cache hit 469 ms (its index made in 4.2 s; startup to title 13 s vs 62 s). Off by
+// default in this PR: LARECOMP_ROMFS_IDX_CACHE=1 turns it on.
+#define ROMFS_IDX_MAGIC "TKRIDX03"  // (02: the directory stats were taken after the scan; PR #221 review)
 #define ROMFS_IDX_PATH "cache/romfs_index.bin"
 #define ROMFS_IDX_TMP "cache/romfs_index.tmp"
 
-typedef struct { uint64_t dev, ino, size; int64_t mtime; } IdxStat;
+void romfs_index_drop(void) { remove(ROMFS_IDX_PATH); }
 
 static bool idx_write_dir(FILE *f, const Dir *d, uint64_t *nf, uint64_t *bytes) {
     uint32_t nl = (uint32_t)strlen(d->name), nd = (uint32_t)d->ndirs, nfi = (uint32_t)d->nfiles;
-    IdxStat ds = {0};
-    struct stat st;
-    if (stat(d->path, &st) == 0)
-        ds = (IdxStat){(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)st.st_mtime};
+    IdxStat ds = d->st;  // (taken in scan() before its entries were read)
     if (fwrite(&ds, sizeof ds, 1, f) != 1 || fwrite(&nl, 4, 1, f) != 1 || (nl && fwrite(d->name, 1, nl, f) != nl) ||
         fwrite(&nd, 4, 1, f) != 1 || fwrite(&nfi, 4, 1, f) != 1)
         return false;
@@ -186,6 +212,7 @@ static Dir *idx_read_dir(IdxIn *in, const char *base, Dir *parent, int depth) {
     if (!d) { free(name); in->ok = false; return NULL; }
     d->name = name;
     d->parent = parent;
+    d->st = ds;
     size_t bl = strlen(base), pl = bl + nl + 2;
     d->path = malloc(pl);
     if (!d->path) { in->ok = false; free_tree(d); return NULL; }
@@ -193,7 +220,7 @@ static Dir *idx_read_dir(IdxIn *in, const char *base, Dir *parent, int depth) {
     else snprintf(d->path, pl, "%s", base);
     struct stat dst;
     if (stat(d->path, &dst) != 0 || ds.dev != (uint64_t)dst.st_dev || ds.ino != (uint64_t)dst.st_ino ||
-        ds.size != (uint64_t)dst.st_size || ds.mtime != (int64_t)dst.st_mtime) {
+        ds.size != (uint64_t)dst.st_size || ds.mtime != stat_mtime_ns(&dst)) {
         in->ok = false; free_tree(d); return NULL;  // (PR #215 review: any directory changed: stale index)
     }
     if (!idx_get(in, &nd, 4) || !idx_get(in, &nfi, 4) || nd > 100000u || nfi > 1000000u) { in->ok = false; free_tree(d); return NULL; }
@@ -244,11 +271,11 @@ static Dir *scan_cached(const char *dir, bool *hit) {
     *hit = false;
     static int on = -1;
     if (on < 0) {
-        // (off by default until measured: see the timings above; LARECOMP_ROMFS_IDX_CACHE=0 turns it off)
+        // (off by default in this PR: LARECOMP_ROMFS_IDX_CACHE=1 turns it on; see the timings above)
         const char *e = getenv("LARECOMP_ROMFS_IDX_CACHE");
-        on = !e || atoi(e) != 0;
+        on = e && atoi(e) != 0;
     }
-    if (!on) return scan(dir, "", NULL, 0);
+    if (!on) return scan(dir, "", NULL, 0, NULL);
     struct stat st;
     bool st_ok = stat(dir, &st) == 0;
     uint32_t dl = (uint32_t)strlen(dir);
@@ -269,7 +296,7 @@ static Dir *scan_cached(const char *dir, bool *hit) {
         ok = ok && fread(&ss, sizeof ss, 1, f) == 1 && fread(&nf, 8, 1, f) == 1 && fread(&bytes, 8, 1, f) == 1 &&
              fread(&tsz, 4, 1, f) == 1;
         ok = ok && ss.dev == (uint64_t)st.st_dev && ss.ino == (uint64_t)st.st_ino && ss.size == (uint64_t)st.st_size &&
-             ss.mtime == (int64_t)st.st_mtime && tsz > 0 && tsz < (512u << 20) && nf > 0;
+             ss.mtime == stat_mtime_ns(&st) && tsz > 0 && tsz < (512u << 20) && nf > 0;
         if (ok) {
             blob = malloc(tsz);
             ok = blob && fread(blob, 1, tsz, f) == tsz;
@@ -290,11 +317,9 @@ static Dir *scan_cached(const char *dir, bool *hit) {
         free(blob);
     }
     if (root) return root;
-    root = scan(dir, "", NULL, 0);
-    if (root && st_ok) {
-        IdxStat ss = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)st.st_mtime};
-        idx_save(dir, &ss, root);
-    }
+    bool scan_err = false;
+    root = scan(dir, "", NULL, 0, &scan_err);
+    if (root && !scan_err) idx_save(dir, &root->st, root);  // (not after a scan that hit an error: an incomplete index)
     return root;
 }
 
@@ -333,7 +358,7 @@ static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 uint64_t romfs_dir_bytes(const char *dir) {
-    Dir *t = scan(dir, "", NULL, 0);
+    Dir *t = scan(dir, "", NULL, 0, NULL);
     if (!t) return 0;
     Lists l = {0};
     flatten(t, &l);
@@ -384,7 +409,7 @@ int romfs_check_set(int version, const char *const *paths, int n, const char *ve
 }
 
 int romfs_check_dir(int version, const char *dir, char *why, size_t why_size) {
-    Dir *t = scan(dir, "", NULL, 0);
+    Dir *t = scan(dir, "", NULL, 0, NULL);
     if (!t) return ROMFS_SET_OK;  // (an unreadable folder: the image build says so)
     Lists l = {0};
     flatten(t, &l);
@@ -642,13 +667,13 @@ static void img_out_one(void *ud, const char *path, uint64_t off, uint64_t size)
 }
 
 bool romfs_image_extract(int fd, const char *keep_dir, bool (*keep)(const char *rel), char *why, size_t why_size) {
-    remove(ROMFS_IDX_PATH);  // (PR #215 review: the game files are set up again: drop the index of the folder)
+    romfs_index_drop();  // (PR #215 review: the game files are set up again: drop the index of the folder)
     ImgOut o = {fd, keep_dir, keep, true, why, why_size};
     return romfs_image_files(fd, img_out_one, &o, why, why_size) && o.ok;
 }
 
 bool romfs_build(const char *dir, const char *out_path, void (*progress)(uint64_t, uint64_t), char *why, size_t why_size) {
-    Dir *root = scan(dir, "", NULL, 0);
+    Dir *root = scan(dir, "", NULL, 0, NULL);
     if (!root) {
         if (why) snprintf(why, why_size, "can't read %s", dir);
         return false;
@@ -864,15 +889,14 @@ struct RomfsVirtual {
     pthread_mutex_t lock;  // (reads from several threads: the open files are shared)
 };
 
-RomfsVirtual *romfs_virtual_open(const char *dir, char *why, size_t why_size) {
-    bool cache_hit = false;
-    uint64_t t0 = plat_now_ns();
-    Dir *root = scan_cached(dir, &cache_hit);
+RomfsVirtual *romfs_virtual_open(const char *dir, bool *cache_hit, char *why, size_t why_size) {
+    bool hit = false;
+    Dir *root = scan_cached(dir, &hit);
+    if (cache_hit) *cache_hit = hit;
     if (!root) {
         if (why) snprintf(why, why_size, "can't read %s", dir);
         return NULL;
     }
-    if (cache_hit) fprintf(stderr, "[fs] romfs index cache: hit (%llu ms)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000));
     RomfsVirtual *v = calloc(1, sizeof *v);
     v->root = root;
     if (!make_tables(root, &v->t)) {
@@ -906,6 +930,19 @@ void romfs_virtual_close(RomfsVirtual *v) {
     free(v->head), free(v->tail), free(v);
 }
 
+// The index's size for a file that now differs (a file rewritten doesn't change its folder's mtime, and the few
+// sampled files can miss it): the index can't be trusted - drop it, the next start scans the folder again (PR #221
+// review: "report it in the log")
+static void idx_drop_changed(const File *f, long long now) {
+    static bool told;
+    remove(ROMFS_IDX_PATH);
+    if (told) return;
+    told = true;
+    if (now < 0) fprintf(stderr, "[fs] romfs index cache: dropped (%s can't be read)\n", f->path);
+    else fprintf(stderr, "[fs] romfs index cache: dropped (%s is %lld bytes, the index has %llu; the next start scans the folder again)\n",
+                 f->path, now, (unsigned long long)f->size);
+}
+
 static int virtual_fd(RomfsVirtual *v, int file) {
     int lru = 0;
     for (int i = 0; i < VFD_SLOTS; i++) {
@@ -913,9 +950,15 @@ static int virtual_fd(RomfsVirtual *v, int file) {
         if (v->fds[i].used < v->fds[lru].used) lru = i;
     }
     if (v->fds[lru].fd >= 0) close(v->fds[lru].fd);
+    File *f = v->t.l.files[file];
     v->fds[lru].file = file;
-    v->fds[lru].fd = open(v->t.l.files[file]->path, O_RDONLY);
+    v->fds[lru].fd = open(f->path, O_RDONLY);
     v->fds[lru].used = ++v->clock;
+    if (v->fds[lru].fd >= 0) {  // (the real size the index was built from, compared when the file is first opened)
+        struct stat st;
+        if (fstat(v->fds[lru].fd, &st) != 0 || !S_ISREG(st.st_mode)) idx_drop_changed(f, -1);
+        else if ((uint64_t)st.st_size != f->size) idx_drop_changed(f, (long long)st.st_size);
+    }
     return v->fds[lru].fd;
 }
 
@@ -1025,7 +1068,7 @@ static bool copy_dir(Dir *d, const char *dst, uint64_t *done, uint64_t total, vo
 }
 
 bool romfs_copy_tree(const char *src, const char *dst, void (*progress)(uint64_t, uint64_t)) {
-    Dir *t = scan(src, "", NULL, 0);
+    Dir *t = scan(src, "", NULL, 0, NULL);
     if (!t) return false;
     Lists l = {0};
     flatten(t, &l);
