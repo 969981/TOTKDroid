@@ -4517,6 +4517,20 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
     if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
     if (finite_position()) f |= MW_TF_FINITE_POS;
+    {   // Mali r49p1 (Arm driver major 49: issue #193): state machines as if / else chains, long straight-line cases
+        // split (its compiler never returned from a few 100 KB state-machine shaders of TOTK's heat scenes). Other
+        // Arm drivers didn't stall; they keep `switch`. LARECOMP_STATE_IFCHAIN / _SPLIT=1 / 0: on / off any driver
+        const char *e1 = getenv("LARECOMP_STATE_IFCHAIN"), *e2 = getenv("LARECOMP_STATE_SPLIT"),
+                   *e3 = getenv("LARECOMP_STATE_IADD");  // (PR #215 review: each transform testable alone)
+        extern int vk_driver_arm_major(void);
+        int r49 = vk_driver_arm_major() == 49;
+        // [measured on Redmi K Pad at Yunobo HQ cave, #193] IFCHAIN and SPLIT together get past the freeze;
+        // SPLIT alone, IFCHAIN alone, SPLIT+IADD and IADD alone still hang the r49 compiler there -> on by default:
+        // IFCHAIN + SPLIT; the plain IADD32I is not needed there and stays opt-in (=1) for testing.
+        if (e1 ? atoi(e1) != 0 : r49) f |= MW_TF_STATE_IFCHAIN;
+        if (e2 ? atoi(e2) != 0 : r49) f |= MW_TF_STATE_SPLIT;
+        if (e3 ? atoi(e3) != 0 : 0) f |= MW_TF_IADD32_PLAIN;
+    }
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4560,6 +4574,9 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
     maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
     maxwell_finite_position = (c->flags & MW_TF_FINITE_POS) != 0;
+    maxwell_state_ifchain = (c->flags & MW_TF_STATE_IFCHAIN) != 0;
+    maxwell_state_split = (c->flags & MW_TF_STATE_SPLIT) != 0;
+    maxwell_iadd32_plain = (c->flags & MW_TF_IADD32_PLAIN) != 0;
 }
 #endif
 
@@ -10422,6 +10439,15 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
     maxwell_cb1_opaque = cb1_opaque();
     maxwell_finite_position = finite_position();
+    {   // (as trans_cfg_get: Mali r49p1 state machines - compute shaders keep structured output anyway)
+        const char *e1 = getenv("LARECOMP_STATE_IFCHAIN"), *e2 = getenv("LARECOMP_STATE_SPLIT"),
+                   *e3 = getenv("LARECOMP_STATE_IADD");
+        extern int vk_driver_arm_major(void);
+        int r49 = vk_driver_arm_major() == 49;
+        maxwell_state_ifchain = e1 ? atoi(e1) != 0 : r49;
+        maxwell_state_split = e2 ? atoi(e2) != 0 : r49;
+        maxwell_iadd32_plain = e3 ? atoi(e3) != 0 : 0;
+    }
     loop_guard();
 #endif
     ShaderKey k = {0};
