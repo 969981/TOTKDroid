@@ -871,7 +871,7 @@ e precisa ser conferida em outro driver da ARM antes de virar trabalho.
 |---|---|---|
 | `LARECOMP_TEXTURE_TRACE=1` | desligado | linhas antigas + tabelas novas de residência, CPU e shadows; desligado, não faz nada |
 | `LARECOMP_VK_DIVISOR` (experimental, testes) | sem valor: KHR quando listada, senão EXT | `0`: nenhuma (como um driver sem suporte); `ext`: só a EXT, o comportamento de antes; `khr`: só a KHR |
-| `LARECOMP_FEEDBACK_SNAP_LARGE=1` (#170) | ligado no Turnip; desligado nos demais (`=0` desliga) | draws grandes que gravam profundidade e leem o próprio alvo de cor leem uma cópia (até 8 por quadro); elimina blocos escuros no chão dos santuários no Turnip (−0,2% a 60 fps) |
+| `LARECOMP_FEEDBACK_SNAP_LARGE=1` (#170) | ligado no Turnip; desligado nos demais (`=0` desliga) | draws grandes que gravam profundidade e leem o próprio alvo de cor leem uma cópia (até 8 por quadro); elimina blocos escuros no chão dos santuários no Turnip (−0,2% a 60 fps). Desde 22/12 (#218) o automático não copia enquanto os quadros têm 8 ou mais desses draws (mundo aberto): POCO, Turnip V37, 75%, campo aberto, `LARECOMP_AB=100:snapl`: 42,2 → 49,6 fps, ganho de 14 a 23% nos 14 pares; santuário segue com as cópias (9 por quadro) e sem blocos escuros em 4 de 4 capturas |
 | `LARECOMP_VK_ZERO_BINDING=16` | sem valor: binding 16 se o driver tem mais de 16, senão o maior binding livre | `16`: binding 16 sempre, o comportamento de antes de 15/12 |
 | `LARECOMP_BC_EAC=1` (experimental, M05) | desligado | BC4/BC5 como EAC R11/RG11 em vez de R8/RG8 |
 | `LARECOMP_BC3_ASTC=1` (experimental, M05) | desligado | BC3 como ASTC 4×4 em vez de RGBA8 |

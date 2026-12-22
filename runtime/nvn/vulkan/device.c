@@ -536,12 +536,14 @@ static void create_device(void) {
     // the pass's subpass description (SHA1) on every begin - ~8% of the render thread in TOTK's towns. Measured on the
     // Pixel 9 Pro, 2026-11-27: Lookout Landing render thread -1.8..-2.8 ms, frames over 50 ms -62..-68%; correct in 5
     // scenes. PanVK (Mesa) keeps dynamic rendering (+5.5% in World on Mali-G68, 9.15 -> 9.65 fps, clean picture).
+    // Huawei's Maleoon too (vendor 0x19e5): the 920 crashed inside its driver a few seconds into the game, and starts with
+    // this off (#188, confirmed by the player on 0.5.8; BOTWRecomp 6c357a1, its #240 and #301).
     // LARECOMP_NO_DYNAMIC_RENDERING=0 / 1: dynamic / classic on any GPU.
     bool vk_driver_is_panvk(void);
     const bool panvk = (g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) &&
                        vk_driver_is_panvk();
     const char *dr_e = getenv("LARECOMP_NO_DYNAMIC_RENDERING");
-    bool no_dr = dr_e ? atoi(dr_e) != 0 : (g_vk.props.vendorID == 0x13B5 && !panvk);
+    bool no_dr = dr_e ? atoi(dr_e) != 0 : (g_vk.props.vendorID == 0x13B5 && !panvk) || g_vk.props.vendorID == 0x19e5;
     bool no_s2 = env_on("LARECOMP_NO_SYNC2"), no_eds = env_on("LARECOMP_NO_EDS");
     bool no_eds2 = no_eds || env_on("LARECOMP_NO_EDS2");
     bool cg[OPT_N];
@@ -785,7 +787,7 @@ static void create_device(void) {
     g_vk.dyn_render = h13.dynamicRendering && !no_dr;
     if (!g_vk.dyn_render)
         LOG("[vk] no dynamic rendering (%s): classic render passes\n",
-            !no_dr ? "the driver lacks it" : dr_e ? "switched off" : "Mali default");
+            !no_dr ? "the driver lacks it" : dr_e ? "switched off" : g_vk.props.vendorID == 0x19e5 ? "Maleoon default, #188" : "Mali default");
     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                               .pNext = driver_props ? &driver : NULL};
