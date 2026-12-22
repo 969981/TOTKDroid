@@ -90,6 +90,9 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private static TOTKRecompAndroidActivity self;
 
+    // (vulkan/npu_client.c, by JNI) the NPU helper's process, started when S2NSR or S2NFG is first used
+    public void startNpuHelper() { S2nsr.start(this); }
+
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "shaderc_shared", "main"};
@@ -112,6 +115,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
             File driver = customDriver();
             setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
+            S2nsr.setup(this);  // (the NPU helper's socket for S2NSR / S2NFG; nothing in a build without QNN)
             // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
             // the quotes around spaces), e.g. LARECOMP_VK_DRIVER= is the system driver:
             // adb shell am start -n com.totkrecompandroid/com.totkrecompandroid.TOTKRecompAndroidActivity --es env LARECOMP_NO_LAUNCHER=1,LARECOMP_VK_DRIVER=

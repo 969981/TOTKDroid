@@ -14,6 +14,10 @@ val gen = layout.buildDirectory.dir("generated/totkrecompandroid")
 // The release key: outside the repository, in ~/.totkrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".totkrecompandroid/keystore.properties")
+// Qualcomm's QNN SDK (AI Engine Direct), for S2NSR / S2NFG on the NPU: -PtotkQnn=<SDK root> or the environment's
+// QNN_SDK_ROOT; off without it. With it the APK has the helper, libs2nsr.so (android/s2nsr), and the SDK's runtime in
+// assets/qnn/ (totkQnnAssets)
+val qnn: String = providers.gradleProperty("totkQnn").orElse(providers.environmentVariable("QNN_SDK_ROOT")).getOrElse("")
 
 android {
     namespace = "com.totkrecompandroid"
@@ -29,8 +33,10 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
+        buildConfigField("boolean", "TOTK_QNN", qnn.isNotEmpty().toString())
         externalNativeBuild {
             cmake {
+                arguments += "-DQNN_SDK_ROOT=${qnn.replace('\\', '/')}"
                 arguments += "-DTOTK_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
                 // Lossless Scaling frame generation (runtime/nvn/vulkan/lsfg, GPL-3.0-or-later): in by default, which makes the
                 // APK GPL-3.0-or-later (NOTICE.md); -PtotkLsfg=false builds without it
@@ -45,6 +51,10 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.30.4"
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     sourceSets {
@@ -196,4 +206,30 @@ val prepareTotkRecompAndroid by tasks.registering {
 tasks.named("preBuild") { dependsOn(prepareTotkRecompAndroid) }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {
     dependsOn(prepareTotkRecompAndroid)
+}
+
+// QNN's runtime from the SDK named by totkQnn into assets/qnn/, with the SDK's licence: Hexagon v73 (8 Gen 2), v75
+// (8 Gen 3), v79 (8 Elite) and v81 (8 Elite Gen 5), the ones S2nsr.HEXAGON names. Nothing without totkQnn
+if (qnn.isNotEmpty()) {
+    val hexagon = listOf("73", "75", "79", "81")
+    val names = listOf("libQnnHtp.so", "libQnnHtpPrepare.so") +
+        hexagon.flatMap { listOf("libQnnHtpV${it}Stub.so", "libQnnHtpV${it}Skel.so") }
+    val out = layout.buildDirectory.dir("generated/totkqnn/assets")
+    val totkQnnAssets = tasks.register<Sync>("totkQnnAssets") {
+        from(File(qnn, "lib/aarch64-android")) {
+            include("libQnnHtp.so", "libQnnHtpPrepare.so")
+            hexagon.forEach { include("libQnnHtpV${it}Stub.so") }
+        }
+        hexagon.forEach { v -> from(File(qnn, "lib/hexagon-v$v/unsigned")) { include("libQnnHtpV${v}Skel.so") } }
+        from(File(qnn)) { include("LICENSE.pdf"); rename { "QNN-LICENSE.pdf" } }
+        rename { if (it.endsWith(".so")) "$it.qnn" else it }  // (AGP stores .so assets as they are: .so.qnn is deflated)
+        into(out.map { it.dir("qnn") })
+        doLast {
+            val missing = names.filter { !destinationDir.resolve("$it.qnn").exists() }
+            if (missing.isNotEmpty())
+                throw GradleException("totkQnn=$qnn lacks ${missing.joinToString()} (lib/aarch64-android, lib/hexagon-v*/unsigned)")
+        }
+    }
+    android.sourceSets.getByName("main").assets.srcDir(out.get().asFile)
+    tasks.named("preBuild") { dependsOn(totkQnnAssets) }
 }
