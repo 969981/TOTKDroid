@@ -1926,6 +1926,15 @@ static void frame_step_update(uint64_t now_ns) {
     atomic_store_explicit(&frame_step_bits, b, memory_order_relaxed);
 }
 static float frame_step(float nominal_s) {
+#ifdef __ANDROID__
+    // (S2NSR's training pairs, vulkan/s2nsr_dump.c: the world all but stands still while one is taken)
+    extern float vk_nsr_dump_step(void);
+    float held = vk_nsr_dump_step();
+    if (held > 0) return held;
+    extern float vk_nfg_dump_step(void);  // (S2NFG's training frames: even steps)
+    float fixed = vk_nfg_dump_step();
+    if (fixed > 0) return fixed;
+#endif
     uint32_t b = atomic_load_explicit(&frame_step_bits, memory_order_relaxed);
     float f;
     memcpy(&f, &b, 4);

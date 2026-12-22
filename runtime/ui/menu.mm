@@ -70,6 +70,9 @@ bool menu_is_open(void) { return g_open.load(); }
 extern "C" bool touch_controls_visible(void);  // ui/touch_controls.mm
 extern "C" const char *vk_fg_status(void);      // nvn/vulkan/framegen.c
 extern "C" bool vk_fg_built(void);
+extern "C" int vk_framegen_status(const char **why);  // nvn/vulkan/s2nfg.c: LSFG or S2NFG
+extern "C" bool vk_nsr_offered(const char **why);      // nvn/vulkan/s2nsr.c: the NPU upscaler
+extern "C" int vk_nsr_status(const char **why);
 // Frame generation's state (framegen.c, in English) in the menu's language; nothing while it's off (not in the game yet)
 static std::string fg_status_text(const char *s) {
     if (!strcmp(s, "off")) return "";
@@ -699,17 +702,34 @@ static void tab_display(void) {
     if (g_settings.fps_mode == 5)
         ImGui::TextWrapped("%s", tr("As fast as your device draws, up to the screen's fastest refresh (at most 120 fps). The game's clock "
                                     "stays right. Cutscenes stay at 30. The phone works harder and heats more."));
+    {   // S2NFG (nvn/vulkan/s2nfg.c): frames from the game's own depth and camera, in LSFG's place
+        bool on = g_settings.lsfg && g_settings.fg_engine == FG_S2NFG;
+        const char *why = "";
+        int st = vk_framegen_status(&why);
+        char d[1536];
+        snprintf(d, sizeof d, "%s\n\n%s: %s", tr("Experimental. Shows one frame made between the game's own, from the game's own depth and "
+                 "camera, for smoother motion as the camera moves. Needs no file and doesn't hold the game's frame back; what moves by "
+                 "itself (characters, animals) stays at the game's frame rate. It takes LSFG's place."), tr("State"),
+                 !on || !st ? tr("off") : st == 1 ? tr("generating") : st == 2 ? tr("on, waiting for the game's 3D world")
+                 : st == 3 ? tr("on: the display has no refresh left for a generated frame") : why);
+        if (opt_toggle("Neural frame generation (S2NFG)", &on, false, d)) {
+            g_settings.lsfg = on;
+            g_settings.fg_engine = on ? FG_S2NFG : FG_LSFG;
+        }
+    }
     {   // Frame generation (Lossless Scaling's LSFG with the player's own Lossless.dll: nvn/vulkan/framegen.c)
         static const char *fg[] = {"Off", "2x", "3x", "4x"};
-        int v = g_settings.lsfg ? g_settings.lsfg_mult - 1 : 0;
+        bool lsfg = g_settings.lsfg && g_settings.fg_engine == FG_LSFG;
+        int v = lsfg ? g_settings.lsfg_mult - 1 : 0;
         if (opt_choice("Frame generation (LSFG)", &v, fg, 4, 0,
                        "Shows frames made between the game's own, for smoother motion (Lossless Scaling's frame "
                        "generation). Needs your own Lossless.dll from Lossless Scaling: put it in the LSFG or Download folder "
                        "of the phone's storage. Adds a little delay and needs a spare GPU; 2x on 30 fps shows 60.")) {
-            g_settings.lsfg = v > 0;
+            g_settings.lsfg = lsfg = v > 0;
+            g_settings.fg_engine = FG_LSFG;
             if (v > 0) g_settings.lsfg_mult = v + 1;
         }
-        if (g_settings.lsfg) {
+        if (lsfg) {
             static const char *fl[] = {"Auto", "25%", "50%", "75%", "100%"};
             static const int flv[] = {0, 25, 50, 75, 100};
             int k = 0;
@@ -769,19 +789,44 @@ static void tab_display(void) {
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
 #else
+#ifdef __ANDROID__
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "S2NSR"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_S2NSR};
+#else
         static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
         static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};
+#endif
         const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. AMD FSR 1: "
                          "edge-aware upscaling and sharpening, the sharpest, two passes. Snapdragon GSR 1: one light pass, "
                          "softer and more natural, the faster (made for phones, works on any GPU). Bilinear: plain and soft.";
 #endif
-        enum { NUP = sizeof up_mode / sizeof up_mode[0] };
+        int NUP = sizeof up_mode / sizeof up_mode[0];
         int ui = 1;
+        char udm[2048];
+#ifdef __ANDROID__
+        {   // (S2NSR last: only with the NPU's helper in this APK and an NPU it knows; chosen without them, SGSR 1 is used)
+            const char *no = "";
+            if (!vk_nsr_offered(NULL)) {
+                NUP--;
+                if (g_settings.upscaler == UPSCALE_S2NSR) ui = 2;
+            } else {
+                int n = snprintf(udm, sizeof udm, "%s\n\n%s", tr(ud),
+                                 tr("S2NSR (experimental): Swap2 Neural Super Resolution, the upscale corrected by a "
+                                    "small network on the Snapdragon's NPU, trained on this game. Without its weights "
+                                    "file it only sharpens."));
+                if (g_settings.upscaler == UPSCALE_S2NSR && vk_nsr_status(&no) < 0 && n > 0 && n < (int)sizeof udm - 2) {
+                    n += snprintf(udm + n, sizeof udm - n, "\n\n");
+                    snprintf(udm + n, sizeof udm - n, tr("S2NSR isn't working (Snapdragon GSR 1 is used instead): %s"), no);
+                }
+                ud = udm;
+            }
+        }
+#endif
         for (int i = 0; i < NUP; i++) if (up_mode[i] == g_settings.upscaler) ui = i;
-        char udm[768];
+        char udm2[2560];
         if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
-            snprintf(udm, sizeof udm, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
-            ud = udm;
+            snprintf(udm2, sizeof udm2, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
+            ud = udm2;
             opt_disable_next();
         }
 #ifdef __ANDROID__

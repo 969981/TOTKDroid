@@ -40,7 +40,7 @@ const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
 const char *vk_driver_badge(const char **full);  // vulkan/device.c: the user's driver's short name ("" the system's)
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t vk_presented_images(void);    // vulkan/device.c: the window images shown, the game's and the generated ones
-int vk_fg_state(void);                  // vulkan/framegen.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
+int vk_framegen_status(const char **why);  // vulkan/s2nfg.c, LSFG or S2NFG: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 int vk_between_fps(void);               // vulkan/device.c: Frame rate 40/45's rate on this display
 bool rt_totk_auto(void);                // nvn/objects.c: Frame rate Auto picks 60 or 30 itself
 bool rt_totk_auto60(void);              // nvn/objects.c: ... and it holds 60 now
@@ -251,7 +251,7 @@ static float low1_update(uint64_t now, bool menu_open) {
     if (log_on < 0) log_on = getenv("LARECOMP_LOW1_LOG") && atoi(getenv("LARECOMP_LOW1_LOG"));
     uint64_t frame = vk_frame_counter();
     unsigned bg = vk_background_count(), reboots = rt_reboot_count();
-    int gen = vk_fg_state() >= 1;
+    int gen = vk_framegen_status(NULL) >= 1;
     bool follows = !menu_open && frame == last_frame + 1 && bg == last_bg && reboots == last_reboots && gen == last_gen;
     if (!follows) {
         if (log_on && low1.count)
@@ -296,7 +296,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         if (items & OVERLAY_GPU) gpu_load_clock(&gpu_pct, &gpu_mhz);
         plat_device_stats(&ds);
         read_caps();
-        fg = vk_fg_state();
+        fg = vk_framegen_status(NULL);
         bool gen = fg >= 1;  // (1 generating, 2 waiting, 3 no refresh left)
         float fps = gen ? game_fps : shown;
         if (last_sample && now - last_sample > 2000000000ull) hcount = hnext = 0;  // (hidden a while: a new history)

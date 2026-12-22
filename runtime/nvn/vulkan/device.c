@@ -15,6 +15,8 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "s2nsr.h"
+#include "s2nfg.h"
 #include "dyn_vi.h"
 #include "replay.h"
 #include "timing_trace.h"
@@ -655,6 +657,14 @@ static void create_device(void) {
     // (a dma-buf, the other file type: where the opaque one takes no memory the CPU can use - Xclipse 530, #234)
     g_vk.mem_dmabuf = g_vk.mem_fd && has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     if (g_vk.mem_dmabuf) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+#ifdef __ANDROID__
+    // S2NSR / S2NFG: the buffers shared with the NPU (npu_client.c); only where the app started its helper
+    if (getenv("LARECOMP_NPU_SOCK") && has_ext(ep, ne, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;  // (required by the next one)
+        ext[n_ext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+    }
+#endif
     // (an Android hardware buffer: the heap allocated by gralloc and imported, for the drivers that export none of their
     // own memory - the Mali-G720's stock driver, "not exportable" as fd or dma-buf; exec.c heap_ahb_place)
     // Only when asked for (LARECOMP_VK_MEMFD_AHB, LARECOMP_MEMFD_PROBE), as the heap through it is (exec.c
@@ -1387,10 +1397,9 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     float want = mode == 4 && vk_between_target() != 30 ? (float)vk_between_target()
                : mode == 5 && vk_unlocked_fps() > 60 ? (float)vk_unlocked_fps() : 0.0f;
     bool fg = false;
-    extern int vk_fg_state(void);
-    if (vk_fg_state() > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
+    if (vk_framegen_status(NULL) > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
         int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? vk_between_fps() : mode == 5 ? vk_unlocked_fps() : 60;
-        int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
+        int mult = vk_nfg_on() ? 2 : g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
         want = (float)(base * mult), fg = true;
     }
     if (aw == asked_aw && want == asked) return;
@@ -1461,11 +1470,17 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 
 typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
 static Frame cur_frame;
+#ifdef __ANDROID__
+static void late_flush(void);
+#endif
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
 bool vk_frame_begin(const float clear[4]) {
     cur_frame.ok = false;
+#ifdef __ANDROID__
+    late_flush();
+#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) return false;  // minimised
@@ -1588,6 +1603,91 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 static _Atomic uint64_t g_presented_images;
 uint64_t vk_presented_images(void) { return g_presented_images; }
 
+#ifdef __ANDROID__
+// S2NFG's frame after the game's (extrapolation) is presented by a thread of its own, once the GPU is done with the
+// game's and half the game's interval has passed: waiting for that here would hold the render thread's next frame.
+// late.m is the queue's lock too (vk_queue_lock); the swapchain is used by one thread at a time, as the render thread
+// presents what is still waiting (late_flush) before it touches it again.
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+    bool started, on;
+    uint32_t img;
+    uint64_t hold, seq, n;  // hold: ns after the game's frame is done; seq: the game's frame; n: counts them
+    uint64_t given, early;  // when it was handed over; how many the render thread had to present itself, with no gap
+    VkResult r;             // the last one's, for the render thread
+} late = {.m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+static uint64_t g_present_late;  // the next vk_frame_end's frame goes to it, this long after the game's
+static uint64_t last_present_seq;
+
+void vk_queue_lock(bool lock) { lock ? pthread_mutex_lock(&late.m) : pthread_mutex_unlock(&late.m); }
+
+static void late_present(void) {  // (with late.m)
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &done_sem[late.img], .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &late.img};
+    late.r = vkQueuePresentKHR(g_vk.queue, &pi);
+    if (late.r == VK_SUCCESS || late.r == VK_SUBOPTIMAL_KHR) g_presented_images++;
+    late.on = false;
+}
+
+static void *late_main(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "s2nfg-present");
+    vk_fp_thread("s2nfg-present");
+    pthread_mutex_lock(&late.m);
+    for (;;) {
+        while (!late.on) pthread_cond_wait(&late.cv, &late.m);
+        uint64_t n = late.n, seq = late.seq, hold = late.hold, given = late.given;
+        bool mine = true, done = false;
+        pthread_mutex_unlock(&late.m);
+        while (mine && !(done = vk_seq_wait_helper(seq))) {
+            plat_sleep_until_ns(plat_now_ns() + 1000000);  // (a lost device answers at once)
+            pthread_mutex_lock(&late.m);
+            mine = late.on && late.n == n;
+            pthread_mutex_unlock(&late.m);
+        }
+        // No later than 2 ms before the game's next present is expected (hold is half the interval): where the GPU is the
+        // slow one, the frame would always still be waiting then, and be shown for no time at all
+        if (done) {
+            uint64_t due = plat_now_ns() + hold, last = given + 2 * hold - 2000000;
+            plat_sleep_until_ns(hold > 1000000 && last < due ? last : due);
+        }
+        pthread_mutex_lock(&late.m);
+        if (late.on && late.n == n) late_present();
+    }
+    return NULL;
+}
+
+// (render thread) the generated frame still waiting, now: before the swapchain is used again
+static void late_flush(void) {
+    if (!late.started) return;
+    pthread_mutex_lock(&late.m);
+    if (late.on) late.early++, late_present();
+    VkResult r = late.r;
+    late.r = VK_SUCCESS;
+    pthread_mutex_unlock(&late.m);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();
+    else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
+}
+
+static bool late_give(uint32_t img, uint64_t hold) {
+    if (!late.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, late_main, NULL)) return false;
+        pthread_detach(th);
+        late.started = true;
+    }
+    pthread_mutex_lock(&late.m);
+    late.img = img, late.hold = hold, late.seq = last_present_seq, late.given = plat_now_ns(), late.n++, late.on = true;
+    if (late.n % 1800 == 0) LOG("[s2nfg] of the last 1800 generated frames, %llu had no time left before the game's next\n", (unsigned long long)late.early), late.early = 0;
+    pthread_cond_signal(&late.cv);
+    pthread_mutex_unlock(&late.m);
+    return true;
+}
+#else
+void vk_queue_lock(bool lock) { (void)lock; }
+#endif
+
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -1624,6 +1724,12 @@ void vk_frame_end(const char *shot_path) {
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+#ifdef __ANDROID__
+    uint64_t hold = g_present_late;
+    g_present_late = 0;
+    if (hold && late_give(img, hold)) { cur_frame.ok = false; return; }
+    last_present_seq = seq;
+#endif
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
@@ -1632,7 +1738,9 @@ void vk_frame_end(const char *shot_path) {
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_QUEUE_PRESENT, seq);  // (freeze watchdog)
 #endif
+    vk_queue_lock(true);
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+    vk_queue_lock(false);
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
 #endif
@@ -1766,12 +1874,24 @@ void backend_present(NvnTexture *t) {
     // frame's commands now, each shown on its own window image ahead of the game's - drawn as the game's is (the same
     // layout and upscaling, the overlay as last drawn: menu_render_again) - held for an equal share of the game's frame
     // interval (FIFO shows each at least a refresh)
+    TexBackend *after = NULL;
+    uint64_t after_hold = 0;
+    late_flush();
     {
         extern int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]);
+        extern double framegen_refresh_s(void);
         TexBackend *gen[3];
         double hold = 0;
-        int ng = vk_fg_frame(b, &hold, gen);
-        if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
+        int ng = vk_fg_frame(b, &hold, gen);  // (with S2NFG on: none, and LSFG's memory is freed)
+        {   // S2NFG (s2nfg.c): called when off too, it frees its images
+            TexBackend *ngen[1];
+            uint64_t nhold = 0;
+            double r = framegen_refresh_s();
+            int nng = vk_nfg_frame(b, ngen, &nhold, r > 0 ? (uint64_t)(r * 1e9) : 0);
+            if (nng && vk_nfg_after()) after = ngen[0], after_hold = nhold;  // (extrapolated: shown after the game's)
+            else if (nng) gen[0] = ngen[0], ng = nng, hold = (double)nhold / 1e9;
+        }
+        if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0, after = NULL;  // (no game frame placed yet)
         static uint64_t last_shown;
         for (int g = 0; g < ng; g++) {
             if (g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
@@ -1877,6 +1997,7 @@ void backend_present(NvnTexture *t) {
 #endif
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
+        vk_nsr_dump_scale(sx, sy, &os.scene_sx, &os.scene_sy);  // (LARECOMP_S2NSR_DUMP: S2NSR's training pairs)
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
         VkCommandBuffer cb = vk_cmd();
         float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
@@ -1895,6 +2016,16 @@ void backend_present(NvnTexture *t) {
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         vk_frame_end(shot ? "build/window.png" : NULL);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+#ifdef __ANDROID__
+        if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)
+        if (after && vk_frame_begin(black)) {  // S2NFG's frame, half the game's interval after the game's own
+            cb = vk_cmd();
+            vk_present_draw(cb, after, g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
+            menu_render_again((void *)cb);
+            g_present_late = after_hold ? after_hold : 1;
+            vk_frame_end(NULL);
+        }
+#endif
     } else {
         renderer_submit();
     }
