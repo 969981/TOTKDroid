@@ -5704,21 +5704,22 @@ static NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
 // The 3D scene upscaled for this draw (scene_upscale): sampled instead of the scene texture, at its scale.
 static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; } scene_up;
 
-// That upscaled image seen through the game's own swizzle for the scene texture. BOTW's quick menu (weapons, shields)
-// draws its 1280x720 copy of the world full-screen like a scene composite, through a view forcing alpha to one; the
-// copy's alpha is 0, so the plain view drew it transparent - a black background.
-static VkImageView scene_up_view(const NvnTexEntry *e) {
+// A copy of the scene texture seen through the game's own swizzle for that texture (scene_up, and resolve_band's band
+// copy: PR #222 review - the band view was always the identity swizzle, losing e.g. alpha forced to one). BOTW's quick
+// menu (weapons, shields) draws its 1280x720 copy of the world full-screen like a scene composite, through a view
+// forcing alpha to one; the copy's alpha is 0, so the plain view drew it transparent - a black background.
+static VkImageView copy_view(const NvnTexEntry *e, TexBackend *b, VkImageView plain) {
     const uint8_t *s = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : e->tex->swizzle;
     uint8_t c[4];
     for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
     if (!(c[0] || c[1] || c[2] || c[3])) c[0] = 2, c[1] = 3, c[2] = 4, c[3] = 5;  // (never set: identity)
     if (vk_format_alpha_one(e->tex->format))
         for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
-    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return scene_up.view;
+    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return plain;
     // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
     VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                              (VkComponentSwizzle)(c[3] + 1)};
-    return vk_image_view(scene_up.img, VK_IMAGE_VIEW_TYPE_2D, scene_up.img->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
+    return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 static void scene_upscale(Prog *pr, CmdRec *r);
 
@@ -9922,7 +9923,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = copy_view(e, scene_up.img, scene_up.view); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
@@ -9945,7 +9946,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                              : vk_image_view(sn, VK_IMAGE_VIEW_TYPE_2D, sn->format, lv0, nlv, ly0, 1, idm, sa2);
                     } else if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);
                 }
-            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = band_view;  // (resolve_band)
+            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = copy_view(e, &band_img, band_view);  // (resolve_band)
         }
     }
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
