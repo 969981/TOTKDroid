@@ -2033,6 +2033,10 @@ void backend_present(NvnTexture *t) {
     vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);
     frames++;
     total_frames++;
+#ifdef __ANDROID__
+    extern void vk_heap_file_frame(void);
+    vk_heap_file_frame();
+#endif
     g_frame_counter++;
 #ifdef __ANDROID__
     vk_timing_trace_frame(total_frames);
@@ -2358,6 +2362,8 @@ static void quick_exit_handler(void) {
 #ifdef __ANDROID__
     extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back)
     vk_gpu_turbo_background(true);
+    extern void vk_heap_file_clean_exit(void);
+    vk_heap_file_clean_exit();
 #endif
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -2509,6 +2515,8 @@ void ui_window_init(void) {
     {   // Driver compatibility (the start screen's Settings > Prelaunch): applied before the driver loads
         extern void android_log_file(bool on);
         android_log_file(g_settings.log_file);
+        extern void vk_heap_file_check_last_start(void);
+        vk_heap_file_check_last_start();  // (exec.c: the shared-file setting off after a start that died with it)
         {   // The driver's own switches from the settings (#227: Samsung phones under Turnip want
             // FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1): NAME=value pairs separated by spaces, each up to the next space;
             // a TU_DEBUG given there wins over LRZ's below
