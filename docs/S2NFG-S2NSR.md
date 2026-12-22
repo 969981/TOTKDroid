@@ -44,14 +44,33 @@ Com a câmera prevista, como no celular: 3,010 sem a rede e 2,992 com ela. Quase
 
 - **Paridade**: S2NSR média 0,017, máximo 1/255; S2NFG média 0,016, máximo 1/255. O primeiro S2NFG reprovou (máximo 6): a rede
   amplificava o arredondamento. Resolvido no treino (`--steady`).
-- **Pontos pretos** (achado do BOTW): o bicúbico passava para baixo dos vizinhos ao lado de bordas fortes. No TOTK eram raros (13 pixels
-  em 45 pares, 0 nos outros 110). A saída agora fica a no máximo 10% além dos 4 texels vizinhos: 0 pontos, erro igual ou um pouco menor.
-  Esta mudança compila e foi medida nos pares, mas **não rodou no celular**: as medidas de custo abaixo são de antes dela.
-- **Custo**: S2NSR no campo (lugar 03) a 60 fps com a cena em 1280x717: 55 e 56 fps contra 58 a 60 do FSR 1 (NPU em `nom`; em `burst`, 45 a
-  56). S2NFG: 30 para 60 fps, NPU em 1,6 ms por quadro gerado.
+- **Pontos pretos** (achado do BOTW): o bicúbico passava para baixo dos vizinhos ao lado de bordas fortes. Nos pares eram raros (13 pixels
+  em 45 pares, 0 nos outros 110). A saída agora fica a no máximo 10% além dos 4 texels vizinhos: 0 pontos nos pares, erro igual ou um
+  pouco menor. No POCO, em Profundezas (raiz de luz), o mesmo quadro do jogo composto com o shader antigo e com o novo:
+
+  | cena -> saída | quadros | com pontos, antes | pontos, antes (máximo num quadro) | pontos, depois |
+  |---|---|---|---|---|
+  | 640x358 -> 1920x1080 | 40 | 11 | 429 (56) | 0 |
+  | 1280x717 -> 1920x1080 | 24 | 0 | 0 | 0 |
+
+  São traços pretos de 1 pixel ao lado da luz da raiz; fora deles a imagem quase não muda (0,02 a 0,03/255 em média). Em 1280x717 o defeito não
+  apareceu nesse trajeto, então ali só se vê que a correção não estraga nada.
+- **Custo do S2NSR** (campo, lugar 03, meta de 60 fps, cena em 1280x717, NPU em `nom`, com a correção; rodadas alternadas de ~14 janelas):
+
+  | rodada | FSR 1 | S2NSR |
+  |---|---|---|
+  | 1 | 59,8 fps (mínimo 57,0) | 58,0 fps (mínimo 54,0) |
+  | 2 | 59,4 fps (mínimo 57,0) | 57,1 fps (mínimo 55,1) |
+
+  Cerca de 2 fps a menos, com a NPU em 3,0 ms por quadro. O celular estava mais frio (bateria a 32 a 36 °C) que na primeira medida, sem a
+  correção (a 40 °C: 55 e 56 fps contra 58 a 60 do FSR 1; em `burst`, 45 a 56): compare só dentro da mesma sequência. A CPU é mais
+  limitada com o S2NSR, então uma sessão longa pode custar mais.
+- **Custo do S2NFG**: 30 para 60 fps, NPU em 1,6 ms por quadro gerado.
+- **Os dois juntos**, mesmo lugar, meta de 30: 30 para 60 fps, estáveis, 1.164 quadros gerados, sem erro no log; NPU em 3,1 ms (S2NSR) e 2,0 ms
+  (S2NFG) por quadro. Uma rodada de 1 minuto; imagem vista em uma captura, sem defeito aparente.
 - **Limites vistos**: ao girar a câmera, a faixa nova na borda repete o último quadro; contornos do que se move sozinho ficam irregulares.
 
 ## Não testado
 
 Outros aparelhos (só o Hexagon v79 do POCO), sessões longas, consumo e temperatura medidos à parte, o modo de interpolação
-(`LARECOMP_S2NFG_MODE=1`), S2NFG e S2NSR ligados ao mesmo tempo, e a avaliação visual de um jogador.
+(`LARECOMP_S2NFG_MODE=1`), e a avaliação visual de um jogador.
