@@ -42,6 +42,7 @@
 #include "object_cache.h"
 #include "replay.h"
 #include "dyn_vi.h"
+#include "snap_large.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -1311,7 +1312,8 @@ static char gp_label[GP_MAX][112];
 static uint32_t gp_draws[GP_MAX];
 // The last GPU operations, dumped when the device is lost or a wait times out: from the first submission the GPU hasn't
 // finished, DL_DUMP of them (with LARECOMP_SYNC_SUBMIT=1 the dump ends with the command list that faulted). On by default
-// on Mali (#90 #119 #123). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU
+// on Mali (#90 #119 #123). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU; 2: each pass and copy its own
+// submission, with its draws listed (slow)
 #define DL_N 4096
 #define DL_DUMP 400
 static char dl_ring[DL_N][128];
@@ -4517,6 +4519,20 @@ static void trans_cfg_get(MwTransCfg *c) {
     if (cbwin_wanted()) f |= MW_TF_CB_WINDOW;
     if (cb1_opaque()) f |= MW_TF_CB1_OPAQUE;
     if (finite_position()) f |= MW_TF_FINITE_POS;
+    {   // Mali r49p1 (Arm driver major 49: issue #193): state machines as if / else chains, long straight-line cases
+        // split (its compiler never returned from a few 100 KB state-machine shaders of TOTK's heat scenes). Other
+        // Arm drivers didn't stall; they keep `switch`. LARECOMP_STATE_IFCHAIN / _SPLIT=1 / 0: on / off any driver
+        const char *e1 = getenv("LARECOMP_STATE_IFCHAIN"), *e2 = getenv("LARECOMP_STATE_SPLIT"),
+                   *e3 = getenv("LARECOMP_STATE_IADD");  // (PR #215 review: each transform testable alone)
+        extern int vk_driver_arm_major(void);
+        int r49 = vk_driver_arm_major() == 49;
+        // [measured on Redmi K Pad at Yunobo HQ cave, #193] IFCHAIN and SPLIT together get past the freeze;
+        // SPLIT alone, IFCHAIN alone, SPLIT+IADD and IADD alone still hang the r49 compiler there -> on by default:
+        // IFCHAIN + SPLIT; the plain IADD32I is not needed there and stays opt-in (=1) for testing.
+        if (e1 ? atoi(e1) != 0 : r49) f |= MW_TF_STATE_IFCHAIN;
+        if (e2 ? atoi(e2) != 0 : r49) f |= MW_TF_STATE_SPLIT;
+        if (e3 ? atoi(e3) != 0 : 0) f |= MW_TF_IADD32_PLAIN;
+    }
     if (getenv("LARECOMP_VK_OPT") != NULL) f |= MW_TF_VK_OPT;
     // (translate.c's own getenv switches)
     if (getenv("LARECOMP_NO_VS_SNAP")) e |= MW_TE_NO_VS_SNAP;
@@ -4560,6 +4576,9 @@ static void trans_cfg_apply(const MwTransCfg *c) {
     maxwell_cb_window = (c->flags & MW_TF_CB_WINDOW) != 0;
     maxwell_cb1_opaque = (c->flags & MW_TF_CB1_OPAQUE) != 0;
     maxwell_finite_position = (c->flags & MW_TF_FINITE_POS) != 0;
+    maxwell_state_ifchain = (c->flags & MW_TF_STATE_IFCHAIN) != 0;
+    maxwell_state_split = (c->flags & MW_TF_STATE_SPLIT) != 0;
+    maxwell_iadd32_plain = (c->flags & MW_TF_IADD32_PLAIN) != 0;
 }
 #endif
 
@@ -5687,21 +5706,22 @@ static NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
 // The 3D scene upscaled for this draw (scene_upscale): sampled instead of the scene texture, at its scale.
 static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; } scene_up;
 
-// That upscaled image seen through the game's own swizzle for the scene texture. BOTW's quick menu (weapons, shields)
-// draws its 1280x720 copy of the world full-screen like a scene composite, through a view forcing alpha to one; the
-// copy's alpha is 0, so the plain view drew it transparent - a black background.
-static VkImageView scene_up_view(const NvnTexEntry *e) {
+// A copy of the scene texture seen through the game's own swizzle for that texture (scene_up, and resolve_band's band
+// copy: PR #222 review - the band view was always the identity swizzle, losing e.g. alpha forced to one). BOTW's quick
+// menu (weapons, shields) draws its 1280x720 copy of the world full-screen like a scene composite, through a view
+// forcing alpha to one; the copy's alpha is 0, so the plain view drew it transparent - a black background.
+static VkImageView copy_view(const NvnTexEntry *e, TexBackend *b, VkImageView plain) {
     const uint8_t *s = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : e->tex->swizzle;
     uint8_t c[4];
     for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
     if (!(c[0] || c[1] || c[2] || c[3])) c[0] = 2, c[1] = 3, c[2] = 4, c[3] = 5;  // (never set: identity)
     if (vk_format_alpha_one(e->tex->format))
         for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
-    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return scene_up.view;
+    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return plain;
     // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
     VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                              (VkComponentSwizzle)(c[3] + 1)};
-    return vk_image_view(scene_up.img, VK_IMAGE_VIEW_TYPE_2D, scene_up.img->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
+    return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 static void scene_upscale(Prog *pr, CmdRec *r);
 
@@ -6096,7 +6116,7 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
-// LARECOMP_FEEDBACK_SNAP_LARGE=1 (experimental, off by default; only where targets are read in place): a draw of 256 or
+// LARECOMP_FEEDBACK_SNAP_LARGE (automatic on Turnip, off elsewhere; only where targets are read in place): a draw of 256 or
 // more vertices or indices that writes depth and samples a colour target it writes itself reads a copy made before it,
 // at most 8 such draws a frame, instead of the target in place. Its triangles then no longer read what the triangles
 // beside them are writing, which a pass that runs in system memory (Turnip's in-place passes) lets through.
@@ -6106,6 +6126,9 @@ static uint32_t draw_writes(const Prog *pr) {
 // 480 full-screen copies a frame, hence the size and the limit. Seen on TOTKDroid on 15/12/2026 (POCO F7 Ultra, Turnip
 // V37, native BC, a player's shrine save): dark blocks on the floor in 6 of 6 screenshots, none in 6 with this option
 // (~6 more copies a frame; candidate for #170).
+// Automatic makes none while every frame reaches that limit (snap_large.h): the open world has such draws all over, 24
+// copies a frame that took an Adreno 740 from 26-29 to 24-28 fps (#218); it reads them in place, as before 0.5.6.
+// 1: always, up to the limit; 0: never. LARECOMP_AB=<frames>:snapl, side 0: always.
 static uint32_t fb_draw_count;  // (draw_: the draw's vertex or index count, for the rule above)
 static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw falls back to it when the new pass lacks a view)
 
@@ -6118,6 +6141,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     inplace_att_due = false;
     uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int snap_large = -1;
+    static bool snap_adapt;  // (no value set: snap_large.h decides by the frame)
     if (snap_large < 0) {
         const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
 #ifdef __ANDROID__
@@ -6125,14 +6149,21 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
 #else
         snap_large = e && atoi(e) != 0;
 #endif
+        snap_adapt = !e;
         if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
-                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
+                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default: not while a frame has 8 or more");
     }
-    static uint64_t large_frame;
-    static int large_draws;
-    if (snap_large && renderer_present_count() != large_frame) large_frame = renderer_present_count(), large_draws = 0;
-    bool large = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1] && large_draws < 8;
-    bool large_taken = false;
+    static SnapLarge snap;
+    bool large_cand = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1];
+    bool large = false, large_counted = false;
+    if (large_cand) {
+        static int ntold;
+        bool was = snap.busy;
+        large = snap_large_may_copy(&snap, renderer_present_count(), snap_adapt && AB("snapl") != 0);
+        if (snap_adapt && snap.busy != was && ntold < 20)
+            ntold++, LOG("[vk] frame %llu: large draws read %s\n", (unsigned long long)renderer_present_count(),
+                         snap.busy ? "their targets in place (8 or more a frame)" : "copies again");
+    }
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
@@ -6254,7 +6285,10 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                     stat_feedback_reads++;
                     continue;
                 }
-                if (!g_inplace_copy && large && bit && bit < 1u << 8 && (draw_written & bit)) fresh = true;
+                if (!g_inplace_copy && large_cand && bit && bit < 1u << 8 && (draw_written & bit)) {
+                    fresh = large;
+                    if (!large_counted) large_counted = true, snap_large_count(&snap);
+                }
                 if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
@@ -6294,7 +6328,6 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
             for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t && snaps[k].copy.image) existing = &snaps[k];
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
             static const VkComponentMapping id = {0};
-            if (fresh && !large_taken) large_taken = true, large_draws++;
             if (!nosnap && !fresh && si >= 0 && snap_ok[si] && existing) {
                 feedback_tex[nfeedback] = t;
                 feedback_snap[nfeedback] = &existing->copy;
@@ -7717,6 +7750,41 @@ static bool heap_ahb_blocks(uint64_t size, VkBufferUsageFlags usage) {
     return false;
 }
 
+// A game start with the setting on that never got going turns it off (#217: the game closed at every start with it). The
+// file is there from the heap's placement until the game has presented HEAP_FILE_FRAMES frames; found when the app starts
+// (device.c, after the settings load), the last start died in between.
+#define HEAP_FILE_MARK "cache/heap_file_start"
+#define HEAP_FILE_FRAMES 300
+static _Atomic bool heap_file_marked;
+static uint64_t heap_file_from;  // (vk_wd_frames_done at the placement)
+uint64_t vk_wd_frames_done(void);
+static void heap_file_mark(void) {
+    mkdir("cache", 0755);
+    FILE *f = fopen(HEAP_FILE_MARK, "wb");
+    if (!f) return;
+    fclose(f);
+    heap_file_from = vk_wd_frames_done();
+    atomic_store(&heap_file_marked, true);
+}
+void vk_heap_file_frame(void) {  // (every present: device.c)
+    if (!atomic_load_explicit(&heap_file_marked, memory_order_relaxed)) return;
+    if (vk_wd_frames_done() - heap_file_from < HEAP_FILE_FRAMES) return;
+    atomic_store(&heap_file_marked, false);
+    remove(HEAP_FILE_MARK);
+}
+void vk_heap_file_clean_exit(void) {  // (closed from the menu or by the game: device.c quick_exit_handler)
+    if (atomic_exchange(&heap_file_marked, false)) remove(HEAP_FILE_MARK);
+}
+void vk_heap_file_check_last_start(void) {
+    if (remove(HEAP_FILE_MARK) != 0 || !g_settings.heap_file) return;
+    // (closed by the player - Android's reasons 10, user requested, and 13, other: swiped away - says nothing about it)
+    const char *last = getenv("LARECOMP_LAST_EXIT");
+    if (last && (strstr(last, "(reason 10,") || strstr(last, "(reason 13,"))) return;
+    g_settings.heap_file = false;
+    settings_save();
+    LOG("[vk] game memory through a shared file: turned off - the last start with it ended before the game got going\n");
+}
+
 // The heap through an exported file asked for (the setting, or LARECOMP_VK_MEMFD) and possible here (vk_heap_place)
 // Not with RADV unless forced: on the Xclipse 530 / 540 its exported memory, mapped at the heap's address, took a SIGBUS
 // at the game's first access (its first malloc, atomics on that memory: #234, #383, #387); the setting is ignored there
@@ -7769,6 +7837,7 @@ bool vk_heap_place(uint64_t size) {
     // the heap (g_vk.bda, below) that come with it, as on a Mali.
     extern bool vk_heap_file_asked(void);
     bool memfd = vk_heap_file_asked(), no_placed = getenv("LARECOMP_VK_NO_PLACED") != NULL;
+    if (memfd && !getenv("LARECOMP_VK_MEMFD")) heap_file_mark();  // (the setting's, not a test's)
     if (g_settings.heap_file && !g_vk.mem_fd)
         LOG("[vk] shared-file memory unavailable: driver has no VK_KHR_external_memory_fd; using CPU copies\n");
     if (!memfd && (!g_vk.map_placed || no_placed)) {
@@ -8085,9 +8154,16 @@ static VkDescriptorBufferInfo gmem_info(void) {
     if (off < 0) off = getenv("LARECOMP_VK_NO_GMEM") != NULL || !g_vk.host_import;
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
     if (want > HEAP_MAX) want = HEAP_MAX;
-    if (!off && want > gmem_size && !gmem_import(want)) {
-        LOG("[vk] guest heap import failed (%llu MB): shader global memory reads return zero\n", (unsigned long long)(want >> 20));
-        off = 1;
+    if (!off && want > gmem_size) {
+        if (!gmem_import(want)) {
+            LOG("[vk] guest heap import failed (%llu MB): shader global memory reads return zero\n", (unsigned long long)(want >> 20));
+            off = 1;
+        }
+#ifdef __ANDROID__
+        // (the import vk_heap_place didn't get to: the shared file was asked for and refused. Without write tracking the
+        // vertex cache stays off - 1.3-3.3 GB of uploads every 2 s on a Mali-G1, #88. Does nothing once it is on)
+        else if (!getenv("LARECOMP_HOST_IMPORT_NO_WT")) plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX);
+#endif
     }
 #ifdef __ANDROID__
     if (gmem_buf) {  // (a storage buffer's range is limited: 2 GB on Adreno; the heap may be larger)
@@ -9905,7 +9981,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = copy_view(e, scene_up.img, scene_up.view); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
@@ -9928,7 +10004,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                              : vk_image_view(sn, VK_IMAGE_VIEW_TYPE_2D, sn->format, lv0, nlv, ly0, 1, idm, sa2);
                     } else if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);
                 }
-            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = band_view;  // (resolve_band)
+            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = copy_view(e, &band_img, band_view);  // (resolve_band)
         }
     }
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
@@ -10422,6 +10498,15 @@ static CsProg *compute_program(NvnProgram *np) {
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
     maxwell_cb1_opaque = cb1_opaque();
     maxwell_finite_position = finite_position();
+    {   // (as trans_cfg_get: Mali r49p1 state machines - compute shaders keep structured output anyway)
+        const char *e1 = getenv("LARECOMP_STATE_IFCHAIN"), *e2 = getenv("LARECOMP_STATE_SPLIT"),
+                   *e3 = getenv("LARECOMP_STATE_IADD");
+        extern int vk_driver_arm_major(void);
+        int r49 = vk_driver_arm_major() == 49;
+        maxwell_state_ifchain = e1 ? atoi(e1) != 0 : r49;
+        maxwell_state_split = e2 ? atoi(e2) != 0 : r49;
+        maxwell_iadd32_plain = e3 ? atoi(e3) != 0 : 0;
+    }
     loop_guard();
 #endif
     ShaderKey k = {0};
@@ -11939,6 +12024,12 @@ static void draw_(CmdRec *r, bool indexed) {
                     "a non-zero one with a divisor above 1 (supportsNonZeroFirstInstance)\n", base_inst,
                     (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
         }
+    }
+    if (dl_on == 2) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
+        NvnTexture *t0 = pr->fi && pr->fi->ntex ? shader_texture_object(1, &pr->fi->tex[0]) : NULL;
+        dl_note("  draw fs %016llx vs %llx %s%u x%u, %d tex, first %ux%u f%#x", (unsigned long long)g_cur_fs_hash,
+                (unsigned long long)pr->code[0], use_index ? "i" : "v", use_index ? icount : count, inst,
+                pr->fi ? pr->fi->ntex : 0, t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0);
     }
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);

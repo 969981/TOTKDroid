@@ -1701,9 +1701,12 @@ bool rt_fps60(void) {
 }
 
 // TOTK cutscenes: some of their timing counts frames, so above 30 fps they played fast. tools/patches.py marks the
-// entries of four functions that run once a frame while one plays; the presents wait for 30 fps while one ran in the
-// last 200 ms. Only a mark called once or twice between two presents counts: mark 2 also runs ~12 times a frame in
-// plain play (the user's cave save, 2026-10-31), which had held a Frame rate 60 game at 30 there for good.
+// entries of three functions (0, 1 and 3) that run once a frame while one plays; the presents wait for 30 fps while one
+// ran in the last 200 ms. A mark counts when it is called once or twice between two presents, for three presents in a
+// row (one miss allowed: its thread and the presents drift): mark 0 also runs once by itself when an actor appears in
+// plain play. There was a mark 2 (main+0x42c3bc) until 2026-12-22: the engine calls it once a frame for each of some
+// ordinary objects, in a cutscene or not (12 in the user's cave, 1 or 2 in Akkala's grass), and it held Frame rate 60
+// at 30 in the open world.
 // LARECOMP_CUTSCENE_FPS30=0: off (cutscenes at the chosen rate). LARECOMP_LOG_CUTSCENE=1: each mark's calls every 2 s.
 static _Atomic uint64_t cutscene_ns;
 static _Atomic uint32_t cutscene_hits[4], cutscene_frame_hits[4];
@@ -1727,9 +1730,14 @@ void rt_cutscene_done(void) {
     if (k < 8 || getenv("LARECOMP_LOG_CUTSCENE")) LOG("[totk] cutscene: camera animation done\n");
 }
 static void rt_cutscene_present(void) {  // (each present: the marks of the frame it ends)
+    static uint8_t run[4], miss[4];  // (the presents in a row with the mark, up to 3; those without it since)
     for (int i = 0; i < 4; i++) {
         uint32_t n = atomic_exchange_explicit(&cutscene_frame_hits[i], 0, memory_order_relaxed);
-        if (n >= 1 && n <= 2) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        if (n >= 1 && n <= 2) {
+            miss[i] = 0;
+            if (run[i] < 3) run[i]++;
+            if (run[i] == 3) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        } else if (miss[i] < 2 && ++miss[i] == 2) run[i] = 0;
     }
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_CUTSCENE") != NULL;

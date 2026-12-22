@@ -4,9 +4,15 @@
   profundidade; uma rede INT8 na NPU corrige o alinhamento. Vídeo > Geração de quadros > motor.
 - **S2NSR** (Swap2 Neural Super Resolution): amplia a cena; Bicubic na GPU mais o resíduo de uma rede INT8 na NPU. Vídeo > Upscaler.
 - Só em Snapdragon com Hexagon v73, v75, v79 ou v81, e só em APK compilado com o QNN SDK da Qualcomm
-  (`-PtotkQnn=<pasta do SDK>`). A licença do SDK vai junto nos assets do APK; confira-a antes de publicar um APK com ele.
-- Os pesos não estão no repositório nem no APK (vêm da imagem do jogo). O app lê `<arquivos do app>/npu/s2nsr.ndsw` e
-  `npu/s2nfg.nfgw`; sem eles, o S2NFG usa só o alinhamento e o S2NSR um realce simples.
+  (`-PtotkQnn=<pasta do SDK>`). A licença do SDK vai junto nos assets do APK. Ela permite distribuir as
+  bibliotecas em código objeto dentro de um aplicativo (seção 1, iv), não separadas dele; veja o `NOTICE.md`.
+- Os pesos não estão no repositório (vêm da imagem do jogo). `-PtotkNpuWeights=<pasta>` (ou a variável `TOTK_NPU_WEIGHTS`), junto
+  com `-PtotkQnn`, põe no APK os que estiverem na pasta: `s2nsr.ndsw`, `s2nfg.nfgw` ou os dois.
+  Na versão pública, só o `s2nsr.ndsw`: o S2NFG não ganhou nada visível com a rede (veja os resultados).
+- O arquivo do jogador, `<arquivos do app>/npu/s2nsr.ndsw` ou `npu/s2nfg.nfgw`, vale mais que o do APK. Sem nenhum dos dois, o S2NFG
+  usa só o alinhamento e o S2NSR um realce simples.
+- Com pesos, o S2NFG alinha em 640x360, o tamanho em que a rede foi treinada. Sem eles, acompanha a resolução interna, até 1280x544, com
+  falhas menores nos contornos (veja os resultados). Para testar sem os pesos do APK: `LARECOMP_S2NFG_WEIGHTS=` (vazio) na linha de lançamento.
 
 ## Refazer o treino
 
@@ -68,6 +74,10 @@ Com a câmera prevista, como no celular: 3,010 sem a rede e 2,992 com ela. Quase
 - **Custo do S2NFG**: 30 para 60 fps, NPU em 1,6 ms por quadro gerado.
 - **Os dois juntos**, mesmo lugar, meta de 30: 30 para 60 fps, estáveis, 1.164 quadros gerados, sem erro no log; NPU em 3,1 ms (S2NSR) e 2,0 ms
   (S2NFG) por quadro. Uma rodada de 1 minuto; imagem vista em uma captura, sem defeito aparente.
+- **S2NFG com e sem pesos** (22/12, pesos dentro do APK, um lugar no campo, Link correndo e a câmera girando, cena em 1280x717, meta de 30, S2NSR
+  ligado nas duas): 30 para 60 fps nas duas. Com pesos (640x360), 1,7 ms de NPU mais 2,7 ms de espera pela GPU por quadro gerado; sem pesos
+  (976x544), nenhum dos dois. Nos quadros gerados, as falhas onde a grama passa na frente da casa aparecem nas duas formas, em blocos maiores com
+  os pesos. Sem ganho visível da rede. Uma rodada de cada; não há o quadro verdadeiro para medir o erro.
 - **Limites vistos**: ao girar a câmera, a faixa nova na borda repete o último quadro; contornos do que se move sozinho ficam irregulares.
 
 ## Não testado

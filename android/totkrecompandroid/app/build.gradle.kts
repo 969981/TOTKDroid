@@ -18,6 +18,11 @@ val releaseKey: File = File(System.getProperty("user.home"), ".totkrecompandroid
 // QNN_SDK_ROOT; off without it. With it the APK has the helper, libs2nsr.so (android/s2nsr), and the SDK's runtime in
 // assets/qnn/ (totkQnnAssets)
 val qnn: String = providers.gradleProperty("totkQnn").orElse(providers.environmentVariable("QNN_SDK_ROOT")).getOrElse("")
+// S2NSR's and S2NFG's trained weights (s2nsr.ndsw, s2nfg.nfgw; tools/s2nsr_train.py, tools/s2nfg_train.py):
+// -PtotkNpuWeights=<folder> or the environment's TOTK_NPU_WEIGHTS puts the ones in it into assets/npu/, with totkQnn only.
+// They are trained on the game's own frames: the folder is outside the repository
+val npuWeights: String =
+    providers.gradleProperty("totkNpuWeights").orElse(providers.environmentVariable("TOTK_NPU_WEIGHTS")).getOrElse("")
 
 android {
     namespace = "com.totkrecompandroid"
@@ -28,8 +33,8 @@ android {
         applicationId = "com.totkrecompandroid"
         minSdk = 30
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.5.8-beta"
+        versionCode = 21
+        versionName = "0.6.0-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -232,4 +237,17 @@ if (qnn.isNotEmpty()) {
     }
     android.sourceSets.getByName("main").assets.srcDir(out.get().asFile)
     tasks.named("preBuild") { dependsOn(totkQnnAssets) }
+    if (npuWeights.isNotEmpty()) {
+        // (checked here, not in the task: Gradle skips a copy that finds no files)
+        val found = listOf("s2nsr.ndsw", "s2nfg.nfgw").filter { File(npuWeights, it).isFile }
+        if (found.isEmpty()) throw GradleException("totkNpuWeights=$npuWeights has neither s2nsr.ndsw nor s2nfg.nfgw")
+        logger.lifecycle("NPU weights in the APK: ${found.joinToString()}")
+        val weightsOut = layout.buildDirectory.dir("generated/totknpu/assets")
+        val totkNpuAssets = tasks.register<Sync>("totkNpuAssets") {
+            from(File(npuWeights)) { include(found) }
+            into(weightsOut.map { it.dir("npu") })
+        }
+        android.sourceSets.getByName("main").assets.srcDir(weightsOut.get().asFile)
+        tasks.named("preBuild") { dependsOn(totkNpuAssets) }
+    }
 }
