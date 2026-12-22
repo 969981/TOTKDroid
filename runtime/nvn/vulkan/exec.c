@@ -42,6 +42,7 @@
 #include "object_cache.h"
 #include "replay.h"
 #include "dyn_vi.h"
+#include "snap_large.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -6096,7 +6097,7 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
-// LARECOMP_FEEDBACK_SNAP_LARGE=1 (experimental, off by default; only where targets are read in place): a draw of 256 or
+// LARECOMP_FEEDBACK_SNAP_LARGE (automatic on Turnip, off elsewhere; only where targets are read in place): a draw of 256 or
 // more vertices or indices that writes depth and samples a colour target it writes itself reads a copy made before it,
 // at most 8 such draws a frame, instead of the target in place. Its triangles then no longer read what the triangles
 // beside them are writing, which a pass that runs in system memory (Turnip's in-place passes) lets through.
@@ -6106,6 +6107,9 @@ static uint32_t draw_writes(const Prog *pr) {
 // 480 full-screen copies a frame, hence the size and the limit. Seen on TOTKDroid on 15/12/2026 (POCO F7 Ultra, Turnip
 // V37, native BC, a player's shrine save): dark blocks on the floor in 6 of 6 screenshots, none in 6 with this option
 // (~6 more copies a frame; candidate for #170).
+// Automatic makes none while every frame reaches that limit (snap_large.h): the open world has such draws all over, 24
+// copies a frame that took an Adreno 740 from 26-29 to 24-28 fps (#218); it reads them in place, as before 0.5.6.
+// 1: always, up to the limit; 0: never. LARECOMP_AB=<frames>:snapl, side 0: always.
 static uint32_t fb_draw_count;  // (draw_: the draw's vertex or index count, for the rule above)
 static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw falls back to it when the new pass lacks a view)
 
@@ -6118,6 +6122,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     inplace_att_due = false;
     uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int snap_large = -1;
+    static bool snap_adapt;  // (no value set: snap_large.h decides by the frame)
     if (snap_large < 0) {
         const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
 #ifdef __ANDROID__
@@ -6125,14 +6130,21 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
 #else
         snap_large = e && atoi(e) != 0;
 #endif
+        snap_adapt = !e;
         if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
-                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
+                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default: not while a frame has 8 or more");
     }
-    static uint64_t large_frame;
-    static int large_draws;
-    if (snap_large && renderer_present_count() != large_frame) large_frame = renderer_present_count(), large_draws = 0;
-    bool large = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1] && large_draws < 8;
-    bool large_taken = false;
+    static SnapLarge snap;
+    bool large_cand = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1];
+    bool large = false, large_counted = false;
+    if (large_cand) {
+        static int ntold;
+        bool was = snap.busy;
+        large = snap_large_may_copy(&snap, renderer_present_count(), snap_adapt && AB("snapl") != 0);
+        if (snap_adapt && snap.busy != was && ntold < 20)
+            ntold++, LOG("[vk] frame %llu: large draws read %s\n", (unsigned long long)renderer_present_count(),
+                         snap.busy ? "their targets in place (8 or more a frame)" : "copies again");
+    }
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
@@ -6254,7 +6266,10 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                     stat_feedback_reads++;
                     continue;
                 }
-                if (!g_inplace_copy && large && bit && bit < 1u << 8 && (draw_written & bit)) fresh = true;
+                if (!g_inplace_copy && large_cand && bit && bit < 1u << 8 && (draw_written & bit)) {
+                    fresh = large;
+                    if (!large_counted) large_counted = true, snap_large_count(&snap);
+                }
                 if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
@@ -6294,7 +6309,6 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
             for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t && snaps[k].copy.image) existing = &snaps[k];
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
             static const VkComponentMapping id = {0};
-            if (fresh && !large_taken) large_taken = true, large_draws++;
             if (!nosnap && !fresh && si >= 0 && snap_ok[si] && existing) {
                 feedback_tex[nfeedback] = t;
                 feedback_snap[nfeedback] = &existing->copy;
