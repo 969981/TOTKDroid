@@ -69,6 +69,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
     // the start screen (runtime/ui/launcher.mm)
     private static native int nativeGameVersion(byte[] head);
     private static native void nativeImportLooking();  // (the picked folder is being searched: busy, and said so)
+    private static native void nativeImportListed(int files);  // (romfs/'s files listed so far)
     private static native String nativeImportBegin(String name, int version);
     private static native void nativeImportProgress(long done, long total);
     private static native void nativeImportDone(int result);
@@ -948,6 +949,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
                     ". Copy the extracted game files to a local folder and select it again.");
             romfsFiles.add(k);
             romfsPaths.add(rel);
+            if (romfsFiles.size() % 256 == 0) nativeImportListed(romfsFiles.size());
         }
     }
 

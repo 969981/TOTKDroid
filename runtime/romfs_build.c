@@ -3,6 +3,7 @@
 // entries. Entries are found by hash (the game's RomFS code walks the tables itself), so the order inside them only
 // has to be consistent: directories and files are sorted by name, children before siblings' children.
 #include "romfs_build.h"
+#include "romfs_sums.h"
 
 #include "platform.h"  // (Windows: POSIX mkdir)
 
@@ -357,6 +358,18 @@ static uint64_t align16(uint64_t x) { return (x + 15) & ~15ull; }
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
+bool romfs_dir_files(const char *dir, void (*each)(void *ud, const char *path, uint64_t off, uint64_t size), void *ud) {
+    Dir *t = scan(dir, "", NULL, 0, NULL);
+    if (!t) return false;
+    Lists l = {0};
+    flatten(t, &l);
+    size_t skip = strlen(dir) + 1;  // (scan's paths: dir/rel)
+    for (int i = 0; i < l.nf; i++) each(ud, l.files[i]->path + skip, 0, l.files[i]->size);
+    free(l.dirs), free(l.files);
+    free_tree(t);
+    return true;
+}
+
 uint64_t romfs_dir_bytes(const char *dir) {
     Dir *t = scan(dir, "", NULL, 0, NULL);
     if (!t) return 0;
@@ -447,6 +460,9 @@ static bool mkdirs_for(const char *file) {  // the folders a file's path needs
     return true;
 }
 
+static RomfsCheck *build_check;  // (romfs_build_check)
+void romfs_build_check(RomfsCheck *c) { build_check = c; }
+
 // One file's data into the image; false with err saying what went wrong (the image's write failing: write_failed)
 static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf, size_t bufsize, uint64_t *done,
                       uint64_t total, void (*progress)(uint64_t, uint64_t), char *err, size_t err_size,
@@ -469,7 +485,8 @@ static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf,
         if (!(copy = fopen(p, "wb"))) { fclose(in); snprintf(err, err_size, "can't write its copy"); return false; }
     }
     uint64_t left = f->size;
-    bool ok = true;
+    uint32_t sum = 0;
+    bool ok = true, check = build_check && src && src->open_fd;  // (File.path is the path in the romfs only then)
     while (left && ok) {
         size_t want = left < bufsize ? (size_t)left : bufsize;
         size_t got = fread(buf, 1, want, in);
@@ -482,6 +499,7 @@ static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf,
             *write_failed = true;
             ok = false;
         }
+        if (check) sum = romfs_sum_bytes(sum, buf, got);
         left -= got;
         *done += got;
         if (progress) progress(*done, total);
@@ -492,6 +510,7 @@ static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf,
     }
     fclose(in);
     if (copy && fclose(copy) != 0 && ok) *write_failed = true, ok = false;
+    if (ok && check) romfs_check_file(build_check, f->path, f->size, romfs_sum_end(sum, f->size));
     return ok;
 }
 
