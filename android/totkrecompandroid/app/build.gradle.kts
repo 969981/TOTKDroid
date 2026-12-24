@@ -117,6 +117,7 @@ val prepareTotkRecompAndroid by tasks.registering {
     val touchSkin = repo.resolve("assets/artwork/zonai-touch-atlas-v1.png")
     val touchActions = repo.resolve("assets/artwork/zonai-touch-actions-v1.png")
     val logo = repo.resolve("assets/artwork/totkdroid-logo-v1.png")
+    val sums = repo.resolve("assets/romfs-143.sums")  // (Settings > Files > Check: runtime/romfs_sums.h)
     // the menus' TOTKDroid Zonai Mobile UI (runtime/ui/ui_theme.mm; design/mobile-menu-v2): Karla (OFL) in five weights,
     // the line icons' atlas and the Zonai icons (Image Gen) cut into an atlas
     val karla = listOf("Regular", "Medium", "Text", "SemiBold", "Bold").map { repo.resolve("third_party/fonts/Karla/Karla-$it.ttf") }
@@ -124,7 +125,7 @@ val prepareTotkRecompAndroid by tasks.registering {
     val zonaiIcons = repo.resolve("assets/artwork/ui-icons-zonai-generated-v1@3x.png")
     val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so",
                       "libswresample.so")  // (libavcodec's Opus decoder needs libswresample)
-    inputs.files(smaa, font, icon, background, touchSkin, touchActions, logo, uiIcons, zonaiIcons)
+    inputs.files(smaa, font, icon, background, touchSkin, touchActions, logo, sums, uiIcons, zonaiIcons)
     inputs.files(karla)
     inputs.files(libs.map { depLib(it) }.filter { it.exists() })
     if (deps.resolve("gen").exists()) inputs.dir(deps.resolve("gen"))  // (the game code's builder, below)
@@ -152,6 +153,7 @@ val prepareTotkRecompAndroid by tasks.registering {
         touchSkin.copyTo(out.resolve("assets/res/zonai-touch-atlas.png"), overwrite = true)
         touchActions.copyTo(out.resolve("assets/res/zonai-touch-actions.png"), overwrite = true)
         logo.copyTo(out.resolve("assets/res/launcher-logo.png"), overwrite = true)
+        sums.copyTo(out.resolve("assets/res/romfs-143.sums"), overwrite = true)
         for (f in karla) f.copyTo(out.resolve("assets/res/${f.name}"), overwrite = true)
         uiIcons.copyTo(out.resolve("assets/res/ui-icons@3x.png"), overwrite = true)
         zonaiIcons.copyTo(out.resolve("assets/res/ui-icons-zonai@3x.png"), overwrite = true)

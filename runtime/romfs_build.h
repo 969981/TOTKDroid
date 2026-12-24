@@ -56,6 +56,13 @@ bool romfs_image_files(int fd, void (*each)(void *ud, const char *path, uint64_t
 int romfs_check_image(int version, int fd, char *why, size_t why_size);
 bool romfs_image_extract(int fd, const char *keep_dir, bool (*keep)(const char *rel), char *why, size_t why_size);
 
+// Each file of the folder dir (as the image takes them: hidden ones left out): its path in it, 0, its size
+bool romfs_dir_files(const char *dir, void (*each)(void *ud, const char *path, uint64_t off, uint64_t size), void *ud);
+
+// The files romfs_build_entries copies from now on checked too, as they are read (runtime/romfs_sums.h; NULL: no more)
+struct RomfsCheck;
+void romfs_build_check(struct RomfsCheck *c);
+
 // Bytes of file data under dir (the image is about this plus its tables).
 uint64_t romfs_dir_bytes(const char *dir);
 
