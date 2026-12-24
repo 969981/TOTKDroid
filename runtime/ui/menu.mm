@@ -469,6 +469,9 @@ static void init(void) {
         break;
     }
 #endif
+    // (Android has none of the files above: the touch controls' letters came out of ImGui's 13 px bitmap font, enlarged
+    // to a button's size - blurred, #167. The menu's own faces instead, with the menu language's letters)
+    if (!g_font && g_menu_font && g_menu_font_big) g_font = g_menu_font, g_font_big = g_menu_font_big;
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;

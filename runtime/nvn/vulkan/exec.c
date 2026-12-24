@@ -5186,7 +5186,12 @@ static int pipe_keep(void) {
         // the camera turned, their draws skipped meanwhile: Lookout Landing, 6 minutes walking, 34,678 skipped draws
         // and 10 eviction rounds at 1500 against 22,291 and none at 3800, for +9% memory mappings (12,755) and +234 MB,
         // Pixel 9 Pro, 2026-11-27)
-        keep = e ? atoi(e) : g_vk.props.vendorID == 0x13B5 && !vk_low_ram() ? 3800
+        // (RAM saving chosen by hand on a phone with 8 GB or more: 3800 too - #224's G68 (7516 MB) and #88's (11240 MB)
+        // stayed at 1500 and destroyed 8742 and 5229 pipelines in their first 20 rounds of this, one every 10 s, the
+        // ground among what was skipped meanwhile)
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        keep = e ? atoi(e) : g_vk.props.vendorID == 0x13B5 && (!vk_low_ram() || total_mb >= 7000) ? 3800
                            : (g_vk.props.vendorID != 0x5143 || vk_low_ram()) ? 1500 : 0;
         if (keep > 0) LOG("[vk] pipelines kept: at most %d (the least recently used ones destroyed)\n", keep);
     }
@@ -8872,7 +8877,7 @@ static uint64_t ga_res_alloc(uint64_t len) {
     len = (len + 255) & ~255ull;
     if (ga_res_top + len <= cap) { uint64_t off = ga_res_top; ga_res_top += len; return off; }
     for (int i = 0; i < ga_nres; i++)  // (out of room: the spare learned windows let go - a miss there learns it again)
-        if (ga_res[i].live && ga_res[i].spare) ga_res[i].live = false, ga_res[i].dead_seq = vk_pending_seq();
+        if (ga_res[i].live && ga_res[i].spare && !ga_res[i].stored) ga_res[i].live = false, ga_res[i].dead_seq = vk_pending_seq();
     gres_reclaim();
     uint64_t at = 0;
     for (;;) {  // (first fit: the slots in use sorted by place, a gap before each)
@@ -8893,8 +8898,9 @@ static uint64_t ga_res_alloc(uint64_t len) {
     }
 }
 
-// The live resident entry covering heap [lo, hi); create: else a new one for it (and any it overlaps)
-static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
+// The live resident entry covering heap [lo, hi); create: else a new one for it (and any it overlaps). fresh: those hold
+// only what the CPU wrote (gl_join's) - the new slot takes it from guest memory, no copy on the GPU
+static GaRes *gres_get_(uint64_t lo, uint64_t hi, bool create, bool fresh) {
     for (int i = 0; i < ga_nres; i++)
         if (ga_res[i].live && ga_res[i].lo <= lo && hi <= ga_res[i].hi) return &ga_res[i];
     if (!create) return NULL;
@@ -8911,7 +8917,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             if (e->hi > uhi) { uhi = e->hi; grew = true; }
         }
     }
-    if (no && in_pass) return NULL;  // (merging copies slot to slot: not inside a render pass - the draw is recorded
+    if (no && in_pass && !fresh) return NULL;  // (merging copies slot to slot: not inside a render pass - the draw is recorded
                                      // in it right after, so it takes the plain copies this time)
     uint64_t len = uhi - ulo;
     int slot = -1;
@@ -8928,6 +8934,9 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
         if (slot >= 0 && slot == ga_nres - 1 && !ga_res[slot].shadow) ga_nres--;  // (the index taken back)
         return NULL;
     }
+    // (ga_res_alloc out of room reclaims, and that takes trailing free indexes back - this one too, still empty: the slot
+    // was then filled past the count, where nothing looks)
+    if (slot >= ga_nres) ga_nres = slot + 1;
     GaRes *n = &ga_res[slot];
     gres_gen++;
     uint8_t *shadow = malloc(len);
@@ -8939,7 +8948,9 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     memcpy(shadow, g, len);
     memcpy(ga_ptr + n->off, shadow, len);  // (a new slot: nothing on the GPU uses it yet; the same bytes as the shadow)
     ga_wrote(n->off, len);
-    if (no) {  // the overlapped slots may hold the GPU's results: into the new one, in GPU order
+    if (no && fresh) {
+        for (int k = 0; k < no; k++) ga_res[over[k]].live = false, ga_res[over[k]].dead_seq = vk_pending_seq();
+    } else if (no) {  // the overlapped slots may hold the GPU's results: into the new one, in GPU order
         VkCommandBuffer cb = vk_cmd();
         vk_full_barrier(cb);
         for (int k = 0; k < no; k++) {
@@ -8970,6 +8981,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     }
     return n;
 }
+static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) { return gres_get_(lo, hi, create, false); }
 
 // Vertices in a range a shader stores to (copy mode): bound in the arena's resident slot itself. The vertex cache never
 // holds pages the GPU writes (vcache_lookup: e->gpu), so those draws copied the stream from guest memory per draw - where
@@ -9023,6 +9035,41 @@ static bool gres_vertex(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
 static GcRange gl_learned[GL_MAX];
 static int gl_n;
 
+// Learned windows side by side made one, up to GL_JOIN: each takes an entry of the list above and of every draw's table
+// (GMAP_MAX, 48 with the draw's own), and the game's data runs on through many - in six players' logs 16-85% of the
+// learns were windows pushed out and missed again, their loads zero meanwhile (#224: the ground of the Depths gone).
+// Replayed with this: 4053 learns -> 358 (#201), 790 -> 235 (#122), 232 -> 75 (#224), for ~9 -> ~13 MB compared a
+// frame. Only windows no shader stores into: the CPU's bytes alone, so the joined slot is filled from guest memory.
+// LARECOMP_GL_JOIN=<KB> (0: off), LARECOMP_AB=<frames>:gljoin
+static GaRes *gl_join(GaRes *in) {
+    static long cap = -1;
+    if (cap < 0) { const char *e = getenv("LARECOMP_GL_JOIN"); cap = e ? atol(e) : 640; }
+    if (cap <= 0 || !in->learned || in->stored || AB("gljoin") == 0) return in;
+    uint64_t lo = in->lo, hi = in->hi;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (int i = 0; i < gl_n && !grew; i++) {
+            const GcRange *g = &gl_learned[i];
+            if (g->hi != lo && g->lo != hi) continue;
+            uint64_t ulo = g->lo < lo ? g->lo : lo, uhi = g->hi > hi ? g->hi : hi;
+            if (uhi - ulo > (uint64_t)cap << 10) continue;
+            for (int k = 0; k < ga_nres; k++) {  // (still the slot the list means)
+                const GaRes *e = &ga_res[k];
+                if (e->live && e->learned && !e->stored && e->lo == g->lo && e->hi == g->hi) { lo = ulo, hi = uhi, grew = true; break; }
+            }
+        }
+    }
+    if (lo == in->lo && hi == in->hi) return in;
+    GaRes *n = gres_get_(lo, hi, true, true);
+    if (!n) return in;  // (no room: as they were)
+    n->learned = true;
+    int m = 0;
+    for (int i = 0; i < gl_n; i++)  // (their places in the list free: the joined one goes in as the newest)
+        if (gl_learned[i].lo < n->lo || gl_learned[i].hi > n->hi) gl_learned[m++] = gl_learned[i];
+    gl_n = m;
+    return n;
+}
+
 static void gres_learn(uint32_t off) {
     for (int i = 0; i < gl_n; i++)
         if (gl_learned[i].lo <= off && off < gl_learned[i].hi) {
@@ -9051,6 +9098,7 @@ static void gres_learn(uint32_t off) {
         if (hi <= lo || !(in = gres_get(lo, hi, true))) return;
         in->learned = true;
     }
+    in = gl_join(in);
     if (gl_n == GL_MAX) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
         for (int i = 0; i < ga_nres; i++) {
             GaRes *e = &ga_res[i];
