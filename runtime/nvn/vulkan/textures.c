@@ -697,6 +697,11 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
     return 0;
 }
 
+// Block-compressed textures keep the guest's size at any internal resolution. TOTK compresses a 1920x1080 picture to BC1
+// on the GPU as a Lightroot is activated, a texel a block; that BC1 followed the scale (1280x720 at 50 %), and the
+// guest's 480x270 blocks were copied into a 320x180 shadow image: past its memory, the device lost (Mali-G68).
+static bool tex_in_blocks(const NvnTexture *t) { return t->layout.fmt && (t->layout.fmt->bw > 1 || t->layout.fmt->bh > 1); }
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     b->scalable = b->rs_group != RS_NONE;
@@ -1320,7 +1325,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     }
     vk_collect_dead();
     b = calloc(1, sizeof *b);
-    b->rs_group = tex_scale_group(t);
+    b->rs_group = tex_in_blocks(t) ? RS_NONE : tex_scale_group(t);
     create_image(t, b);
     t->backend = b;
     live_add(t, b);
@@ -2479,7 +2484,7 @@ uint8_t vk_texture_scale_group(NvnTexture *t) { return tex_backend(t)->rs_group;
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
     TexBackend *b = tex_backend(t);
     uint8_t g = tex_backend(like)->rs_group;
-    if (b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
+    if (b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1 || tex_in_blocks(t)) return;  // (a group stays)
     b->rs_group = g;
     destroy_image(b);
     create_image(t, b);
@@ -2718,6 +2723,8 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
 // up (Mali-G925, 2026-11-03). Such draws go to a shadow image in the view's format at the block grid instead; before
 // the texture is next read (a pass that doesn't draw into it, a dispatch, a copy, the present) the blocks drawn come
 // back to the CPU (one wait on the GPU each time) and are decoded into the image.
+// On a GPU with BC the image holds the blocks themselves, and the shadow's are copied into it on the GPU. (Attached
+// itself, as it was before, its pass was begun at its size in texels - 1920x1080 over 480x270 blocks.)
 typedef struct BcShadow {
     TexBackend img;      // level lv holds bc_blocks() of the texture's level lv (wider when that isn't a power of two)
     uint32_t bsize;      // bytes a block
@@ -2774,6 +2781,11 @@ static void bc_shadow_fill(NvnTexture *t, TexBackend *b, BcShadow *s, const BcSh
         for (uint32_t lv = 0; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
             uint32_t d = is3d ? l.d : 1, row = l.wb * s->bsize;
+            if (l.wb > bc_blocks(b->width, lv) || l.hb > bc_blocks(b->height, lv) || d > level_slices(b, lv)) {
+                static int nlog;  // (an image smaller than the guest's: half-size textures)
+                if (nlog++ < 4) LOG("[vk] BC %ux%u level %u: %ux%u blocks past its shadow, not copied\n", t->width, t->height, lv, l.wb, l.hb);
+                continue;
+            }
             VkSpan sp = vk_transient((uint64_t)row * l.hb * d, 16);
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (t->flags & 0x50)  // (linear: rows t->stride apart with flag 0x10, packed with 0x40 - upload_texture)
@@ -2834,8 +2846,8 @@ static BcShadow *bc_shadow_create(NvnTexture *t, TexBackend *b, VkFormat vf, uin
     }
     b->bc_shadow = s;
     static int nlog;
-    if (nlog++ < 8) LOG("[vk] BC texture %ux%ux%u (nvn %#x) drawn into as %d: blocks decoded after the draws\n",
-                        t->width, t->height, t->depth, t->format, vf);
+    if (nlog++ < 8) LOG("[vk] BC texture %ux%ux%u (nvn %#x) drawn into as %d: blocks %s after the draws\n",
+                        t->width, t->height, t->depth, t->format, vf, b->bc_vf ? "decoded" : "copied");
     return s;
 }
 
@@ -2844,7 +2856,7 @@ static VkFormat bc_shadow_format(const NvnTexture *t, const NvnTextureView *v) {
     const TexBackend *b = t->backend;
     static int off = -1;  // (LARECOMP_NO_BC_SHADOW=1: none - the draws land in the decoded texels, as before)
     if (off < 0) off = getenv("LARECOMP_NO_BC_SHADOW") != NULL;
-    if (off || !b || !b->bc_vf || !v || !(v->setmask & 4) || b->samples > 1) return VK_FORMAT_UNDEFINED;
+    if (off || !b || (!b->bc_vf && (!is_bc(b->format) || b->skip)) || !v || !(v->setmask & 4) || b->samples > 1) return VK_FORMAT_UNDEFINED;
     const FormatInfo *bf = t->layout.fmt, *vfi = nvn_format_info(v->format);
     if (!bf || !vfi || bf->bw != 4 || bf->bh != 4 || vfi->bw != 1 || vfi->bh != 1 || vfi->bpb != bf->bpb) return VK_FORMAT_UNDEFINED;
     uint32_t lv = v->setmask & 1 ? v->base_level : 0;
@@ -2887,6 +2899,28 @@ static void bc_shadow_resolve(TexBackend *b) {
     if (!rg) {
         LOG("[vk] BC %ux%ux%u: no memory to decode its shadow\n", b->width, b->height, b->depth);
         memset(s->drawn, 0, nslices);  // (what was drawn is lost; the shadow stays usable)
+        s->dirty = false;
+        return;
+    }
+    if (!b->bc_vf) {  // (the image is BC: a texel of the shadow is a block of it, copied on the GPU)
+        VkImageCopy *c = (VkImageCopy *)malloc(nslices * sizeof *c);
+        for (uint32_t lv = 0; c && lv < nlv; lv++)
+            for (uint32_t z = 0; z < level_slices(b, lv); z++) {
+                if (!s->drawn[s->first[lv] + z]) continue;
+                VkImageSubresourceLayers sr = {VK_IMAGE_ASPECT_COLOR_BIT, lv, is3d ? 0 : z, 1};
+                VkOffset3D o = {0, 0, is3d ? (int32_t)z : 0};
+                c[n++] = (VkImageCopy){.srcSubresource = sr, .srcOffset = o, .dstSubresource = sr, .dstOffset = o,
+                                       .extent = {bc_blocks(b->width, lv), bc_blocks(b->height, lv), 1}};
+            }
+        if (n) {
+            VkCommandBuffer cb = vk_cmd();
+            vk_full_barrier(cb);
+            vkCmdCopyImage(cb, s->img.image, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, n, c);
+            vk_full_barrier(cb);
+        }
+        free(c);
+        free(rg);
+        memset(s->drawn, 0, nslices);
         s->dirty = false;
         return;
     }

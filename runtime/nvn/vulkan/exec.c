@@ -1320,6 +1320,12 @@ static char dl_ring[DL_N][128];
 static uint64_t dl_seq[DL_N];
 static unsigned dl_n;
 static int dl_on = -1;
+static bool dl_each(void) {  // (LARECOMP_VK_DEVLOST_TRACE=2, from frame LARECOMP_VK_DEVLOST_FROM on)
+    static long from = -1;
+    if (dl_on != 2) return false;
+    if (from < 0) from = getenv("LARECOMP_VK_DEVLOST_FROM") ? atol(getenv("LARECOMP_VK_DEVLOST_FROM")) : 0;
+    return (long)renderer_present_count() >= from;
+}
 static void dl_note(const char *fmt, ...) {
     if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : g_vk.props.vendorID == 0x13B5;
     if (!dl_on) return;
@@ -3589,7 +3595,7 @@ static void begin_pass(void) {
             renderer_submit();
     }
 #endif
-    if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
+    if (dl_each()) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(st.rt.color, st.rt.cview, st.rt.has_cview, st.rt.ncolor);  // (BC textures drawn into before: decoded, unless this pass draws on)
 #endif
@@ -3690,7 +3696,7 @@ static void begin_pass(void) {
         TexBackend *b = t->backend;
         if (!v) continue;
 #ifdef __ANDROID__
-        if (!bc_shadow && tex_blocks(b)) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
+        if (!bc_shadow && (tex_blocks(b) || (b->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->format <= VK_FORMAT_BC7_SRGB_BLOCK))) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
             static int nlog;
             if (nlog++ < 4) LOG("[vk] target %ux%u (nvn %#x) kept as blocks (vk %d), no shadow: not drawn\n", t->width, t->height,
                                 t->format, b->format);
@@ -12073,7 +12079,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
         }
     }
-    if (dl_on == 2) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
+    if (dl_each()) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
         NvnTexture *t0 = pr->fi && pr->fi->ntex ? shader_texture_object(1, &pr->fi->tex[0]) : NULL;
         dl_note("  draw fs %016llx vs %llx %s%u x%u, %d tex, first %ux%u f%#x", (unsigned long long)g_cur_fs_hash,
                 (unsigned long long)pr->code[0], use_index ? "i" : "v", use_index ? icount : count, inst,
@@ -12574,7 +12580,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);
 #endif
-    if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each copy its own submission, waited on)
+    if (dl_each()) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each copy its own submission, waited on)
     gp_mark(vk_cmd(), "copy texture %ux%u -> %ux%u", st_->width, st_->height, dt->width, dt->height);
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
