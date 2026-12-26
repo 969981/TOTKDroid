@@ -1320,6 +1320,12 @@ static char dl_ring[DL_N][128];
 static uint64_t dl_seq[DL_N];
 static unsigned dl_n;
 static int dl_on = -1;
+static bool dl_each(void) {  // (LARECOMP_VK_DEVLOST_TRACE=2, from frame LARECOMP_VK_DEVLOST_FROM on)
+    static long from = -1;
+    if (dl_on != 2) return false;
+    if (from < 0) from = getenv("LARECOMP_VK_DEVLOST_FROM") ? atol(getenv("LARECOMP_VK_DEVLOST_FROM")) : 0;
+    return (long)renderer_present_count() >= from;
+}
 static void dl_note(const char *fmt, ...) {
     if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : g_vk.props.vendorID == 0x13B5;
     if (!dl_on) return;
@@ -3589,7 +3595,7 @@ static void begin_pass(void) {
             renderer_submit();
     }
 #endif
-    if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
+    if (dl_each()) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(st.rt.color, st.rt.cview, st.rt.has_cview, st.rt.ncolor);  // (BC textures drawn into before: decoded, unless this pass draws on)
 #endif
@@ -3690,7 +3696,7 @@ static void begin_pass(void) {
         TexBackend *b = t->backend;
         if (!v) continue;
 #ifdef __ANDROID__
-        if (!bc_shadow && tex_blocks(b)) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
+        if (!bc_shadow && (tex_blocks(b) || (b->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->format <= VK_FORMAT_BC7_SRGB_BLOCK))) {  // (kept as blocks and no shadow image: a compressed image is no attachment)
             static int nlog;
             if (nlog++ < 4) LOG("[vk] target %ux%u (nvn %#x) kept as blocks (vk %d), no shadow: not drawn\n", t->width, t->height,
                                 t->format, b->format);
@@ -9031,20 +9037,37 @@ static bool gres_vertex(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
 // were missed - read as zeros - and learned again: in Mali players' logs of 30-45 minutes 1070-2189 learns of 142-206
 // ranges (#121 #122 #125 #126; with 32, 201-391 by the same order). Not 48: each window is compared once a frame
 // (gres_sync), ~9 MB in all with 32 and ~13 with 48. A miss in a learned range makes it the newest again.
-#define GL_MAX 32
+#define GL_MAX 44
 static GcRange gl_learned[GL_MAX];
 static int gl_n;
+// How many are kept: 40 (32 before) of the table's 48, the draw's own ranges first (gres_prepare leaves out what doesn't
+// fit). The Depths go through ~50 areas in 15 minutes (#243, a Mali-G68): at 32, 223 of 414 learns were windows
+// pushed out before; at 40, with GL_JOIN's 1 MB, 34 of 209 (its log replayed: tools/test_learned_ranges.py <log>).
+// On a Mali-G68 (Depths, same walk): 84-92% fewer reads lost, no change in fps. LARECOMP_GL_MAX=<n>,
+// LARECOMP_AB=<frames>:glmax (side 0: 32 windows, joined up to 640 KB, as before)
+static int gl_max(void) {
+    static int n = 0;
+    if (!n) {
+        const char *e = getenv("LARECOMP_GL_MAX");
+        n = e ? atoi(e) : 40;
+        if (n < 1) n = 1;
+        if (n > GL_MAX) n = GL_MAX;
+    }
+    return AB("glmax") == 0 && n > 32 ? 32 : n;
+}
 
 // Learned windows side by side made one, up to GL_JOIN: each takes an entry of the list above and of every draw's table
 // (GMAP_MAX, 48 with the draw's own), and the game's data runs on through many - in six players' logs 16-85% of the
 // learns were windows pushed out and missed again, their loads zero meanwhile (#224: the ground of the Depths gone).
-// Replayed with this: 4053 learns -> 358 (#201), 790 -> 235 (#122), 232 -> 75 (#224), for ~9 -> ~13 MB compared a
-// frame. Only windows no shader stores into: the CPU's bytes alone, so the joined slot is filled from guest memory.
+// Replayed with this at 640 KB: 4053 learns -> 358 (#201), 790 -> 235 (#122), 232 -> 75 (#224), for ~9 -> ~13 MB
+// compared a frame; at 1 MB and 40 windows (#243) ~20 MB. Only windows no shader stores into: the CPU's bytes alone, so the
+// joined slot is filled from guest memory.
 // LARECOMP_GL_JOIN=<KB> (0: off), LARECOMP_AB=<frames>:gljoin
 static GaRes *gl_join(GaRes *in) {
     static long cap = -1;
-    if (cap < 0) { const char *e = getenv("LARECOMP_GL_JOIN"); cap = e ? atol(e) : 640; }
+    if (cap < 0) { const char *e = getenv("LARECOMP_GL_JOIN"); cap = e ? atol(e) : 1024; }
     if (cap <= 0 || !in->learned || in->stored || AB("gljoin") == 0) return in;
+    long most = AB("glmax") == 0 && cap > 640 ? 640 : cap;
     uint64_t lo = in->lo, hi = in->hi;
     for (bool grew = true; grew;) {
         grew = false;
@@ -9052,7 +9075,7 @@ static GaRes *gl_join(GaRes *in) {
             const GcRange *g = &gl_learned[i];
             if (g->hi != lo && g->lo != hi) continue;
             uint64_t ulo = g->lo < lo ? g->lo : lo, uhi = g->hi > hi ? g->hi : hi;
-            if (uhi - ulo > (uint64_t)cap << 10) continue;
+            if (uhi - ulo > (uint64_t)most << 10) continue;
             for (int k = 0; k < ga_nres; k++) {  // (still the slot the list means)
                 const GaRes *e = &ga_res[k];
                 if (e->live && e->learned && !e->stored && e->lo == g->lo && e->hi == g->hi) { lo = ulo, hi = uhi, grew = true; break; }
@@ -9099,7 +9122,7 @@ static void gres_learn(uint32_t off) {
         in->learned = true;
     }
     in = gl_join(in);
-    if (gl_n == GL_MAX) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
+    while (gl_n >= gl_max()) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
         for (int i = 0; i < ga_nres; i++) {
             GaRes *e = &ga_res[i];
             if (e->live && e->learned && !e->stored && e->lo == gl_learned[0].lo && e->hi == gl_learned[0].hi) e->spare = true;
@@ -9181,8 +9204,13 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
         }
     }
     if (maxwell_gmem_miss_log) {  // the accesses outside the tables lately: learned (and logged with LARECOMP_GMISS)
+        // Each 4 frames (30 before): the log holds the first 64 misses, nearly always of one place, so a look finds one
+        // window (1 the median, 3 the most, of 312 looks in #243's log) - an area with ten of them missing took ten
+        // looks, ~18 s at 17 fps, its ground gone meanwhile. LARECOMP_GMISS_EVERY=<frames>, LARECOMP_AB=<n>:gmiss (side 0: 30)
         static uint64_t calls, last_frame;
-        if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
+        static int every = 0;
+        if (!every) { const char *e = getenv("LARECOMP_GMISS_EVERY"); every = e && atoi(e) > 0 ? atoi(e) : 4; }
+        if (++calls % 256 == 0 && renderer_present_count() - last_frame >= (uint64_t)(AB("gmiss") == 0 ? 30 : every)) {
             last_frame = renderer_present_count();
             static int logit = -1;
             if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
@@ -12073,7 +12101,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     (unsigned long long)g_cur_fs_hash, (unsigned long long)renderer_present_count());
         }
     }
-    if (dl_on == 2) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
+    if (dl_each()) {  // (LARECOMP_VK_DEVLOST_TRACE=2: which draws the pass that hung had - the Lightroots, #214)
         NvnTexture *t0 = pr->fi && pr->fi->ntex ? shader_texture_object(1, &pr->fi->tex[0]) : NULL;
         dl_note("  draw fs %016llx vs %llx %s%u x%u, %d tex, first %ux%u f%#x", (unsigned long long)g_cur_fs_hash,
                 (unsigned long long)pr->code[0], use_index ? "i" : "v", use_index ? icount : count, inst,
@@ -12574,7 +12602,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);
 #endif
-    if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each copy its own submission, waited on)
+    if (dl_each()) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each copy its own submission, waited on)
     gp_mark(vk_cmd(), "copy texture %ux%u -> %ux%u", st_->width, st_->height, dt->width, dt->height);
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
