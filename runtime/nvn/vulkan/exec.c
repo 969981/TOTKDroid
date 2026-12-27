@@ -8661,9 +8661,12 @@ static void gcopy_retire(uint64_t done) {
 // memory once its submission is done (the game reads some of it as uniform buffers, vertices, textures), and to the
 // range's last-uploaded copy, so that isn't taken for the CPU's write.
 typedef struct { uint64_t lo, hi; bool store, learned; } GcRange;  // heap offsets, 256-aligned; learned: gres_learn
-#define GA_SIZE (128ull << 20)  // (the minimum maxStorageBufferRange)
-#define GA_RES (48ull << 20)    // [0, GA_RES): resident slots; the rest: the ring
+#define GA_MIN (128ull << 20)   // (the minimum maxStorageBufferRange)
+#define GA_RES_MIN (48ull << 20)
 #define GA_SEG (8ull << 20)
+#define GA_BIG (192ull << 20)   // (gres_init: where the GPU's storage buffers reach that far and there is RAM)
+// [0, ga_res_size): resident slots; the rest, 80 MB either way: the ring
+static uint64_t ga_size = GA_MIN, ga_res_size = GA_RES_MIN;
 #define GA_NRES 512
 typedef struct {
     uint64_t lo, hi, off, checked;
@@ -8674,13 +8677,14 @@ typedef struct {
     bool learned, stored;  // (made by gres_learn; a shader has stored into it: never let go)
     bool spare;            // (a learned window out of gl_learned: let go when the space runs out - ga_res_alloc)
     uint64_t dead_seq;     // (let go: its space reusable once that submission is done - ga_free)
+    uint32_t gen;          // (gres_sync: the page write tracking's generation at its last look; 0: none yet)
 } GaRes;
 static GaRes ga_res[GA_NRES];
 static int ga_nres;
 static VkBuffer ga_buf;
 static VmaAllocation ga_mem;
 static uint8_t *ga_ptr;
-static uint64_t ga_res_top, ga_head = GA_RES, ga_seg_seq[GA_SIZE / GA_SEG];
+static uint64_t ga_res_top, ga_head = GA_RES_MIN, ga_seg_seq[GA_BIG / GA_SEG];
 static int gres_state = -1;
 static uint64_t gres_gen;  // (bumped when resident slots are made, merged, let go or reset: gcopy_prepare's memo)
 static uint64_t stat_gres_res, stat_gres_sync;  // (resident ranges used, CPU-changed bytes uploaded)
@@ -8725,8 +8729,20 @@ static bool gres_init(void) {
     if (gres_state >= 0) return gres_state;
     gres_state = 0;
     if (getenv("LARECOMP_VK_NO_GRES")) return false;
-    if (g_vk.props.limits.maxStorageBufferRange < GA_SIZE) return false;
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GA_SIZE,
+    if (g_vk.props.limits.maxStorageBufferRange < GA_MIN) return false;
+    {   // More room for what the shaders reach by pointer (gres_learn; Mali's storage buffers go up to 2 GB, Turnip's to
+        // 128 MB), RAM saving on or not where the RAM is 8 GB. LARECOMP_GA_MB=128: the small one everywhere
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        const char *e = getenv("LARECOMP_GA_MB");
+        if (g_vk.props.limits.maxStorageBufferRange >= GA_BIG &&
+            (e ? atoi(e) >= (int)(GA_BIG >> 20) : !vk_low_ram() || total_mb >= 7000)) {
+            ga_size = GA_BIG;
+            ga_res_size = GA_BIG - (GA_MIN - GA_RES_MIN);
+        }
+        ga_head = ga_res_size;
+    }
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ga_size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT};  // (gres_vertex: vertices, and indices through vcache_lookup)
@@ -8755,7 +8771,7 @@ static bool gres_init(void) {
     vmaGetMemoryTypeProperties(g_vk.vma, inf.memoryType, &mf);
     ga_noncoherent = !(mf & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     LOG("[vk] global memory arena: %llu MB (what shaders store stays on the GPU), memory type %u (flags 0x%x%s)\n",
-        (unsigned long long)(GA_SIZE >> 20), inf.memoryType, (unsigned)mf, ga_noncoherent ? ": flushed and invalidated" : "");
+        (unsigned long long)(ga_size >> 20), inf.memoryType, (unsigned)mf, ga_noncoherent ? ": flushed and invalidated" : "");
     return true;
 }
 
@@ -8763,9 +8779,9 @@ static bool gres_init(void) {
 static uint64_t ga_ring(uint64_t size) {
     size = (size + 255) & ~255ull;
     if (size > GA_SEG) return ~0ull;
-    if (ga_head / GA_SEG != (ga_head + size - 1) / GA_SEG || ga_head + size > GA_SIZE - 4096) {  // (the last 4 KB: GMISS)
+    if (ga_head / GA_SEG != (ga_head + size - 1) / GA_SEG || ga_head + size > ga_size - 4096) {  // (the last 4 KB: GMISS)
         ga_head = (ga_head / GA_SEG + 1) * GA_SEG;
-        if (ga_head >= GA_SIZE) ga_head = GA_RES;
+        if (ga_head >= ga_size) ga_head = ga_res_size;
         uint64_t q = ga_seg_seq[ga_head / GA_SEG];
         if (q >= vk_pending_seq()) return ~0ull;
         if (q) vk_wait_seq(q);  // (the segment's last readers done)
@@ -8780,14 +8796,55 @@ static uint64_t ga_ring(uint64_t size) {
 // submission: once per frame - its first submission using the range - before any of its uses; once per submission
 // compared the learned ranges, hundreds of KB, ~6 times a frame with the chunked submissions: memcmp was ~8% of
 // the render thread)
+// A learned window (only the CPU writes it) compares just the pages the OS saw written since its last look: whole, the
+// ~40 MB of windows an hour in the Depths reaches would be read twice each frame. The generation is taken before the
+// bytes: a write that lands meanwhile is the next look's. LARECOMP_GL_TRACK=0, LARECOMP_AB=<frames>:gltrack: whole again
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+static bool gres_page_clean(uint64_t heap_off, uint32_t since);  // (below the page tables: not written since)
+static uint64_t stat_gres_cmp, stat_gres_bound;  // (bytes compared; plain copies without the learned windows)
+static bool gl_track(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_GL_TRACK") || atoi(getenv("LARECOMP_GL_TRACK")) != 0;
+    return on && AB("gltrack") != 0;
+}
+// (LARECOMP_GL_TRACK_CHECK=1, a test: the pages said unwritten compared all the same. One that differs is asked again: a
+// write that landed since the question isn't a miss)
+static void gl_track_check(const GaRes *e, uint32_t since) {
+    static int on = -1;
+    static uint64_t pages, late, missed;
+    if (on < 0) on = getenv("LARECOMP_GL_TRACK_CHECK") != NULL;
+    if (!on) return;
+    for (uint64_t b = (4096 - (e->lo & 4095)) & 4095; b + 4096 <= e->hi - e->lo; b += 4096) {
+        if (!gres_page_clean(e->lo + b, since)) continue;
+        if (!(++pages & 0x3fffff))
+            LOG("[gltrack] %llu clean pages compared, %llu written meanwhile, %llu missed\n", (unsigned long long)pages,
+                (unsigned long long)late, (unsigned long long)missed);
+        if (!memcmp((const void *)(uintptr_t)(HEAP_BASE + e->lo + b), e->shadow + b, 4096)) continue;
+        uint32_t now;
+        if (vk_pages_changed(HEAP_BASE + e->lo + b, 4096, e->gen, &now) != 0) late++;
+        else if (missed++ < 20) LOG("[gltrack] MISSED: heap +%llx differs, not seen written\n", (unsigned long long)(e->lo + b));
+    }
+}
 static void gres_sync(GaRes *e) {
     uint64_t pend = vk_pending_seq(), frame = renderer_present_count() + 1;
     if (e->checked == frame) return;
     e->checked = frame;
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + e->lo);
     uint64_t len = e->hi - e->lo;
+    uint32_t since = 0;  // (0: every page compared)
+    if (e->learned && !e->stored && gl_track()) {
+        uint32_t now = 0;
+        int ch = vk_pages_changed(HEAP_BASE + e->lo, len, e->gen, &now);
+        if (ch >= 0) {
+            since = e->gen, e->gen = now;
+            if (since) gl_track_check(e, since);
+            if (!ch && since) return;
+        } else e->gen = 0;
+    } else e->gen = 0;
     VkCommandBuffer barrier_cb = VK_NULL_HANDLE;
     for (uint64_t b = 0; b < len;) {
+        if (since && gres_page_clean(e->lo + b, since)) { b += 4096 - ((e->lo + b) & 4095); continue; }
+        stat_gres_cmp += 256;
         // Learned ranges are usually unchanged. Compare a page at once while retaining
         // 256-byte copy and writeback ownership for pages with any differences.
         if (resident_lookup_cache_on() && !(b & 4095) && len - b >= 4096 && !memcmp(g + b, e->shadow + b, 4096)) {
@@ -8879,7 +8936,7 @@ static void gres_reclaim(void) {
 // (live, or dead but not reclaimed yet) - ~0 when none
 static uint64_t ga_res_alloc(uint64_t len) {
     static uint64_t cap;  // (LARECOMP_GA_RES_MB=<n>, a test: a smaller resident part, to see it reused)
-    if (!cap) { const char *e = getenv("LARECOMP_GA_RES_MB"); cap = e && atoi(e) > 0 && ((uint64_t)atoi(e) << 20) < GA_RES ? (uint64_t)atoi(e) << 20 : GA_RES; }
+    if (!cap) { const char *e = getenv("LARECOMP_GA_RES_MB"); cap = e && atoi(e) > 0 && ((uint64_t)atoi(e) << 20) < ga_res_size ? (uint64_t)atoi(e) << 20 : ga_res_size; }
     len = (len + 255) & ~255ull;
     if (ga_res_top + len <= cap) { uint64_t off = ga_res_top; ga_res_top += len; return off; }
     for (int i = 0; i < ga_nres; i++)  // (out of room: the spare learned windows let go - a miss there learns it again)
@@ -8936,7 +8993,7 @@ static GaRes *gres_get_(uint64_t lo, uint64_t hi, bool create, bool fresh) {
     if (at == ~0ull) {
         static int told;
         if (!told++) LOG("[vk] global memory arena: its resident part is full (%d slots, %.1f of %llu MB in use)\n", ga_nres,
-                         ga_res_top / 1048576.0, (unsigned long long)(GA_RES >> 20));
+                         ga_res_top / 1048576.0, (unsigned long long)(ga_res_size >> 20));
         if (slot >= 0 && slot == ga_nres - 1 && !ga_res[slot].shadow) ga_nres--;  // (the index taken back)
         return NULL;
     }
@@ -9006,7 +9063,7 @@ static bool gres_vertex(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
     GaRes *e = NULL;
     for (int i = 0; i < ga_nres && !e; i++)
         if (ga_res[i].live && ga_res[i].lo <= lo && lo < ga_res[i].hi && lo + size <= ga_res[i].hi + 256 &&
-            ga_res[i].off + (lo - ga_res[i].lo) + size <= GA_SIZE)
+            ga_res[i].off + (lo - ga_res[i].lo) + size <= ga_size)
             e = &ga_res[i];
     if (!e) {
         static int nlog;
@@ -9051,7 +9108,7 @@ static int gl_max(void) {
         const char *e = getenv("LARECOMP_GL_MAX");
         n = e ? atoi(e) : 40;
         if (n < 1) n = 1;
-        if (n > GL_MAX) n = GL_MAX;
+        if (n > GL_MAX - 1) n = GL_MAX - 1;  // (gres_learn: one more for a moment)
     }
     return AB("glmax") == 0 && n > 32 ? 32 : n;
 }
@@ -9093,6 +9150,63 @@ static GaRes *gl_join(GaRes *in) {
     return n;
 }
 
+// The list full: rather than the oldest forgotten, the two windows nearest each other made one with what lies between -
+// a table entry back, nothing lost. The oldest isn't the unused one: a window known is never missed again, so it aged out
+// in use, its loads were zero until learned again, and the next went for it - in 0.6.1's logs 70-88% of the learns were
+// of memory learned before (#122 #128 #253: a Mali-G925's Depths black 3.6 times a minute), of 39 MB in all there.
+// Their logs replayed (tools/test_learned_ranges.py): learned again 358-381 -> 0 (#128), 2662 -> 440 in 80 minutes
+// (#122). On a Mali-G68, the same Depths walk: 114M reads lost -> 8-13M, no change in fps (2026-12-27). Only across
+// windows of this kind: a slot shaders store into isn't the CPU's bytes. LARECOMP_GL_SQUEEZE=0, LARECOMP_AB=<frames>:glsqueeze: forgotten
+#define GL_SQUEEZE (4ull << 20)  // (the largest such window)
+static uint64_t gl_budget(void) { return ga_size > GA_MIN ? 48ull << 20 : 24ull << 20; }  // (all of them)
+static uint64_t gl_bytes(void) {
+    uint64_t n = 0;
+    for (int i = 0; i < gl_n; i++) n += gl_learned[i].hi - gl_learned[i].lo;
+    return n;
+}
+static bool gl_squeeze_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_GL_SQUEEZE") || atoi(getenv("LARECOMP_GL_SQUEEZE")) != 0;
+    return on && AB("glsqueeze") != 0;
+}
+static bool gl_squeeze(void) {
+    uint64_t room = gl_budget(), used = gl_bytes(), best = ~0ull, lo = 0, hi = 0;
+    if (used >= room) return false;
+    for (int i = 0; i < gl_n; i++) {
+        int k = -1;  // (the next one up)
+        for (int j = 0; j < gl_n; j++)
+            if (gl_learned[j].lo >= gl_learned[i].hi && (k < 0 || gl_learned[j].lo < gl_learned[k].lo)) k = j;
+        if (k < 0) continue;
+        uint64_t gap = gl_learned[k].lo - gl_learned[i].hi;
+        if (gap >= best || used + gap > room || gl_learned[k].hi - gl_learned[i].lo > GL_SQUEEZE) continue;
+        bool ours = true;
+        for (int q = 0; q < ga_nres && ours; q++) {
+            const GaRes *e = &ga_res[q];
+            if (e->live && e->hi > gl_learned[i].lo && e->lo < gl_learned[k].hi) ours = e->learned && !e->stored;
+        }
+        if (ours) best = gap, lo = gl_learned[i].lo, hi = gl_learned[k].hi;
+    }
+    if (best == ~0ull) return false;
+    GaRes *n = gres_get_(lo, hi, true, true);
+    if (!n) return false;  // (no room in the arena)
+    n->learned = true, n->spare = false;
+    int m = 0, at = 0;
+    for (int i = 0; i < gl_n; i++)  // (in the place of the newer of the two)
+        if (gl_learned[i].lo < n->lo || gl_learned[i].hi > n->hi) gl_learned[m++] = gl_learned[i];
+        else at = m;
+    memmove(gl_learned + at + 1, gl_learned + at, sizeof gl_learned[0] * (size_t)(m - at));
+    gl_learned[at] = (GcRange){n->lo, n->hi};
+    gl_n = m + 1;
+    return true;
+}
+static void gl_forget(void) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
+    for (int i = 0; i < ga_nres; i++) {
+        GaRes *e = &ga_res[i];
+        if (e->live && e->learned && !e->stored && e->lo == gl_learned[0].lo && e->hi == gl_learned[0].hi) e->spare = true;
+    }
+    memmove(gl_learned, gl_learned + 1, sizeof gl_learned[0] * (size_t)--gl_n);
+}
+
 static void gres_learn(uint32_t off) {
     for (int i = 0; i < gl_n; i++)
         if (gl_learned[i].lo <= off && off < gl_learned[i].hi) {
@@ -9122,16 +9236,17 @@ static void gres_learn(uint32_t off) {
         in->learned = true;
     }
     in = gl_join(in);
-    while (gl_n >= gl_max()) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
-        for (int i = 0; i < ga_nres; i++) {
-            GaRes *e = &ga_res[i];
-            if (e->live && e->learned && !e->stored && e->lo == gl_learned[0].lo && e->hi == gl_learned[0].hi) e->spare = true;
-        }
-        memmove(gl_learned, gl_learned + 1, sizeof gl_learned[0] * --gl_n);
+    GcRange got = {in->lo, in->hi};
+    if (gl_squeeze_on()) {
+        gl_learned[gl_n++] = got;  // (gl_max() < GL_MAX: room for one more)
+        while (gl_n > gl_max() || (gl_n > 1 && gl_bytes() > gl_budget()))
+            if (gl_n <= gl_max() || !gl_squeeze()) gl_forget();
+    } else {
+        while (gl_n >= gl_max()) gl_forget();
+        gl_learned[gl_n++] = got;
     }
-    gl_learned[gl_n++] = (GcRange){in->lo, in->hi};
     LOG("[vk] global memory: shaders reach heap %x outside their tables - %llx+%llx goes in every table\n", off,
-        (unsigned long long)in->lo, (unsigned long long)(in->hi - in->lo));
+        (unsigned long long)got.lo, (unsigned long long)(got.hi - got.lo));
 }
 
 // Load-only arena copies are immutable until their submission retires. Compare against that exact copy;
@@ -9194,12 +9309,13 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             last = renderer_present_count();
             int live = 0;
             for (int i = 0; i < ga_nres; i++) live += ga_res[i].live;
-            LOG("[gres] frame %llu: %d resident ranges (%d entries), %.1f of %llu MB, %d learned, %.1f KB synced; plain copies "
-                "instead: %llu no entry/space, %llu table full, %llu ring, %llu too big; %llu learned ranges left out\n",
-                (unsigned long long)last, live, ga_nres, ga_res_top / 1048576.0, (unsigned long long)(GA_RES >> 20), gl_n,
-                stat_gres_sync / 1024.0, (unsigned long long)stat_gres_fail[0], (unsigned long long)stat_gres_fail[1],
-                (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_fail[4]);
-            stat_gres_sync = 0;
+            LOG("[gres] frame %llu: %d resident ranges (%d entries), %.1f of %llu MB, %d learned (%.1f MB), %.1f KB synced, %.1f MB compared a frame; plain copies "
+                "instead: %llu no entry/space, %llu table full, %llu ring, %llu too big, %llu the bound ones only; %llu learned ranges left out\n",
+                (unsigned long long)last, live, ga_nres, ga_res_top / 1048576.0, (unsigned long long)(ga_res_size >> 20), gl_n,
+                gl_bytes() / 1048576.0, stat_gres_sync / 1024.0, stat_gres_cmp / 1048576.0 / 300, (unsigned long long)stat_gres_fail[0], (unsigned long long)stat_gres_fail[1],
+                (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_bound,
+                (unsigned long long)stat_gres_fail[4]);
+            stat_gres_sync = stat_gres_cmp = stat_gres_bound = 0;
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
         }
     }
@@ -9214,7 +9330,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             last_frame = renderer_present_count();
             static int logit = -1;
             if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
-            uint32_t *w = (uint32_t *)(ga_ptr + (uint64_t)GMISS_WORD * 4);
+            uint32_t *w = (uint32_t *)(ga_ptr + ga_size - 4096);
             ga_invalidate(w, 4096);
             uint32_t cnt = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
             if (cnt) {
@@ -9232,7 +9348,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
                 }
                 if (logit) LOG("[gmiss] frame %llu: %u accesses outside the tables, at:%s\n", (unsigned long long)last_frame, cnt, b);
                 w[0] = 0;
-                ga_wrote((uint64_t)GMISS_WORD * 4, 4);
+                ga_wrote(ga_size - 4096, 4);
             }
         }
     }
@@ -9306,13 +9422,13 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
     tab[GMAP_MAX * 4] = (uint32_t)n;
     memcpy(gmap_tab, tab, sizeof tab);
     gc_span = (VkSpan){.buf = ga_buf, .off = 0, .ptr = ga_ptr};
-    gc_size = GA_SIZE;
+    gc_size = ga_size;
     return true;
 }
 
 // The shaders' miss log (binding GMISS_BUFFER_INDEX): the arena's last 4 KB, else (no arena) a scratch buffer
 static VkDescriptorBufferInfo gmiss_info(void) {
-    if (gres_init()) return (VkDescriptorBufferInfo){ga_buf, (uint64_t)GMISS_WORD * 4, 4096};
+    if (gres_init()) return (VkDescriptorBufferInfo){ga_buf, ga_size - 4096, 4096};
     static const uint32_t zero[1024];
     VkSpan sp = vk_transient_copy(zero, sizeof zero, 256);
     return (VkDescriptorBufferInfo){sp.buf, sp.off, sizeof zero};
@@ -9331,7 +9447,7 @@ static void gres_reset(void) {
     memset(ga_res, 0, sizeof ga_res);
     ga_nres = 0;
     ga_res_top = 0;
-    ga_head = GA_RES;
+    ga_head = ga_res_size;
     ga_ndirty = 0;
     gl_n = 0;
     memset(ga_seg_seq, 0, sizeof ga_seg_seq);
@@ -9532,6 +9648,12 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
         }
     }
     if (m && gres_prepare(r, m, store)) return;  // (the arena: what shaders store stays on the GPU)
+    if (gl_n && total > (16ull << 20)) {  // (the learned windows, tens of MB, aren't copied for one draw: the bound ranges)
+        m = gcopy_ranges(stage_mask, store, r);
+        total = 0;
+        for (int i = 0; i < m; i++) total += (r[i].hi - r[i].lo + 255) & ~255ull;
+        stat_gres_bound++;
+    }
     memset(gmap_tab, 0, sizeof gmap_tab);
     gc_size = 0;
     if (!m || total > (64ull << 20)) return;  // (too much: those loads read zero, as without this)
@@ -9682,6 +9804,10 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
         if (vc_page_gen[p] > since) changed = 1;
     }
     return changed;
+}
+
+static bool gres_page_clean(uint64_t heap_off, uint32_t since) {  // (gres_sync, right after vk_pages_changed said 0 or 1)
+    return vc_page_gen[(heap_off + HEAP_BASE - VC_BASE) / VC_PAGE] <= since;
 }
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.

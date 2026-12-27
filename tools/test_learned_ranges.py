@@ -21,6 +21,8 @@ harness = """#include <assert.h>
 #define AB(what) ab_side
 #define LOG(...) learns++
 static int ab_side = -1, learns;
+#define GA_MIN (128ull << 20)
+static uint64_t ga_size = GA_MIN;
 typedef struct { uint64_t lo, hi; bool store, learned; } GcRange;
 typedef struct { uint64_t lo, hi; bool live, learned, stored, spare; } GaRes;
 static GaRes ga_res[4096];
@@ -48,9 +50,9 @@ static bool known(uint32_t off) {
     return false;
 }
 static void check(uint32_t off) {
-    assert(gl_n > 0 && gl_n <= gl_max() && known(off));
+    assert(gl_n > 0 && gl_n <= gl_max() && known(off) && gl_bytes() <= gl_budget());
     for (int i = 0; i < gl_n; i++) {
-        assert(gl_learned[i].lo < gl_learned[i].hi && gl_learned[i].hi - gl_learned[i].lo <= 1024u << 10);
+        assert(gl_learned[i].lo < gl_learned[i].hi && gl_learned[i].hi - gl_learned[i].lo <= GL_SQUEEZE);
         for (int k = 0; k < i; k++) assert(gl_learned[i].hi <= gl_learned[k].lo || gl_learned[k].hi <= gl_learned[i].lo);
     }
 }
@@ -60,6 +62,7 @@ static uint32_t next(void) { seed = seed * 1664525 + 1013904223; return seed >> 
 int main(int argc, char **argv) {
     if (argc > 1) {  // (addresses on stdin; =0: the limits before)
         ab_side = atoi(argv[1]);
+        if (argc > 2) ga_size = 192ull << 20;  // (the arena a Mali gets)
         unsigned off;
         int again = 0;
         static uint8_t seen[HEAP_MAX >> 16];
@@ -76,6 +79,7 @@ int main(int argc, char **argv) {
     }
     for (int round = 0; round < 64; round++) {
         reset();
+        ga_size = (round & 1 ? 192ull : 128ull) << 20;
         for (int i = 0; i < 4000; i++) {
             uint32_t off = 0xa000000u + next() % (round < 32 ? 24u << 20 : 512u << 20);
             gres_learn(off);
@@ -93,6 +97,22 @@ int main(int argc, char **argv) {
         count[ab_side] = learns;
     }
     assert(count[0] == 5 * 38 && count[1] == 38);
+    // 80 areas side by side with gaps, more than the list holds: joined over the gaps, none forgotten
+    reset(), ga_size = 192ull << 20;
+    for (int lap = 0; lap < 5; lap++)
+        for (uint32_t a = 0; a < 80; a++)
+            if (!known(0xa000000u + a * 0x90000u)) gres_learn(0xa000000u + a * 0x90000u), release_spares();
+    assert(learns == 80);
+    // ... but never over a slot shaders store into
+    reset();
+    for (uint32_t a = 0; a < 60; a++) {
+        GaRes *e = gres_get(0xa000000u + a * 0x90000u + 0x60000u, 0xa000000u + a * 0x90000u + 0x70000u, true);
+        e->stored = true;
+        gres_learn(0xa000000u + a * 0x90000u);
+        for (int i = 0; i < ga_nres; i++)
+            if (ga_res[i].stored) assert(ga_res[i].live && ga_res[i].hi - ga_res[i].lo == 0x10000 && !ga_res[i].learned);
+        release_spares();
+    }
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -105,5 +125,5 @@ with tempfile.TemporaryDirectory() as tmp:
     for log in sys.argv[1:]:
         misses = '\n'.join(re.findall(r'shaders reach heap ([0-9a-f]+) outside their tables', Path(log).read_text(errors='replace')))
         for side, name in (('0', 'before'), ('1', 'now')):
-            out = subprocess.run([str(exe), side], input=misses, text=True, capture_output=True, check=True).stdout
+            out = subprocess.run([str(exe), side, 'big'], input=misses, text=True, capture_output=True, check=True).stdout
             print(f'{Path(log).name} {name}: {out}', end='')
