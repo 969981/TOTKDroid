@@ -1750,7 +1750,7 @@ static bool bc_strip_diff_on(void) {
 
 static bool bc_strip_diff_eligible(const NvnTexture *t, const TexBackend *b, uint64_t total, bool linear) {
     (void)t;
-    if (!bc_strip_diff_on()) return false;
+    if (!bc_strip_diff_on() || !b->dynamic) return false;  // (dynamic: changed once already - not every texture's first upload)
     if (!b->bc_vf || b->bc_shadow || linear || b->gpu_owned || b->scalable || b->discarded) return false;
     if (b->depth != 1 || b->samples != 1 || b->tp > 0 || total < (512u << 10)) return false;
     return true;
@@ -1864,24 +1864,7 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
         strip_raw_cap = (size_t)max_dirty_strip_sz;
     }
 
-    VkCommandBuffer cb = vk_upload_cmd();
-    if (g_vk.sync2) {
-        VkMemoryBarrier2 mb = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        };
-        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-        vkCmdPipelineBarrier2(cb, &di);
-    } else {
-        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                              .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                              .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    }
-
+    VkCommandBuffer cb = vk_upload_cmd();  // (behind upload_begin_barrier, as the full upload)
     idx = 0;
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = b->skip; lv < levels; lv++) {
@@ -2193,6 +2176,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (was_uploaded && bc_strip_diff_eligible(t, b, total, linear) &&
         bc_try_incremental_strip_upload(t, b, layers, levels, layer_size, fi->bpb, total))
         return;
+    // The strips' hashes before the copies below: a strip the game writes after its hash differs from it at the next check
+    // and is uploaded again. Hashed after the copies, one written in between kept the new bytes' hash over the old image.
+    if (bc_strip_diff_eligible(t, b, total, linear))
+        bc_populate_strip_hashes(t, b, layers, levels, layer_size, fi->bpb);
+    else
+        b->strip_hashes_valid = false;
 #endif
     VkCommandBuffer cb = vk_upload_cmd();
     for (uint32_t layer = 0; layer < layers; layer++) {
@@ -2325,12 +2314,6 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb * l.d, sz, (uint64_t)out_row * l.hb * l.d, SDL_GetTicksNS() - tt_t0);
         }
     }
-#ifdef __ANDROID__
-    if (bc_strip_diff_eligible(t, b, total, linear))
-        bc_populate_strip_hashes(t, b, layers, levels, layer_size, fi->bpb);
-    else
-        b->strip_hashes_valid = false;
-#endif
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
     // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
