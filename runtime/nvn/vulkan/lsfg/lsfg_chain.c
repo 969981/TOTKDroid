@@ -13,6 +13,7 @@
 #if defined(__ANDROID__)
 #include "lsfg_host.h"  // (TOTKDroid: in place of Swap2-Native's vka.h)
 #include "lsfg.h"
+#include "../vk_compile_lock.h"
 #include "../vk_fpenv.h"
 #include <stdlib.h>
 #include <string.h>
@@ -133,7 +134,9 @@ static void pass_new(lsfg_chain *c, lpass *p, const lsfg_modules *mods, uint32_t
     if (!r) r = m ? vk.vkCreateShaderModule(V.dev, &mi, NULL, &sm) : VK_ERROR_INITIALIZATION_FAILED;
     VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"}, .layout = p->pl};
+    vk_compile_begin(false);
     if (!r) r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &p->pipe);
+    vk_compile_end();
     vk_fp_put(fp);
     if (sm) vk.vkDestroyShaderModule(V.dev, sm, NULL);
     if (r) { VRED("lsfg: pipeline of shader %u: %d", id, r); c->bad = 1; }
