@@ -28,6 +28,7 @@ TexBackend *vk_nsr_upscale(TexBackend *in, uint32_t ow, uint32_t oh) { (void)in,
 #include <string.h>
 #include <unistd.h>
 #include "npu_client.h"
+#include "vk_compile_lock.h"
 #include "vk_fpenv.h"
 #include "../../rt.h"
 #include "s2/s2_spv.h"
@@ -111,7 +112,10 @@ static VkPipeline pipeline(VkShaderModule m, int32_t pass) {
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
                                                 .pSpecializationInfo = &si}};
     VkPipeline p = VK_NULL_HANDLE;
-    return vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) ? VK_NULL_HANDLE : p;
+    vk_compile_begin(false);
+    VkResult r = vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p);
+    vk_compile_end();
+    return r ? VK_NULL_HANDLE : p;
 }
 
 // The helper's session: its settings, our buffers, the network of N.g[gi], and the worker's own connection

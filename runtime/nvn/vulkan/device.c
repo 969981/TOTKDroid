@@ -41,6 +41,7 @@ static const void *rt_memmem(const void *data, size_t size, const void *pattern,
 }
 
 // ================================================================== the host's FPCR on Vulkan's side (vk_fpenv.h)
+#include "vk_compile_lock.h"
 #include "vk_fpenv.h"
 #if defined(__aarch64__)
 static inline uint64_t fp_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
@@ -66,6 +67,40 @@ uint64_t vk_fp_host(const char *where) {
     return v;
 }
 void vk_fp_put(uint64_t v) { if (v) fp_set(v); }
+
+// ---- one compile at a time (vk_compile_lock.h)
+int vk_driver_arm_major(void);  // (below)
+static bool compile_lock_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_COMPILE_LOCK");
+        int r = vk_driver_arm_major();
+        v = e ? atoi(e) != 0 : r > 0 && r <= 32;
+        if (atomic_exchange(&on, v) < 0 && v) LOG("[vk] pipelines compiled one at a time (Arm driver r%d)\n", r);
+    }
+    return v != 0;
+}
+static pthread_mutex_t compile_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t compile_cond = PTHREAD_COND_INITIALIZER;
+static bool compile_busy;   // (compile_lock)
+static int compile_waited;  // (waited-on builds in line; compile_lock)
+void vk_compile_begin(bool waited) {
+    if (!compile_lock_on()) return;
+    pthread_mutex_lock(&compile_lock);
+    if (waited) compile_waited++;
+    while (compile_busy || (!waited && compile_waited)) pthread_cond_wait(&compile_cond, &compile_lock);
+    if (waited) compile_waited--;
+    compile_busy = true;
+    pthread_mutex_unlock(&compile_lock);
+}
+void vk_compile_end(void) {
+    if (!compile_lock_on()) return;
+    pthread_mutex_lock(&compile_lock);
+    compile_busy = false;
+    pthread_cond_broadcast(&compile_cond);
+    pthread_mutex_unlock(&compile_lock);
+}
 void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
 
 // ================================================================== instance / device

@@ -40,6 +40,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include "npu_client.h"
+#include "vk_compile_lock.h"
 #include "vk_fpenv.h"
 #endif
 #include "../../hle.h"
@@ -263,7 +264,9 @@ static VkPipeline pipeline(const uint32_t *code, size_t n, VkPipelineLayout pl, 
 #ifdef __ANDROID__
     uint64_t fpcr = vk_fp_host("s2nfg pipeline");
 #endif
+    vk_compile_begin(false);
     if (vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &p)) p = VK_NULL_HANDLE;
+    vk_compile_end();
 #ifdef __ANDROID__
     vk_fp_put(fpcr);
 #endif
