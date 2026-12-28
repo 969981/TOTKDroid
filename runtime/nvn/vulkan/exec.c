@@ -35,6 +35,7 @@
 #ifndef MW_TRANSLATOR_ID
 #define MW_TRANSLATOR_ID __DATE__ " " __TIME__  // (no cmake id: this file's build)
 #endif
+#include "vk_compile_lock.h"
 #include "vk_fpenv.h"
 #include "buffer_copy.h"
 #include "job_queue.h"
@@ -4143,7 +4144,9 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
     }
     VkPipeline p = VK_NULL_HANDLE;
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
+    vk_compile_begin(true);
     if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
+    vk_compile_end();
     vk_fp_put(fp);
     clear_tab[slot].key = key;
     clear_tab[slot].pipe = p;
@@ -5550,7 +5553,9 @@ static void build_pipeline(void *arg) {
 #endif
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
     uint64_t t_drv = plat_now_ns();
+    vk_compile_begin(pp->waited || g_helper_build || g_render_build);
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
+    vk_compile_end();
     pp->ms_driver = (uint32_t)((plat_now_ns() - t_drv) / 1000000);
     vk_fp_put(fp);
     {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
@@ -10686,7 +10691,9 @@ static void build_compute(void *arg) {
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
+    vk_compile_begin(g_helper_build || g_render_build);  // (one a dispatch waits for: wait_built_job took it over)
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+    vk_compile_end();
     vk_fp_put(fp);
     atomic_fetch_add(&stat_compiles, 1);
     if (r == VK_SUCCESS) atomic_fetch_add(&live_cpipes, 1);
@@ -12975,7 +12982,9 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
     }
     VkPipeline p;
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
+    vk_compile_begin(true);
     VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
+    vk_compile_end();
     vk_fp_put(fp);
     for (int i = 0; i < 8; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
     return p;
@@ -13047,7 +13056,9 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
     }
     VkPipeline p;
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
+    vk_compile_begin(true);
     VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
+    vk_compile_end();
     vk_fp_put(fp);
     for (int i = 0; i < 16; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].p = p; break; }
     return p;
