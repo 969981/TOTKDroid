@@ -81,6 +81,9 @@ static void sp(Str *s, const char *fmt, ...) {
     s->len += n;
 }
 
+#define MAX_BRX 32  // jump tables of one shader (a fragment shader of TOTK's has 12)
+#define BRX_LOOSE 4  // more than these: each one's exact table (brx_exact_tables), or none
+
 typedef struct {
     const uint8_t *code;   // first instruction group
     size_t ninsts;         // number of 8-byte words to scan
@@ -113,7 +116,8 @@ typedef struct {
     int32_t *flow_to;        // per instruction index: its resolved target pc (-1: never reached)
     bool structured;         // (maxwell_structured) the body is if / else / for, not the state machine
     int nbrx;                // jump tables read from cbuf 1 (brx_table): each BRX's possible targets
-    struct { uint32_t at; int n; uint32_t t[256]; } brx[4];
+    struct { uint32_t at; int n; uint32_t t[256]; } brx[MAX_BRX];
+    bool brx_exact;  // brx holds each jump's own table, not a superset
     uint32_t lmem_const_words;  // local memory words the LDL / STL at constant addresses reach (lmem_words)
     bool lmem_dynamic;          // an LDL / STL at a register's address
     uint32_t lmem_sph_bytes;    // the SPH's local memory size (graphics stages; 0: none given)
@@ -2859,7 +2863,7 @@ static const char *glsl_sampler_type(const ShaderTexture *t) {
 // its words that land on an instruction after the BRX become labels (a superset of the table's), and the list goes to
 // resolve_stacks / structure(). Without it every instruction is a label (the light list's compute shader: 354 blocks).
 static bool brx_table(Ctx *c, const uint64_t *code, size_t i, size_t end, const uint32_t *cb1, size_t cb_bytes, uint8_t *label) {
-    if (!cb1 || cb_bytes < sizeof *cb1 || c->nbrx == 4) return false;
+    if (!cb1 || cb_bytes < sizeof *cb1 || c->nbrx == BRX_LOOSE) return false;
     uint64_t w = code[i];
     int ra = (int)bits(w, 8, 8);
     if (ra == RZ) return false;
@@ -2895,6 +2899,61 @@ static bool brx_table(Ctx *c, const uint64_t *code, size_t i, size_t end, const 
     c->brx[c->nbrx].at = (uint32_t)i, c->brx[c->nbrx].n = n;
     c->nbrx++;
     for (int q = 0; q < n; q++) label[t[q] / 8] = 1;
+    return true;
+}
+
+// The nearest earlier instruction whose destination field is r, in program order (0: none).
+static size_t brx_def(const uint64_t *code, size_t i, int r) {
+    for (size_t k = i; k-- > 1;) {
+        uint32_t top = (uint32_t)(code[k] >> 52);
+        if (k % 4 == 0 || (top >= 0xe20 && top <= 0xe3f) || (code[k] & 0xfff8000000000000ull) == 0xf0f8000000000000ull) continue;
+        if ((int)bits(code[k], 0, 8) == r) return k;
+    }
+    return 0;
+}
+
+// A shader with more than BRX_LOOSE jump tables: brx_table's supersets mix them up (every table gets the other ones'
+// targets, reached with other stacks), so the whole shader stayed a state machine - TOTK's one with 12 tables, and
+// ARM's r32p1 compiler took 23-32 s over it. The compiler writes each table's jump as
+//   IMNMX.U32 i = min(x, last); SHL i, 2; LDC r = c1[i + table]; BRX r
+// (with other code between them, an if / else too), and the tables one after the other: all of them must read that way
+// and join without gaps or overlaps, with every word on an instruction past its BRX. Else nothing is taken from here.
+static bool brx_exact_tables(Ctx *c, const uint64_t *code, size_t end, const uint32_t *cb1, size_t cb_bytes) {
+    struct { uint32_t off, n; } tab[MAX_BRX];
+    int n = 0;
+    for (size_t i = 1; i < end; i++)
+        if (i % 4 && (code[i] & 0xfff0000000000000ull) == 0xe250000000000000ull) n++;
+    if (n <= BRX_LOOSE || n > MAX_BRX || !cb1) return false;
+    n = 0;
+    for (size_t i = 1; i < end; i++) {
+        uint64_t w = code[i];
+        if (i % 4 == 0 || (w & 0xfff0000000000000ull) != 0xe250000000000000ull) continue;
+        if ((w & 0xf0000ull) != 0x70000ull) return false;  // (a guarded one)
+        size_t ld = brx_def(code, i, (int)bits(w, 8, 8));
+        if (!ld || (code[ld] & 0xfffffff0000f0000ull) != 0xef94001000070000ull) return false;  // LDC.32 c1
+        size_t sh = brx_def(code, ld, (int)bits(code[ld], 8, 8));
+        if (!sh || (code[sh] & 0xffffffffffff0000ull) != 0x3848000000270000ull) return false;  // SHL 2
+        size_t mn = brx_def(code, sh, (int)bits(code[sh], 8, 8));
+        if (!mn || (code[mn] & 0xffffff80000f0000ull) != 0x3820038000070000ull) return false;  // IMNMX.U32 min, imm
+        uint32_t off = (uint32_t)bits(code[ld], 20, 16), words = (uint32_t)bits(code[mn], 20, 19) + 1;
+        if (off % 4 || words > 256 || off + words * 4 > cb_bytes) return false;
+        c->brx[n].at = (uint32_t)i, c->brx[n].n = 0;
+        uint32_t *t = c->brx[n].t;
+        for (uint32_t j = 0; j < words; j++) {
+            int64_t tt = norm_target((int64_t)i * 8 + 8 + (int64_t)cb1[off / 4 + j] + sbits(w, 20, 24));
+            if (tt & 7 || tt <= (int64_t)i * 8 || tt / 8 >= (int64_t)end) return false;
+            int q = 0, m = c->brx[n].n;
+            while (q < m && t[q] < (uint32_t)tt) q++;
+            if (q < m && t[q] == (uint32_t)tt) continue;
+            memmove(t + q + 1, t + q, (size_t)(m - q) * sizeof *t);  // (ascending)
+            t[q] = (uint32_t)tt, c->brx[n].n++;
+        }
+        int q = n++;
+        for (; q > 0 && tab[q - 1].off > off; q--) tab[q] = tab[q - 1];
+        tab[q].off = off, tab[q].n = words;
+    }
+    for (int q = 1; q < n; q++) if (tab[q - 1].off + tab[q - 1].n * 4 != tab[q].off) return false;
+    c->nbrx = n;
     return true;
 }
 
@@ -3194,7 +3253,9 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
     }
     if (J > end) J = -1;
     int stop = J >= 0 ? J : end;
-    while (n && tb[n - 1] >= stop) n--;
+    bool at_join = false;  // (an exact table's word may be the join itself: nothing to run, not the default's exit)
+    if (c->brx_exact && tb[n - 1] > stop) { SFAIL(x); return -1; }
+    while (n && tb[n - 1] >= stop) at_join |= c->brx_exact, n--;
     if (!n) { SFAIL(x); return -1; }
     char r[8];
     if (ra == RZ) strcpy(r, "0u"); else snprintf(r, sizeof r, "r%d", ra);
@@ -3219,6 +3280,7 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
     }
     x->nsw--;
     x->exit_used = true;
+    if (at_join) sp(&x->out, "  case %uu: break;\n", x->b[stop].s * 8);
     sp(&x->out, "  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
     (void)ex0;
     return J;
@@ -3876,6 +3938,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     uint8_t *label = calloc(end + 4, 1);
     label[1] = 1;
     bool any_branch = false;
+    c->brx_exact = maxwell_brx_window && c->glsl && max_size < 0x10000 &&
+                   brx_exact_tables(c, (const uint64_t *)code, end, (const uint32_t *)(blob + max_size), const_size);
     for (size_t i = 0; i < end; i++) {
         if (i % 4 == 0) continue;
         uint64_t w = ((const uint64_t *)code)[i];
@@ -3891,6 +3955,11 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         }
         if ((w & 0xfff0000000000000ull) == 0xe250000000000000ull) {  // BRX: any instruction may be a target
             any_branch = true;
+            if (c->brx_exact) {
+                int b = brx_of(c, i);
+                for (int q = 0; q < c->brx[b].n; q++) label[c->brx[b].t[q] / 8] = 1;
+                continue;
+            }
             size_t hi = 0;
             // (maxwell_brx_window) a jump table's targets lie between the BRX and the join of the PBK / SSY pushed
             // before it - how the compiler emits switches. Labels everywhere else split the straight code that
