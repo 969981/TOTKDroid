@@ -4290,6 +4290,11 @@ typedef struct {
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
     uint32_t used_s;    // when a draw last used it (g_exec_s), and that submission (prog_evict)
     uint64_t used_seq;
+#ifdef __ANDROID__
+    struct AheadKey *ahead;  // (shader_ahead.inc: the pipelines asked for before it was made; ahead_lock)
+    bool ahead_done;         // (it is made: later ones are built at once; ahead_lock)
+#endif
+    uint32_t ms_lock, ms_trans, ms_spirv;  // (long_wait_note) its translation's wait for the translator and time, and GLSL -> SPIR-V
 } Prog;
 
 static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, VkShaderStageFlags s1) {
@@ -4357,6 +4362,12 @@ static bool meta_cache_on(void);  // (.smeta: below)
 
 // The program from its two SPIR-V modules (taken over): reflection, shader modules, layout. From compile_program (shaderc /
 // the .spv cache after a translation) or from prog_fast_or_translate (from_meta: no translation at all; BOTWRecomp b4e80e7)
+#ifdef __ANDROID__
+static void *ahead_prog_done(Prog *p);  // (shader_ahead.inc)
+static void ahead_build(void *first);
+static void ahead_adopt(void);
+static void ahead_hold(void);
+#endif
 static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_t *sf, size_t nf, bool from_meta) {
     if (!sv || !sf || atomic_load_explicit(&jobs_abort, memory_order_acquire)) { free(sv); free(sf); signal_build_done(&p->state, 2); return; }
 #ifdef __ANDROID__
@@ -4407,7 +4418,13 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
     atomic_fetch_add(&stat_compiles, 1);
     atomic_fetch_add(&live_programs, 1);
     if (from_meta) atomic_fetch_add_explicit(&stat_meta_hits, 1, memory_order_relaxed);
+#ifdef __ANDROID__
+    void *ahead = ahead_prog_done(p);  // (before its state: a draw that sees it ready finds them)
+    signal_build_done(&p->state, 1);
+    if (ahead) ahead_build(ahead);
+#else
     signal_build_done(&p->state, p->vs && p->fs ? 1 : 2);
+#endif
 }
 
 static void compile_program(void *arg) {
@@ -4415,8 +4432,10 @@ static void compile_program(void *arg) {
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&p->state, 2); return; }  // (jobs_drain)
     size_t nv = 0, nf = 0;
     uint64_t vs_h = 0, fs_h = 0;
+    uint64_t t_spirv = plat_now_ns();
     uint32_t *sv = vk_glsl_to_spirv_ex(p->vi->msl, STAGE_VERTEX, "vs", &nv, &vs_h);
     uint32_t *sf = sv ? vk_glsl_to_spirv_ex(p->fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_h) : NULL;
+    p->ms_spirv = (uint32_t)((plat_now_ns() - t_spirv) / 1000000);
     if (sv && sf && vs_h && fs_h && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on()) {
         // (BOTWRecomp b4e80e7) the stages' metadata beside their SPIR-V: the next run skips the translation (keys: translate_program)
         vk_shader_cache_ensure_dirs();
@@ -4610,7 +4629,9 @@ static bool meta_cache_on(void) {
 static void translate_program(void *arg) {
     Prog *p = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&p->state, 2); return; }  // (jobs_drain)
+    uint64_t t_lock = plat_now_ns();
     pthread_mutex_lock(&translate_lock);
+    uint64_t t_trans = plat_now_ns();
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
 #ifdef __ANDROID__
@@ -4625,6 +4646,8 @@ static void translate_program(void *arg) {
         p->fs_out_mask = p->fi ? p->fi->out_mask : 0;
     }
     pthread_mutex_unlock(&translate_lock);
+    p->ms_lock = (uint32_t)((t_trans - t_lock) / 1000000);
+    p->ms_trans = (uint32_t)((plat_now_ns() - t_trans) / 1000000);
     if (!p->vi->msl) {
         LOG("[shader] VS translate failed: %s (code %llx)\n", p->vi->error, (unsigned long long)p->code[0]);
         signal_build_done(&p->state, 2);
@@ -5151,7 +5174,7 @@ typedef struct {
     PipeFx fx;
 } PipeKey;
 
-typedef struct {
+typedef struct Pipe {
     PipeKey k;
     uint64_t hash;
     VkPipeline pipe;
@@ -5161,9 +5184,12 @@ typedef struct {
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
     uint32_t bump_frame; // (build_bump) the frame its queued build last moved to the queue head
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
+    uint32_t ms_driver;  // (long_wait_note) its time inside vkCreateGraphicsPipelines
     bool waited;         // (schedule_pipeline_build) a draw waits for this build (LARECOMP_TEST_BUILD_HANG counts those)
 #ifdef __ANDROID__
     bool prewarmed;      // built ahead by pipeline_prewarm.inc, no draw has used it yet
+    bool ahead;          // made by shader_ahead.inc, no draw has used it yet
+    struct Pipe *anext, *abuild;  // (its lists: ahead_pipes; the ones a program's worker starts)
 #endif
 } Pipe;
 #ifdef __ANDROID__
@@ -5267,6 +5293,9 @@ static void prog_free(Prog *p) {
         if (p->set_layout[i]) vkDestroyDescriptorSetLayout(g_vk.dev, p->set_layout[i], NULL);
     maxwell_free(p->vi);
     maxwell_free(p->fi);
+#ifdef __ANDROID__
+    for (void *a = p->ahead, *n; a; a = n) { memcpy(&n, a, sizeof n); free(a); }  // (AheadKey.next is first)
+#endif
     free(p);
 }
 
@@ -5304,6 +5333,9 @@ static void prog_evict(void) {
     int keep = prog_keep(), live = atomic_load(&live_programs);
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
     next = g_exec_s + 10;  // (every 10 s)
+#ifdef __ANDROID__
+    ahead_hold();
+#endif
     uint64_t done = vk_completed_seq();
     int target = keep * 4 / 5, freed = 0, fpipes = 0;
     static uint32_t ages[2];  // (s: oldest first, the unused for 10 minutes, then for 3 - LARECOMP_PROG_AGE=<s>: the
@@ -5517,7 +5549,9 @@ static void build_pipeline(void *arg) {
     }
 #endif
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
+    uint64_t t_drv = plat_now_ns();
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
+    pp->ms_driver = (uint32_t)((plat_now_ns() - t_drv) / 1000000);
     vk_fp_put(fp);
     {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
         // the retry, BOTWRecomp 2d825023, #520; twenty, so some of them are drawn again)
@@ -5656,6 +5690,18 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
 }
 
 #ifdef __ANDROID__
+// begin_pass sets the colour slots the pass has: past them pass_color still holds an earlier pass's formats, so one
+// pipeline got a key, and a build, for each - and the list read ahead (shader_ahead.inc) could not know them. With the
+// reading ahead, or LARECOMP_PIPE_KEY_TRIM=1, those slots are empty in the keys (the prewarm records' too).
+static bool ahead_on(void);
+static bool pipe_key_trims(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_PIPE_KEY_TRIM") && atoi(getenv("LARECOMP_PIPE_KEY_TRIM"));
+    return on || ahead_on();
+}
+static void pipe_key_trim(PipeKey *k) {
+    if (pipe_key_trims()) for (uint32_t i = k->ncolor; i < 8; i++) k->color[i] = VK_FORMAT_UNDEFINED;
+}
 #include "pipeline_prewarm.inc"
 #endif
 
@@ -10065,6 +10111,9 @@ static int compute_reset(void);  // (below compute_program)
 // the safety net, not the mechanism.
 void vk_exec_reset(void) {
     jobs_drain();
+#ifdef __ANDROID__
+    ahead_adopt();  // (freed below with the others)
+#endif
     pthread_mutex_lock(&build_done_lock);
     nstuck_shaders = 0;  // (by guest address too)
     pthread_mutex_unlock(&build_done_lock);
@@ -10930,6 +10979,24 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 }
 
 static void draw_(CmdRec *r, bool indexed);
+// A draw that held the frame for LARECOMP_LONG_WAIT_MS (200) or more waiting for its shader or its pipeline: which, and
+// where the time went (the build may have begun before the wait) - the pauses players see where a shader is new (#242)
+static uint64_t long_wait_ns(void) {
+    static uint64_t v;
+    if (!v) v = (uint64_t)(getenv("LARECOMP_LONG_WAIT_MS") ? atoll(getenv("LARECOMP_LONG_WAIT_MS")) : 200) * 1000000ull + 1;
+    return v;
+}
+static void long_wait_note(Prog *pr, Pipe *pp, uint64_t ns, const char *why) {
+    static int n;
+    if (n++ >= (getenv("LARECOMP_LONG_WAIT_MS") ? 4000 : 60)) return;
+    NvnTexture *t = st.rt.ncolor ? st.rt.color[0] : st.rt.depth;
+    LOG("[vk] frame %llu: %.1f ms waiting for a %s, vs %llx fs %llx (%zu+%zu KB of GLSL): translator %u ms after %u in line, SPIR-V %u, driver %u%s; %ux%u, %s\n",
+        (unsigned long long)renderer_present_count(), ns / 1e6, pp ? "pipeline" : "shader",
+        (unsigned long long)pr->code[0], (unsigned long long)pr->code[1],
+        pr->vi && pr->vi->msl ? strlen(pr->vi->msl) >> 10 : 0, pr->fi && pr->fi->msl ? strlen(pr->fi->msl) >> 10 : 0, pr->ms_trans,
+        pr->ms_lock, pr->ms_spirv, pp ? pp->ms_driver : 0, atomic_load(pp ? &pp->state : &pr->state) ? "" : " (not done)",
+        t ? t->width : 0, t ? t->height : 0, why);
+}
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
 static void skip_note(const char *what) {
@@ -11063,19 +11130,19 @@ static uint8_t trsw_perf(void) {
     if (!m) return 0;
     return AB("trsw") == 0 ? 0 : (uint8_t)m;
 }
-static void draw_(CmdRec *r, bool indexed) {
-    if (prof) prof_tp_ = SDL_GetTicksNS();
-    if (!st.program) { stat_skipped++; return; }
-    ShaderKey vkey = {0}, fkey = {0};
-    vkey.glsl = fkey.glsl = 1;
-    vkey.perf = fkey.perf = trsw_perf();
-    vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
-    vkey.depth_minus_one = nvn_depth_mode() == 0;
-    for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
-    for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind_key(rt_format(i));
+// The shader keys of a draw in st
+static void draw_keys(ShaderKey *vk, ShaderKey *fk) {
+    memset(vk, 0, sizeof *vk);
+    memset(fk, 0, sizeof *fk);
+    vk->glsl = fk->glsl = 1;
+    vk->perf = fk->perf = trsw_perf();
+    vk->flip_y = fk->flip_y = nvn_window_origin() == 0;
+    vk->depth_minus_one = nvn_depth_mode() == 0;
+    for (int i = 0; i < st.nattrib; i++) vk->attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
+    for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fk->rt_kind[i] = (uint8_t)rt_kind_key(rt_format(i));
 #ifdef __ANDROID__
     if (maxwell_gmem_miss_log)  // (copy mode: early depth tests for the shaders that log misses - ShaderKey)
-        fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
+        fk->no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
 #endif
     {   // The fragment shader's NVN control byte +0x718, in the 0x880-byte sections (TOTK's; the size word at +0x20 says
         // 0x7cc..0x87f in BOTW's shorter ones): its early-Z-force flag - the Switch tests depth before such a shader runs.
@@ -11087,10 +11154,21 @@ static void draw_(CmdRec *r, bool indexed) {
         if (ctl && !off) {
             uint32_t size;
             memcpy(&size, ctl + 0x20, 4);
-            fkey.early_z = !(size >= 0x7cc && size < 0x880) && (ctl[0x718] & 1);
+            fk->early_z = !(size >= 0x7cc && size < 0x880) && (ctl[0x718] & 1);
         }
     }
+}
+#ifdef __ANDROID__
+#include "shader_ahead.inc"
+#endif
+static void draw_(CmdRec *r, bool indexed) {
+    if (prof) prof_tp_ = SDL_GetTicksNS();
+    if (!st.program) { stat_skipped++; return; }
+    ShaderKey vkey, fkey;
+    draw_keys(&vkey, &fkey);
     bool keep = false;  // (a target built once and kept: wait for the shader and pipeline - wait_built)
+    bool keep_test = false;  // (long_wait_note)
+    static const char *kwhy = "";
     {   // (the same targets as the previous draw, same frame: their answer again - reading 6 texture objects a draw
         // showed up)
         static NvnTexture *kc[8], *kd;
@@ -11104,10 +11182,12 @@ static void draw_(CmdRec *r, bool indexed) {
             kd = st.rt.depth;
             kframe = frame;
             kkeep = !st.rt.depth && st.rt.ncolor && wait_no_depth();
+            kwhy = "no depth";
             for (int i = 0; i < st.rt.ncolor; i++) {  // (every target: rt_one_off records each one's frame)
                 bool once = rt_one_off(st.rt.color[i], frame);
-                kkeep |= rt_is_persistent(st.rt.color[i]) | (once && !st.rt.depth);
-                kkeep |= st.rt.depth && rt_small_offscreen(st.rt.color[i]);
+                if (rt_is_persistent(st.rt.color[i])) kkeep = true, kwhy = "array/mips";
+                if (once && !st.rt.depth) kkeep = true, kwhy = "now and then";
+                if (st.rt.depth && rt_small_offscreen(st.rt.color[i])) kkeep = true, kwhy = "small";
             }
         }
         keep = kkeep;
@@ -11115,10 +11195,17 @@ static void draw_(CmdRec *r, bool indexed) {
         // final composite (scene + bloom into a second target, then copied back) is one: skipped while its pipeline
         // built, the copy-back pasted that target's stale contents (an earlier frame's, or an aliased target's) over the
         // frame - a dark slab across the sky for a frame (Mali, 2026-11-26).
-        if (!keep && st.rt.depth && st.rt.ncolor && !st.ds[0] && !st.ds[3] && wait_no_depth()) keep = true;
+        if (!keep && st.rt.depth && st.rt.ncolor && !st.ds[0] && !st.ds[3] && wait_no_depth()) keep = keep_test = true;
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_builds_on());  // (after keep: a waited-on program's jobs go first)
-    if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+    const uint64_t waited0 = stat_build_wait_ns;
+#ifdef __ANDROID__
+    if (pr && keep && !atomic_load_explicit(&pr->state, memory_order_acquire) && ahead_on()) ahead_scan(true);
+#endif
+    if (pr && keep) {
+        wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+        if (stat_build_wait_ns - waited0 >= long_wait_ns()) long_wait_note(pr, NULL, stat_build_wait_ns - waited0, keep_test ? "no depth test" : kwhy);
+    }
     if (!pr || atomic_load(&pr->state) != 1) {
         stat_skipped++;
         skip_note("shader");
@@ -11617,6 +11704,7 @@ static void draw_(CmdRec *r, bool indexed) {
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
+    uint64_t waited_p = stat_build_wait_ns;  // (long_wait_note)
     Pipe *pp = hit ? last_pipeline : NULL;
     if (!hit || verify) {
         PipeKey k;
@@ -11626,6 +11714,9 @@ static void draw_(CmdRec *r, bool indexed) {
         k.fx = fx;
         k.ncolor = pass_ncolor;
         memcpy(k.color, pass_color, sizeof k.color);
+#ifdef __ANDROID__
+        pipe_key_trim(&k);
+#endif
         k.depth = pass_depth;
         k.stencil = pass_stencil;
         k.samples = pass_samples;
@@ -11700,11 +11791,25 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
         VkObjectEntry *entry = vk_object_slot(&pipe_cache, ph);
         pp = entry->object;
+        waited_p = stat_build_wait_ns;
 #ifdef __ANDROID__
         if (pp && pp->prewarmed && memcmp(&k, &pp->k, sizeof k) != 0 && !prewarm_resolve_collision(pp, &k)) {
             stat_skipped++;  // (a prewarmed pipeline of another key under this hash, still building: this draw is skipped)
             skip_note("pipeline");
             return;
+        }
+        if (!pp && ahead_on()) {  // (built ahead, not in the cache yet)
+            pp = ahead_take(ph, &k);
+            if (pp) entry->object = pp;
+        }
+        if (pp && pp->ahead) {
+            pp->ahead = false, ahead_nhit++;
+            if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);
+            if (atomic_load_explicit(&pp->state, memory_order_acquire) == 2) {  // (it failed before any draw asked: once more, for this one)
+                pp->retry_s = 0;
+                atomic_store(&pp->state, 0);
+                schedule_pipeline_build(pp, keep);
+            }
         }
 #endif
         if (!pp) {
@@ -11713,6 +11818,7 @@ static void draw_(CmdRec *r, bool indexed) {
             entry->object = pp;
 #ifdef __ANDROID__
             if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);  // (a variant is no program the next run finds again)
+            if (keep && ahead_on()) ahead_nmiss++, ahead_scan(false);
 #endif
             schedule_pipeline_build(pp, keep);
         } else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
@@ -11737,8 +11843,10 @@ static void draw_(CmdRec *r, bool indexed) {
 #ifdef __ANDROID__
     if (pp->prewarmed) prewarm_first_draw(pp);
 #endif
-    if (keep) wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
-    else if (!atomic_load(&pp->state) && AB("pipewait") != 0 && !(pp->k.prog && stuck_shader(pp->k.prog->code[1]))) wait_built_budget(&pp->state);
+    if (keep) {
+        wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
+        if (stat_build_wait_ns - waited_p >= long_wait_ns()) long_wait_note(pr, pp, stat_build_wait_ns - waited_p, keep_test ? "no depth test" : kwhy);
+    } else if (!atomic_load(&pp->state) && AB("pipewait") != 0 && !(pp->k.prog && stuck_shader(pp->k.prog->code[1]))) wait_built_budget(&pp->state);
     if (atomic_load(&pp->state) != 1) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
@@ -13834,6 +13942,9 @@ void backend_execute(uint64_t handle) {
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
     exec_list(handle, 0);
+#ifdef __ANDROID__
+    if (ahead_on()) ahead_list_end();
+#endif
     if (log_lists && renderer_present_count() % 120 == 0)
         LOG("[lists] frame %llu: list %llx %llu draws %llu passes %.2f ms\n", (unsigned long long)renderer_present_count(),
             (unsigned long long)handle, (unsigned long long)(stat_draws - ll_d), (unsigned long long)(stat_passes - ll_p),
