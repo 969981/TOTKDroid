@@ -22,7 +22,7 @@ harness = """#include <assert.h>
 #define LOG(...) learns++
 static int ab_side = -1, learns;
 #define GA_MIN (128ull << 20)
-static uint64_t ga_size = GA_MIN;
+static uint64_t ga_size = GA_MIN, ga_res_size = 48ull << 20;
 typedef struct { uint64_t lo, hi; bool store, learned; } GcRange;
 typedef struct { uint64_t lo, hi; bool live, learned, stored, spare; } GaRes;
 static GaRes ga_res[4096];
@@ -62,7 +62,7 @@ static uint32_t next(void) { seed = seed * 1664525 + 1013904223; return seed >> 
 int main(int argc, char **argv) {
     if (argc > 1) {  // (addresses on stdin; =0: the limits before)
         ab_side = atoi(argv[1]);
-        if (argc > 2) ga_size = 192ull << 20;  // (the arena a Mali gets)
+        if (argc > 2) ga_size = 192ull << 20, ga_res_size = 112ull << 20;  // (the arena a Mali gets)
         unsigned off;
         int again = 0;
         static uint8_t seen[HEAP_MAX >> 16];
@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
     }
     for (int round = 0; round < 64; round++) {
         reset();
-        ga_size = (round & 1 ? 192ull : 128ull) << 20;
+        ga_size = (round & 1 ? 192ull : 128ull) << 20, ga_res_size = ga_size - (80ull << 20);
         for (int i = 0; i < 4000; i++) {
             uint32_t off = 0xa000000u + next() % (round < 32 ? 24u << 20 : 512u << 20);
             gres_learn(off);
@@ -113,6 +113,17 @@ int main(int argc, char **argv) {
             if (ga_res[i].stored) assert(ga_res[i].live && ga_res[i].hi - ga_res[i].lo == 0x10000 && !ga_res[i].learned);
         release_spares();
     }
+    // The large arena: up to 80 MB of windows, less as the slots shaders store into take the room, never under 48 MB
+    reset(), ga_res_size = 112ull << 20;
+    assert(gl_budget() == 80ull << 20);
+    gres_get(0x40000000u, 0x40000000u + (40u << 20), true)->stored = true;
+    assert(gl_budget() == 56ull << 20);
+    for (uint32_t a = 0; a < 400; a++) gres_learn(0x80000000u + a * 0x50000u), release_spares();
+    assert(gl_bytes() > GL_LEAST && gl_bytes() <= gl_budget());
+    gl_give_room(), release_spares();
+    assert(gl_n && gl_bytes() <= GL_LEAST);
+    gres_get(0x50000000u, 0x50000000u + (40u << 20), true)->stored = true;
+    assert(gl_budget() == GL_LEAST);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
