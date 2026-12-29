@@ -9209,7 +9209,27 @@ static GaRes *gl_join(GaRes *in) {
 // (#122). On a Mali-G68, the same Depths walk: 114M reads lost -> 8-13M, no change in fps (2026-12-27). Only across
 // windows of this kind: a slot shaders store into isn't the CPU's bytes. LARECOMP_GL_SQUEEZE=0, LARECOMP_AB=<frames>:glsqueeze: forgotten
 #define GL_SQUEEZE (4ull << 20)  // (the largest such window)
-static uint64_t gl_budget(void) { return ga_size > GA_MIN ? 48ull << 20 : 24ull << 20; }  // (all of them)
+// All of them together: 24 MB in the small arena. In the large one 48 MB weren't enough for a long session: a Mali-G68's
+// 15 minutes on 0.6.2 went through 70 MB, and 690 of its 954 learns were of memory forgotten ~44 MB before (#253). Up
+// to 80 MB, of what the slots shaders store into leave of the resident part, less room for the windows being made while
+// the GPU still reads the ones they replace. Their logs replayed (tools/test_learned_ranges.py): learned again 163 -> 0;
+// #122's: 440 -> 88. On a Mali-G68 (8 minutes in the Depths, 50 MB): the same fps, 2.8 MB stored into (2026-12-29).
+// LARECOMP_GL_MB=<n>: that limit; LARECOMP_AB=<frames>:glmb (side 0: 48 MB)
+#define GL_LEAST (48ull << 20)
+static uint64_t gl_others(void) {  // (the resident slots that aren't windows)
+    uint64_t n = 0;
+    for (int i = 0; i < ga_nres; i++) if (ga_res[i].live && (!ga_res[i].learned || ga_res[i].stored)) n += ga_res[i].hi - ga_res[i].lo;
+    return n;
+}
+static uint64_t gl_budget(void) {
+    const uint64_t least = GL_LEAST;
+    static uint64_t most;
+    if (ga_size <= GA_MIN) return 24ull << 20;
+    if (!most) { const char *e = getenv("LARECOMP_GL_MB"); most = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 80) << 20; }
+    if (most <= least || AB("glmb") == 0) return most < least ? most : least;
+    uint64_t taken = gl_others() + 4 * GL_SQUEEZE, left = ga_res_size > taken ? ga_res_size - taken : 0;
+    return left < least ? least : left > most ? most : left;
+}
 static uint64_t gl_bytes(void) {
     uint64_t n = 0;
     for (int i = 0; i < gl_n; i++) n += gl_learned[i].hi - gl_learned[i].lo;
@@ -9256,6 +9276,15 @@ static void gl_forget(void) {  // (the oldest out - its window a spare, if only 
         if (e->live && e->learned && !e->stored && e->lo == gl_learned[0].lo && e->hi == gl_learned[0].hi) e->spare = true;
     }
     memmove(gl_learned, gl_learned + 1, sizeof gl_learned[0] * (size_t)--gl_n);
+}
+
+// No room for a slot a shader stores into (its store would be lost): the windows back to what they had before, for the
+// next draws - their space comes back once the GPU is done with it (ga_res_alloc)
+static void gl_give_room(void) {
+    int n = 0;
+    while (gl_n && gl_bytes() > GL_LEAST) gl_forget(), n++;
+    static int told;
+    if (n && told++ < 8) LOG("[vk] global memory arena: %d learned windows let go, a shader's stores need the room\n", n);
 }
 
 static void gres_learn(uint32_t off) {
@@ -9360,10 +9389,10 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             last = renderer_present_count();
             int live = 0;
             for (int i = 0; i < ga_nres; i++) live += ga_res[i].live;
-            LOG("[gres] frame %llu: %d resident ranges (%d entries), %.1f of %llu MB, %d learned (%.1f MB), %.1f KB synced, %.1f MB compared a frame; plain copies "
+            LOG("[gres] frame %llu: %d resident ranges (%d entries), %.1f of %llu MB (%.1f stored into), %d learned (%.1f of %.0f MB), %.1f KB synced, %.1f MB compared a frame; plain copies "
                 "instead: %llu no entry/space, %llu table full, %llu ring, %llu too big, %llu the bound ones only; %llu learned ranges left out\n",
-                (unsigned long long)last, live, ga_nres, ga_res_top / 1048576.0, (unsigned long long)(ga_res_size >> 20), gl_n,
-                gl_bytes() / 1048576.0, stat_gres_sync / 1024.0, stat_gres_cmp / 1048576.0 / 300, (unsigned long long)stat_gres_fail[0], (unsigned long long)stat_gres_fail[1],
+                (unsigned long long)last, live, ga_nres, ga_res_top / 1048576.0, (unsigned long long)(ga_res_size >> 20),
+                gl_others() / 1048576.0, gl_n, gl_bytes() / 1048576.0, gl_budget() / 1048576.0, stat_gres_sync / 1024.0, stat_gres_cmp / 1048576.0 / 300, (unsigned long long)stat_gres_fail[0], (unsigned long long)stat_gres_fail[1],
                 (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_bound,
                 (unsigned long long)stat_gres_fail[4]);
             stat_gres_sync = stat_gres_cmp = stat_gres_bound = 0;
@@ -9429,7 +9458,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
         if (r[i].learned && n + need[i] + after[i + 1] > GMAP_MAX && AB("glskip") != 0) { stat_gres_fail[4]++; continue; }
         if (r[i].store) {  // a storing shader's bound ranges: resident from now on
             GaRes *e = gres_get(lo, hi, true);
-            if (!e) { stat_gres_fail[0]++; return false; }
+            if (!e) { gl_give_room(); stat_gres_fail[0]++; return false; }
             e->stored = true;
             gres_sync(e);
             GRES_ADD(lo, hi - lo, e->off + (lo - e->lo));
