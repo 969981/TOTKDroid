@@ -11155,11 +11155,18 @@ static uint64_t prof_tp_;
 // them in one run - side 1 the mask, side 0 none (each side's programs built the first time it draws them).
 // By default IPA + VSTRIM on Mali (vendor 0x13B5): +4.9% world fps on the Note 12's r32p1 (12/12 A/B), picture
 // unchanged; NMINMAX gave nothing there (MW_TF_FAST_MINMAX already does it). Off elsewhere; LARECOMP_TRSW=0 turns it off.
+// Both only up to Arm's r32, where that was seen; VSTRIM alone on the other drivers. With the two together r44p1
+// (MaliSX2 on that Note, 29/12) left square holes in the ground mist (#233); either one alone draws it whole there,
+// and IPA alone gave no speed (VSTRIM alone: +2.3%).
 static uint8_t trsw_perf(void) {
     static int m = -1;
     if (m < 0) {
         const char *e = getenv("LARECOMP_TRSW");
-        m = e ? (int)(strtol(e, NULL, 0) & 7) : g_vk.props.vendorID == 0x13B5 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : 0;
+        extern int vk_driver_arm_major(void);
+        int r = vk_driver_arm_major();
+        m = e ? (int)(strtol(e, NULL, 0) & 7)
+              : g_vk.props.vendorID != 0x13B5 ? 0
+              : r > 0 && r <= 32 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : MW_PERF_VSTRIM;
         if (m) LOG("[vk] shaders: translator switches %d (NMINMAX %d, IPA %d, VSTRIM %d)%s\n", m, m & 1, m >> 1 & 1, m >> 2 & 1,
                    vk_ab("trsw") >= 0 ? ", alternated (LARECOMP_AB)" : "");
     }
