@@ -96,6 +96,14 @@ void vk_compile_begin(bool waited) {
     compile_busy = true;
     pthread_mutex_unlock(&compile_lock);
 }
+bool vk_compile_try(void) {
+    if (!compile_lock_on()) return true;
+    pthread_mutex_lock(&compile_lock);
+    bool got = !compile_busy && !compile_waited;
+    if (got) compile_busy = true;
+    pthread_mutex_unlock(&compile_lock);
+    return got;
+}
 void vk_compile_end(void) {
     if (!compile_lock_on()) return;
     pthread_mutex_lock(&compile_lock);
@@ -927,6 +935,9 @@ static void create_device(void) {
         f13.synchronization2 = g_vk.sync2;
         f13.shaderDemoteToHelperInvocation = h13.shaderDemoteToHelperInvocation;
         f13.shaderTerminateInvocation = h13.shaderTerminateInvocation;
+        extern bool vk_pipe_probe_ok;  // (exec.c pipe_probe: a pipeline only if the driver needn't compile it)
+        vk_pipe_probe_ok = h13.pipelineCreationCacheControl;
+        f13.pipelineCreationCacheControl = h13.pipelineCreationCacheControl;
     }
     // Below 1.3: the same features through the extensions' structures (1.2: its own 11 / 12 ones and the 1.3
     // extensions'; 1.1: the extensions' for both), ahead of the optional ones f13 led to - only those in use

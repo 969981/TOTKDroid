@@ -56,6 +56,7 @@ static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
+static uint64_t probe_hits, probe_misses, probe_over, probe_ns, probe_max_ns;  // (pipe_probe: this interval, render thread)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
 // LARECOMP_BREAK_TRACE=1 (diagnostic): those pass ends by fragment shader and target read (depth, or colour target k),
@@ -2660,6 +2661,11 @@ const char *renderer_stats(void) {
                 (unsigned long long)atomic_load_explicit(&stat_meta_hits_all, memory_order_relaxed),
                 (unsigned long long)atomic_load_explicit(&stat_meta_misses_all, memory_order_relaxed));
         }
+    }
+    if (probe_hits || probe_misses || probe_over) {
+        LOG("[vk] pipelines from the driver's cache at once: %llu, to the queue %llu (+%llu past the frame's time), %.1f ms, longest %.2f ms\n",
+            (unsigned long long)probe_hits, (unsigned long long)probe_misses, (unsigned long long)probe_over, probe_ns / 1e6, probe_max_ns / 1e6);
+        probe_hits = probe_misses = probe_over = probe_ns = probe_max_ns = 0;
     }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
@@ -5464,10 +5470,13 @@ static void test_build_hang(Pipe *pp) {
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
 }
 
+bool vk_pipe_probe_ok;  // (device.c: the driver has pipelineCreationCacheControl)
+static __thread bool g_probe_only, g_probe_missed;  // (pipe_probe, below: this thread's build must not compile / would have had to)
+
 static void build_pipeline(void *arg) {
     Pipe *pp = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return; }  // (jobs_drain)
-    test_build_hang(pp);
+    if (!g_probe_only) test_build_hang(pp);
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
@@ -5569,11 +5578,18 @@ static void build_pipeline(void *arg) {
 #endif
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
     uint64_t t_drv = plat_now_ns();
-    vk_compile_begin(pp->waited || g_helper_build || g_render_build);
+    if (!g_probe_only) vk_compile_begin(pp->waited || g_helper_build || g_render_build);
+    else if (!vk_compile_try()) { g_probe_missed = true; vk_fp_put(fp); return; }  // (another compile runs: the render thread doesn't stand in line)
+    else pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
     vk_compile_end();
     pp->ms_driver = (uint32_t)((plat_now_ns() - t_drv) / 1000000);
     vk_fp_put(fp);
+    if (g_probe_only && r != VK_SUCCESS) {  // (nothing made, nothing signalled: the queue builds it - an error too, so its retry and log are the build's)
+        pp->pipe = VK_NULL_HANDLE;
+        g_probe_missed = true;
+        return;
+    }
     {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
         // the retry, BOTWRecomp 2d825023, #520; twenty, so some of them are drawn again)
         static long fail_at = -1;
@@ -5676,6 +5692,41 @@ static void prog_bump(Prog *p) {
     if (!bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, p))
         bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
 }
+// A pipeline the driver has in its cache is made in a moment, but it used to stand in the queue behind real compiles -
+// one at a time under 600 MB free - and its draws were skipped meanwhile: objects missing in places already visited. So
+// the render thread asks for it first, telling the driver to fail rather than compile (pipelineCreationCacheControl); a
+// miss goes to the queue as before. At most LARECOMP_PIPE_PROBE_US a frame (3000): a burst past it is queued, not a
+// hitch. From an idea in joseanibalcordova790-del's fork (03ad8cd8, #61). POCO,
+// Adreno 830, Turnip V37, warm cache, 2+2 runs, 30/12/2026: draws skipped 5726 / 5239 off, 2144 / 1927 on, same fps, 18-22 ms
+// spent in a whole run. On by default on Turnip and RADV; elsewhere not measured (Arm's r32p1 has no cache control):
+// LARECOMP_PIPE_PROBE=1 / 0: on / off; LARECOMP_AB=<frames>:probe.
+static bool pipe_probe(Pipe *pp) {
+    static int on = -1;
+    static uint64_t budget_ns, frame = ~0ull, spent;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_PIPE_PROBE"), *us = getenv("LARECOMP_PIPE_PROBE_US");
+        extern bool vk_driver_is_turnip(void), vk_driver_is_radv(void);
+        on = vk_pipe_probe_ok && (e && *e ? atoi(e) != 0 : vk_driver_is_turnip() || vk_driver_is_radv());
+        budget_ns = (us && atol(us) > 0 ? (uint64_t)atol(us) : 3000) * 1000;
+        LOG("[vk] pipelines the driver has cached made at once: %s\n", on ? "on" : vk_pipe_probe_ok ? "off" : "off (the driver has no cache control)");
+    }
+    int ab = vk_pipe_probe_ok ? AB("probe") : -1;
+    if (!(ab >= 0 ? ab == 1 : on) || sync_shaders()) return false;
+    uint64_t f = renderer_present_count();
+    if (f != frame) frame = f, spent = 0;
+    if (spent >= budget_ns) { probe_over++; return false; }
+    uint64_t t0 = plat_now_ns();
+    g_probe_only = true, g_probe_missed = false;
+    build_pipeline(pp);
+    g_probe_only = false;
+    uint64_t dt = plat_now_ns() - t0;
+    spent += dt, probe_ns += dt;
+    if (dt > probe_max_ns) probe_max_ns = dt;
+    if (g_probe_missed) probe_misses++;
+    else probe_hits++;
+    return !g_probe_missed;
+}
+
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     pp->waited = keep;
@@ -5689,6 +5740,8 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         else if (!build_helper_start(build_pipeline, pp)) run_job(build_pipeline, pp);
         return;
     }
+    const bool here = keep && !sync_shaders() && urgent_builds_on() && inline_builds_ok();  // (built by this thread anyway)
+    if (!here && pipe_probe(pp)) return;
     if (keep && !sync_shaders() && urgent_builds_on()) {
         if (!inline_builds_ok()) {  // (#193: on a helper thread, waited for under the ceiling - wait_built_job)
             if (!build_helper_start(build_pipeline, pp)) run_job_ex(build_pipeline, pp, true);
