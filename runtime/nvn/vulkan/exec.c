@@ -1672,8 +1672,24 @@ bool vk_low_ram(void) {
     }
     return low;
 }
-#define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
-#define RING_KEEP (vk_low_ram() ? 2 : 4)
+// Phones sold with up to 8 GB of RAM (MemTotal under 8 GiB): the small blocks and chunks of RAM saving without the rest of
+// it, which costs picture. A block goes back to the driver only when nothing is left in it: with VMA's 256 MB blocks a
+// 7.2 GB phone that tried a higher resolution for a moment kept its memory until Android ended the game (BOTWRecomp
+// 3331c71). LARECOMP_SMALL_BLOCKS=1 / 0.
+bool vk_small_blocks(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_SMALL_BLOCKS");
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        on = e ? atoi(e) != 0 : vk_low_ram() || (total_mb && total_mb < 8192);
+        LOG("[vk] GPU memory in %s blocks (%ld MB of RAM%s)\n", on ? "32 MB" : "256 MB", total_mb,
+            e ? "; LARECOMP_SMALL_BLOCKS" : "");
+    }
+    return on;
+}
+#define CHUNK_SIZE (vk_small_blocks() ? 16ull << 20 : 64ull << 20)
+#define RING_KEEP (vk_small_blocks() ? 2 : 4)
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
