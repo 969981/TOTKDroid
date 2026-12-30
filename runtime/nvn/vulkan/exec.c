@@ -1672,8 +1672,24 @@ bool vk_low_ram(void) {
     }
     return low;
 }
-#define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
-#define RING_KEEP (vk_low_ram() ? 2 : 4)
+// Phones sold with up to 8 GB of RAM (MemTotal under 8 GiB): the small blocks and chunks of RAM saving without the rest of
+// it, which costs picture. A block goes back to the driver only when nothing is left in it: with VMA's 256 MB blocks a
+// 7.2 GB phone that tried a higher resolution for a moment kept its memory until Android ended the game (BOTWRecomp
+// 3331c71). LARECOMP_SMALL_BLOCKS=1 / 0.
+bool vk_small_blocks(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_SMALL_BLOCKS");
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        on = e ? atoi(e) != 0 : vk_low_ram() || (total_mb && total_mb < 8192);
+        LOG("[vk] GPU memory in %s blocks (%ld MB of RAM%s)\n", on ? "32 MB" : "256 MB", total_mb,
+            e ? "; LARECOMP_SMALL_BLOCKS" : "");
+    }
+    return on;
+}
+#define CHUNK_SIZE (vk_small_blocks() ? 16ull << 20 : 64ull << 20)
+#define RING_KEEP (vk_small_blocks() ? 2 : 4)
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
@@ -11155,11 +11171,18 @@ static uint64_t prof_tp_;
 // them in one run - side 1 the mask, side 0 none (each side's programs built the first time it draws them).
 // By default IPA + VSTRIM on Mali (vendor 0x13B5): +4.9% world fps on the Note 12's r32p1 (12/12 A/B), picture
 // unchanged; NMINMAX gave nothing there (MW_TF_FAST_MINMAX already does it). Off elsewhere; LARECOMP_TRSW=0 turns it off.
+// Both only up to Arm's r32, where that was seen; VSTRIM alone on the other drivers. With the two together r44p1
+// (MaliSX2 on that Note, 29/12) left square holes in the ground mist (#233); either one alone draws it whole there,
+// and IPA alone gave no speed (VSTRIM alone: +2.3%).
 static uint8_t trsw_perf(void) {
     static int m = -1;
     if (m < 0) {
         const char *e = getenv("LARECOMP_TRSW");
-        m = e ? (int)(strtol(e, NULL, 0) & 7) : g_vk.props.vendorID == 0x13B5 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : 0;
+        extern int vk_driver_arm_major(void);
+        int r = vk_driver_arm_major();
+        m = e ? (int)(strtol(e, NULL, 0) & 7)
+              : g_vk.props.vendorID != 0x13B5 ? 0
+              : r > 0 && r <= 32 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : MW_PERF_VSTRIM;
         if (m) LOG("[vk] shaders: translator switches %d (NMINMAX %d, IPA %d, VSTRIM %d)%s\n", m, m & 1, m >> 1 & 1, m >> 2 & 1,
                    vk_ab("trsw") >= 0 ? ", alternated (LARECOMP_AB)" : "");
     }
