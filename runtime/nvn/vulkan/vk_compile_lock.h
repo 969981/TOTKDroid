@@ -15,4 +15,5 @@
 #include <stdbool.h>
 
 void vk_compile_begin(bool waited);  // waited: a draw waits for this one
+bool vk_compile_try(void);  // (never waits: false while another compile runs; true: vk_compile_end after it)
 void vk_compile_end(void);

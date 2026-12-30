@@ -125,8 +125,8 @@ static void free_tree(Dir *d) {
 // file added during the scan changes the folder's mtime after the recorded one); a file rewritten with another
 // size is noticed the first time it's opened (virtual_fd drops the index); a scan that hit an error isn't saved;
 // the setup of the game files drops the index too. Measured on Redmi K Pad (r49p1, 304,243 files, 16.6 GB in
-// place): cold scan 52-60 s, cache hit 469 ms (its index made in 4.2 s; startup to title 13 s vs 62 s). Off by
-// default in this PR: LARECOMP_ROMFS_IDX_CACHE=1 turns it on.
+// place): cold scan 52-60 s, cache hit 469 ms (its index made in 4.2 s; startup to title 13 s vs 62 s). On by default
+// for a folder on the phone's own storage (idx_trusted_path); LARECOMP_ROMFS_IDX_CACHE=0 / 1: never / for any folder.
 #define ROMFS_IDX_MAGIC "TKRIDX03"  // (02: the directory stats were taken after the scan; PR #221 review)
 #define ROMFS_IDX_PATH "cache/romfs_index.bin"
 #define ROMFS_IDX_TMP "cache/romfs_index.tmp"
@@ -268,15 +268,19 @@ static void idx_spot(const Dir *d, uint64_t stride, uint64_t *seen, bool *ok) {
     }
     for (int i = 0; i < d->ndirs && *ok; i++) idx_spot(d->dirs[i], stride, seen, ok);
 }
+// The index is trusted while every folder keeps its inode and mtime. The phone's own storage (f2fs / ext4) keeps both. A
+// memory card or USB drive (/storage/XXXX-XXXX, FAT / exFAT) doesn't: a PC adds files without touching the folder's
+// mtime, and the inode numbers are made up at each mount, so a card edited elsewhere could pass for the one indexed.
+static bool idx_trusted_path(const char *dir) {
+    static const char *const own[] = {"/storage/emulated/", "/data/", "/sdcard/"};
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+        if (!strncmp(dir, own[i], strlen(own[i]))) return true;
+    return false;
+}
 static Dir *scan_cached(const char *dir, bool *hit) {
     *hit = false;
-    static int on = -1;
-    if (on < 0) {
-        // (off by default in this PR: LARECOMP_ROMFS_IDX_CACHE=1 turns it on; see the timings above)
-        const char *e = getenv("LARECOMP_ROMFS_IDX_CACHE");
-        on = e && atoi(e) != 0;
-    }
-    if (!on) return scan(dir, "", NULL, 0, NULL);
+    const char *e = getenv("LARECOMP_ROMFS_IDX_CACHE");
+    if (!(e && *e ? atoi(e) != 0 : idx_trusted_path(dir))) return scan(dir, "", NULL, 0, NULL);
     struct stat st;
     bool st_ok = stat(dir, &st) == 0;
     uint32_t dl = (uint32_t)strlen(dir);
