@@ -281,10 +281,19 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     static PlatDeviceStats ds;
     uint64_t now = SDL_GetTicksNS();
     int items = g_settings.overlay_items;
+    // After a time in the background or a restart of the game the count starts over: its clock went on meanwhile, and the
+    // first reading was a few frames over all that time. Until the next one it keeps the last reading. (Not after the
+    // menu, as BOTWRecomp d654991 does: here the frames under it are counted too)
+    static unsigned last_bg, last_reboots;
+    unsigned bgs = vk_background_count(), reboots = rt_reboot_count();
+    if (bgs != last_bg || reboots != last_reboots) t0 = next_ns = 0, frames = 0;
+    if (reboots != last_reboots) shown = game_fps = NAN;
+    last_bg = bgs, last_reboots = reboots;
     frames++;
     if (now >= next_ns) {
         uint64_t g = vk_presented_images();
-        if (t0) {
+        bool timed = t0 != 0;
+        if (timed) {
             double dt = (now - t0) / 1e9;
             game_fps = (float)(frames / dt);
             shown = (float)((g - shown0) / dt);
@@ -298,7 +307,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         read_caps();
         fg = vk_framegen_status(NULL);
         bool gen = fg >= 1;  // (1 generating, 2 waiting, 3 no refresh left)
-        float fps = gen ? game_fps : shown;
+        float fps = !timed ? NAN : gen ? game_fps : shown;
         if (last_sample && now - last_sample > 2000000000ull) hcount = hnext = 0;  // (hidden a while: a new history)
         last_sample = now;
         hist[0][hnext] = items & OVERLAY_FPS ? fps : NAN;

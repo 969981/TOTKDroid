@@ -1,7 +1,9 @@
 // Vulkan device, window, swapchain and presentation (counterpart of the window/present half of metal.m).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -527,6 +529,9 @@ void vk_device_fault_probe(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+static size_t pcs_saved;  // (the pipeline cache's size when read or last saved: pcs_save_if_grown)
+#endif
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -1097,8 +1102,9 @@ static void create_device(void) {
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
     {   // Low RAM (exec.c vk_low_ram): 32 MB blocks, not VMA's 256 MB - a block taken whole for a few textures (the GPU
         // memory went from 96 to 480 MB at once on a 4 GB tablet's title screen)
-        extern bool vk_low_ram(void);
-        if (vk_low_ram()) ai.preferredLargeHeapBlockSize = 32ull << 20;
+        // And phones with up to 8 GB: exec.c.
+        extern bool vk_small_blocks(void);
+        if (vk_small_blocks()) ai.preferredLargeHeapBlockSize = 32ull << 20;
     }
 #endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
@@ -1146,25 +1152,117 @@ static void create_device(void) {
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
+#ifdef __ANDROID__
+    pcs_saved = pc.initialDataSize;
+#endif
     free(data);
 }
 
-void vk_pipeline_cache_save(void) {
-    if (getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
-    size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
+#define PCACHE_FILE "cache/vk_pipelines.bin"
+static size_t pcache_save_limit(void) {
+#ifdef __ANDROID__
+    extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb);
+    long total_mb = 0;
+    vk_low_ram_auto(&total_mb);
+    return vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), vk_low_ram(), total_mb);
+#else
+    return vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), false, 0);
+#endif
+}
+
+// The bytes written, 0: nothing (over the limit, no memory, or no room on the storage: the old file stays)
+static size_t pcache_save(void) {
+    if (!g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return 0;
+    size_t sz = 0, wrote = 0, limit = pcache_save_limit();
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return 0;
+    if (sz > limit) {
+        static bool told;
+        if (!told) LOG("[vk-cache] save skipped: %zu KB is over the file's limit (%zu MB)\n", sz >> 10, limit >> 20);
+        told = true;
+        return 0;
+    }
+    // (room for the pipelines made between the two calls: with sz bytes the driver answers VK_INCOMPLETE, no save)
+    sz += sz >> 4;
+    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) sz = VK_BACKEND_PIPELINE_CACHE_MAX;
     void *data = malloc(sz);
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
+    if (!data) {
+        LOG("[vk-cache] save skipped: no memory for %zu KB\n", sz >> 10);
+        return 0;
+    }
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz) {
         mkdir("cache", 0755);
-        FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
+        // (all of it on the storage before it takes the old file's place)
+        errno = 0;
+        FILE *f = fopen(PCACHE_FILE ".tmp", "wb");
+        bool ok = f && fwrite(data, 1, sz, f) == sz && !fflush(f);
+#ifndef _WIN32
+        ok = ok && !fsync(fileno(f));
+#endif
+        int err = errno;
+        if (f && fclose(f) && ok) ok = false, err = errno;  // (a full storage may only show here)
+#ifdef _WIN32
+        if (ok) remove(PCACHE_FILE);
+#endif
+        if (ok && rename(PCACHE_FILE ".tmp", PCACHE_FILE)) ok = false, err = errno;
+        if (ok) wrote = sz;
+        else {
+            LOG("[vk-cache] save failed: %zu KB not written (%s)\n", sz >> 10, strerror(err));
+            if (f) remove(PCACHE_FILE ".tmp");
         }
     }
     free(data);
+    return wrote;
 }
+
+// (one save at a time: the saver's thread and quick_exit_handler write the same .tmp)
+static size_t pcache_save_locked(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    size_t wrote = pcache_save();
+    pthread_mutex_unlock(&lock);
+    return wrote;
+}
+void vk_pipeline_cache_save(void) { pcache_save_locked(); }
+
+#ifdef __ANDROID__
+// The pipeline cache to disk now and then while it grows, and as the app goes to the background: an app is killed rather
+// than exited, so quick_exit_handler never saves it (every start compiled every shader again: missing objects at first).
+// On a thread of its own - the event loop reads the input - and one at a time (pcs_busy).
+static uint64_t pcs_saved_ms;  // (this and pcs_saved: whoever holds pcs_busy)
+static _Atomic bool pcs_busy, pcs_now;  // (pcs_now: whatever is new, without the waits below)
+static void pcs_save_if_grown(bool now) {
+    uint64_t t0 = SDL_GetTicks();
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    if (now ? !grown : grown <= 65536) return;
+    // (a large cache with little new in it: later, a rewrite is all of it)
+    if (!now && pcs_saved_ms && sz >= 64u << 20 && grown < sz >> 6 && t0 - pcs_saved_ms < 150000) return;
+    size_t wrote = pcache_save_locked();
+    if (!wrote && sz <= pcache_save_limit()) return;  // (failed: again at the next poll)
+    if (wrote > sz) grown += wrote - sz, sz = wrote;  // (what was made meanwhile went along)
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    if (wrote) LOG("[vk] pipeline cache saved (%zu KB, +%zu KB, %llu ms%s)\n", sz >> 10, grown >> 10,
+                   (unsigned long long)(pcs_saved_ms - t0), now ? ", to the background" : "");
+}
+static void *pcs_main(void *a) {
+    (void)a;
+    do {
+        pcs_save_if_grown(atomic_exchange(&pcs_now, false));
+        atomic_store(&pcs_busy, false);
+    } while (atomic_load(&pcs_now) && !atomic_exchange(&pcs_busy, true));  // (asked for meanwhile)
+    return NULL;
+}
+static void pcs_request(bool now) {
+    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    if (now) atomic_store(&pcs_now, true);
+    if (atomic_exchange(&pcs_busy, true)) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, pcs_main, NULL)) pcs_main(NULL);
+    else pthread_detach(th);
+}
+#endif
 
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
@@ -1238,7 +1336,11 @@ static bool swap_b_now(void) {
 // Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images at
 // the final image's lines - Auto's included - so the game draws its last pass and the menus at that size and the
 // compositor scales them up for free (the GPU's last pass to the screen's lines gone). LARECOMP_SWAP_H wins.
+// Not on the start screen: it draws at the window's size, so smaller images showed only its top left corner, magnified,
+// with the buttons outside the screen (from BOTWRecomp 765c611).
 static int swap_lines(int screen_h) {
+    extern int g_start_screen;
+    if (g_start_screen) return 0;
     static int env = -1;
     if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
     if (env > 0) return env;
@@ -2532,7 +2634,10 @@ unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
     extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back meanwhile)
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), vk_gpu_turbo_background(true);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        g_background_count++, nvn_background(true), vk_gpu_turbo_background(true);
+        pcs_request(true);  // (it may not come back; SDL gives the background's events to watches only, not to the loop)
+    }
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND)
         g_background_count++, nvn_background(false), vk_gpu_turbo_background(false);
     return true;
@@ -2905,9 +3010,6 @@ int ui_run(void) {
 #else
         while (SDL_WaitEventTimeout(&e, 16)) {
 #endif
-#ifdef __ANDROID__
-            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) vk_pipeline_cache_save();  // (may not come back)
-#endif
             if (e.type == SDL_EVENT_QUIT) rt_window_closed();
             extern bool input_user_blocked(const SDL_Event *e);
             if (input_user_blocked(&e)) continue;  // scripted test runs: the real keyboard / mouse / pads do nothing (as metal.m)
@@ -2924,20 +3026,10 @@ int ui_run(void) {
         input_rumble_tick();
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
-        {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
-            static size_t saved;
-            uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && now - last > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
-                last = now;
-                size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
-                    vk_pipeline_cache_save();
-                    saved = sz;
-                    LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
-                }
-            }
+        static uint64_t pcs_last;
+        if (SDL_GetTicks() - pcs_last > 30000) {
+            pcs_last = SDL_GetTicks();
+            pcs_request(false);
         }
 #endif
     }
